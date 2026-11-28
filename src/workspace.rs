@@ -70,6 +70,7 @@ use crate::config;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::DiagnosticSource;
 use crate::discovery::Testcase;
+pub use crate::runner::SeedChoice;
 pub use crate::runner::SimulationRequest;
 use crate::runtime::Runtime;
 use crate::sources;

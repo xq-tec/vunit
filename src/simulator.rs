@@ -74,7 +74,7 @@ pub fn overlay_run_options(options: &mut RunOptions, layer: &RunOptions) {
 
 /// The keys of the run options that [`Simulator::simulate_command`] sets for every simulation, so
 /// that the run options of a configuration can't set them.
-pub const SIMULATION_KEYS: [&str; 10] = [
+pub const SIMULATION_KEYS: [&str; 11] = [
     "format",
     "work",
     "workdir",
@@ -85,6 +85,7 @@ pub const SIMULATION_KEYS: [&str; 10] = [
     "ieee-asserts",
     "paused",
     "name",
+    "seed",
 ];
 
 /// What identifies a riSim installation: the runner, the analyzer, and the runner's `--version`.
@@ -381,6 +382,7 @@ impl Simulator {
                 ("ieee-asserts", json!(ieee_asserts)),
                 ("paused", json!(args.wait)),
                 ("name", json!(args.name)),
+                ("seed", json!(args.random_seed)),
             ]
             .map(|(key, value)| (key.to_owned(), value)),
         );
@@ -456,6 +458,9 @@ pub struct SimulateArgs<'a> {
     pub wait: bool,
     /// The testcase name, which links the simulation to the testcase.
     pub name: &'a str,
+    /// The seed of the implicit `$random`, which follows from the run's seed
+    /// ([`random_seed`](crate::runner::random_seed)).
+    pub random_seed: u32,
     /// The run options of the simulation's lease ([`crate::threads::Lease`]), which go over the
     /// run options of the configuration and the defaults.
     pub lease_options: &'a RunOptions,
@@ -670,6 +675,7 @@ mod tests {
             disable_ieee_asserts: false,
             wait: false,
             name: "lib.tb.test",
+            random_seed: 7,
             lease_options: &lease_options,
         };
         let command = simulator().simulate_command(&args).unwrap();
@@ -682,6 +688,7 @@ mod tests {
     /// The options of a simulation are one JSON object: the runtime's defaults, the
     /// configuration's run options over them, and the simulation's own keys.
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one command with many checks")]
     fn simulate_command() {
         let library_dirs = vec![
             Utf8PathBuf::from("/out/libraries/vunit_lib"),
@@ -718,6 +725,7 @@ mod tests {
             disable_ieee_asserts: true,
             wait: true,
             name: "lib.tb.test",
+            random_seed: 7,
             lease_options: &RunOptions::new(),
         };
         let options = |command: Vec<String>| {
@@ -743,6 +751,7 @@ mod tests {
                 "ieee-asserts": "disable",
                 "paused": true,
                 "name": "lib.tb.test",
+                "seed": 7,
                 "relaxed": true,
                 "finish-after": "1 ms",
                 "opt-level": "off",

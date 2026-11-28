@@ -44,6 +44,7 @@ use risim_vunit_frontend::compile::PlanInput;
 use risim_vunit_frontend::diagnostics::Severity;
 use risim_vunit_frontend::discovery;
 use risim_vunit_frontend::runner;
+use risim_vunit_frontend::runner::SeedChoice;
 use risim_vunit_frontend::runner::SimulationContext;
 use risim_vunit_frontend::runner::SimulationEvent;
 use risim_vunit_frontend::runner::SimulationInput;
@@ -83,6 +84,7 @@ use risim_vunit_frontend::threads::ThreadBudget;
 use risim_vunit_frontend::threads::ThreadState;
 use risim_vunit_frontend::threads::WaitReason;
 use serde_json::Value;
+use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -152,6 +154,7 @@ fn main() -> ExitCode {
             "simulates_and_records_results",
             simulates_and_records_results,
         ),
+        trial("a_seed_choice_picks_the_seed", a_seed_choice_picks_the_seed),
         trial(
             "non_zero_exit_code_fails_a_passed_test",
             non_zero_exit_code_fails_a_passed_test,
@@ -515,13 +518,7 @@ impl Workspace {
         results: &Arc<ResultStore>,
         cancel_on: impl Fn(&SimulationEvent) -> bool + Send + 'static,
     ) -> SimRun {
-        let loaded = {
-            let mut cache = SOURCE_CACHE.lock().expect("cache lock");
-            sources::build_project(&self.root, &self.spec, &BUILTINS, &mut cache)
-        };
-        assert_eq!(loaded.config_diagnostics, [], "config diagnostics");
-        let found = discovery::discover(&loaded.project, &self.spec.test_configs);
-        let requests: Vec<SimulationRequest> = requests
+        let requests = requests
             .iter()
             .map(|&(pattern, gui)| SimulationRequest {
                 pattern: pattern.to_owned(),
@@ -529,6 +526,24 @@ impl Workspace {
                 ..SimulationRequest::default()
             })
             .collect();
+        self.simulate_requests_until(requests, results, cancel_on)
+            .await
+    }
+
+    /// Discovers the testcases and simulates those matching `requests`, cancelling as soon as an
+    /// event satisfies `cancel_on`.
+    async fn simulate_requests_until(
+        &self,
+        requests: Vec<SimulationRequest>,
+        results: &Arc<ResultStore>,
+        cancel_on: impl Fn(&SimulationEvent) -> bool + Send + 'static,
+    ) -> SimRun {
+        let loaded = {
+            let mut cache = SOURCE_CACHE.lock().expect("cache lock");
+            sources::build_project(&self.root, &self.spec, &BUILTINS, &mut cache)
+        };
+        assert_eq!(loaded.config_diagnostics, [], "config diagnostics");
+        let found = discovery::discover(&loaded.project, &self.spec.test_configs);
         let plan = SimulationPlan::new(
             &SimulationInput {
                 layout: &self.layout,
@@ -581,6 +596,16 @@ impl Workspace {
 
     async fn simulate(&self, requests: &[(&str, bool)], results: &Arc<ResultStore>) -> SimRun {
         self.simulate_until(requests, results, |_| false).await
+    }
+
+    /// Discovers the testcases and simulates those matching `requests`.
+    async fn simulate_requests(
+        &self,
+        requests: Vec<SimulationRequest>,
+        results: &Arc<ResultStore>,
+    ) -> SimRun {
+        self.simulate_requests_until(requests, results, |_| false)
+            .await
     }
 
     /// Adds a directive for `testcase` to the fake simulator.
@@ -1577,6 +1602,92 @@ async fn simulates_and_records_results() {
         [("lib.tb_tests.fail, really", TestOutcome::Failed)]
     );
     assert!(!stale.exists());
+}
+
+/// A request's seed choice picks the seed of its runs: `last` repeats the seed of the testcase's
+/// last result, a value is taken as is, and `last` without a stored seed runs with a new one and
+/// a note.
+async fn a_seed_choice_picks_the_seed() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    workspace.sim_directive("lib.tb_tests.fail, really", "fail");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let failing = "lib.tb_tests.fail, really";
+    let request = |pattern: &str, seed: Option<SeedChoice>| SimulationRequest {
+        pattern: pattern.to_owned(),
+        seed,
+        ..SimulationRequest::default()
+    };
+    // The seed in the header of the output, and the `$random` seed of the run options.
+    let seeds_of_the_run = |testcase: &str| {
+        let paths = TestOutputPaths::new(&workspace.layout, testcase);
+        let output = fs::read_to_string(&paths.output_file).expect("output.txt");
+        let header = output.lines().next().expect("the header").to_owned();
+        let seed = header
+            .strip_prefix(&format!("Seed for {testcase}: "))
+            .expect("the seed header")
+            .to_owned();
+        let random = run_options(&workspace.layout, testcase)["seed"].clone();
+        (seed, random)
+    };
+
+    let first = workspace.simulate(&[("*fail*", false)], &results).await;
+    assert_eq!(first.outcomes(), [(failing, TestOutcome::Failed)]);
+    let (seed, random) = seeds_of_the_run(failing);
+    assert_eq!(random, json!(runner::random_seed(&seed)));
+    assert_eq!(results.seed_of(failing).as_deref(), Some(seed.as_str()));
+
+    let again = workspace
+        .simulate_requests(vec![request("*fail*", Some(SeedChoice::Last))], &results)
+        .await;
+    assert_eq!(again.outcomes(), [(failing, TestOutcome::Failed)]);
+    assert_eq!(again.report.diagnostics, []);
+    assert_eq!(seeds_of_the_run(failing), (seed.clone(), random));
+
+    let chosen = "00000000deadbeef";
+    workspace
+        .simulate_requests(
+            vec![request(
+                "*fail*",
+                Some(SeedChoice::Value(chosen.to_owned())),
+            )],
+            &results,
+        )
+        .await;
+    assert_eq!(
+        seeds_of_the_run(failing),
+        (chosen.to_owned(), json!(runner::random_seed(chosen)))
+    );
+    assert_eq!(results.seed_of(failing).as_deref(), Some(chosen));
+
+    // `last` on a testcase without a result runs with a new seed, and says so.
+    let fresh = workspace
+        .simulate_requests(vec![request("*.pass", Some(SeedChoice::Last))], &results)
+        .await;
+    assert_eq!(
+        fresh.outcomes(),
+        [("lib.tb_tests.pass", TestOutcome::Passed)]
+    );
+    assert_eq!(
+        fresh
+            .report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.severity, diagnostic.message.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            Severity::Note,
+            "lib.tb_tests.pass: the last result has no seed; it runs with a new one"
+        )]
+    );
+    let (new_seed, _) = seeds_of_the_run("lib.tb_tests.pass");
+    assert_eq!(new_seed.len(), 16);
+    assert_ne!(new_seed, seed);
+    assert!(fresh.events.iter().any(|event| matches!(
+        event,
+        SimulationEvent::Diagnostic { testcase: Some(name), diagnostic }
+            if name == "lib.tb_tests.pass" && diagnostic.severity == Severity::Note
+    )));
 }
 
 async fn non_zero_exit_code_fails_a_passed_test() {

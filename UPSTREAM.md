@@ -74,7 +74,7 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
 ## Intentional deviations
 
 - Every test runs in its own simulation (`run_all_in_same_sim` is ignored).
-- No test history; no seed "repeat"; no xUnit/JUnit reports; no elaborate-only mode; no `pre_config`/`post_check` hooks.
+- No test history; no seed `repeat`, but `last` (the seed of the testcase's last result) on a request; no xUnit/JUnit reports; no elaborate-only mode; no `pre_config`/`post_check` hooks.
 - A test that never started counts as failed (VUnit: skipped).
 - A simulation whose lease holds its simulator at the end (riSim's hub, for a waveform viewer) finishes when the simulator reports the end of the simulation, not when it exits; the simulator passes to the lease provider.
 - `runner_cfg` has no `run script path`, so `run_script_path(runner_cfg)` is empty. Simulations start in testcase name order. A test cancelled before it started keeps its previous result.
@@ -84,6 +84,7 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
 - riSim analyses with its CLI (`risim analyze`) and simulates with its runner (`risim-runner run`), VHDL-2008 only.
   The runner takes the options of a simulation as one JSON object; instead of the simulator flags of VUnit (`ghdl.elab_flags`, `ghdl.sim_flags`), a configuration sets run options, keys of that object (`SimOptions::run_options`), over those of the project by the layer rule of riSim's `risim-run-options`; `[options]` of `risim-config.toml` sets `relaxed`, `opt-level`, `opt`, the snapshot keys, and `unbuffered-reads`.
   Run options can't set the keys that every simulation sets (`SIMULATION_KEYS`), among them `paused`, which GUI mode sets; with GUI mode, they must not set `pause-after` or `websocket: disable` either, which the runner rejects.
+  Among those keys is `seed`, the seed of SystemVerilog's implicit `$random`, which riSim derives from the run's seed as `get_seed(runner_cfg, "$random")` does (the low 32 bits).
   The consecutive files of one library that need compiling are analysed by one process.
 - Testcase patterns are case-insensitive on all platforms (Python's `fnmatch` is case-insensitive only on Windows).
 - Compile and simulation processes run with the workspace root as working directory.

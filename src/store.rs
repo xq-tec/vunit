@@ -932,6 +932,14 @@ impl ResultStore {
         self.lock().results.clone()
     }
 
+    /// The seed of the last result of `testcase`, if it has one.
+    pub fn seed_of(&self, testcase: &str) -> Option<String> {
+        self.lock()
+            .results
+            .get(testcase)
+            .and_then(|result| result.seed.clone())
+    }
+
     /// Records the result of `testcase` and saves the results.
     ///
     /// A result without [`TestResult::duration_ms`] keeps the duration of the previous result;
@@ -1187,12 +1195,18 @@ mod tests {
                 .as_deref(),
             Some("0123456789abcdef")
         );
+        assert_eq!(
+            store.seed_of("lib.tb.a").as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(store.seed_of("lib.tb.b"), None);
 
         // A later run without a seed, such as a spawn failure, doesn't inherit it.
         store
             .record("lib.tb.a", result(TestOutcome::Failed))
             .unwrap();
         assert_eq!(store.snapshot()["lib.tb.a"].seed, None);
+        assert_eq!(store.seed_of("lib.tb.a"), None);
         assert_eq!(ResultStore::load(&layout).snapshot()["lib.tb.a"].seed, None);
     }
 

@@ -74,6 +74,7 @@ pub use crate::workspace::DiagnosticSets;
 pub use crate::workspace::OpenError;
 pub use crate::workspace::ProjectSource;
 pub use crate::workspace::RequestTag;
+pub use crate::workspace::SeedChoice;
 pub use crate::workspace::SimulationRequest;
 pub use crate::workspace::Snapshot;
 pub use crate::workspace::Workspace;

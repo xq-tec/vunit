@@ -8,8 +8,8 @@
 //! `test/runner.py`, for a single test per simulation:
 //!
 //! - **Resolution:** [`SimulationPlan::new`] matches the requested patterns against the
-//!   testcases and prepares a [`PlannedTest`] per match, with the run options of the first
-//!   request that matches it.
+//!   testcases and prepares a [`PlannedTest`] per match, with the run options and the seed
+//!   choice of the first request that matches it.
 //! - **Run:** each test first takes its testcase lock, so the same testcase never runs twice at
 //!   once, has the lease provider end a simulator of the testcase that it holds
 //!   ([`LeaseProvider::release_held`]), then takes a permit of the simulation limit with its
@@ -18,6 +18,10 @@
 //!   without holding up the others. Each test with a lease recreates its output directory, gets
 //!   a seed and its `runner_cfg` generic, and runs the simulator (`risim-runner run`, with the
 //!   lease's run options) with stdout and stderr redirected to `output.txt`.
+//! - **Seed:** the seed of a run is its request's choice ([`SeedChoice`]), else the
+//!   configuration's `seed` simulation option, else a new one ([`generate_seed`]). The run
+//!   option `seed`, the seed of SystemVerilog's implicit `$random`, follows from it
+//!   ([`random_seed`]).
 //! - **Outcome:** an explicit test passed if `vunit_results` records its start and the end of
 //!   the test suite; a testbench without explicit tests passed if the test suite ended. A
 //!   non-zero exit code fails a passed test from VHDL-2008 on ([`outcome`]).
@@ -37,7 +41,8 @@
 //! Differences from VUnit:
 //!
 //! - A test that never started counts as failed (VUnit: skipped).
-//! - No `pre_config`/`post_check` hooks, no seed "repeat", no elaborate-only mode.
+//! - No `pre_config`/`post_check` hooks, no elaborate-only mode.
+//! - The seed `last` (the seed of the testcase's last result) instead of `repeat`.
 //! - Problems that prevent a simulation (unsupported standard, spawn failure, output directory
 //!   errors) fail the test, are written to its `output.txt`, and are reported as diagnostics.
 //!
@@ -69,6 +74,7 @@ use tokio_util::sync::CancellationToken;
 use crate::compile;
 use crate::configuration::directory_generic;
 use crate::diagnostics::Diagnostic;
+use crate::diagnostics::Severity;
 use crate::discovery::Discovery;
 use crate::pattern;
 use crate::pattern::Pattern;
@@ -166,6 +172,31 @@ pub fn generate_seed() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
+/// The seed of the implicit `$random`: the low 32 bits of `fnv_1a_64(seed & "$random")`.
+///
+/// That is what `get_seed(runner_cfg, "$random")` of VUnit's `run.vhd` derives from the seed.
+pub fn random_seed(seed: &str) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the seed is the low 32 bits of the hash"
+    )]
+    let low = fnv_1a_64(&format!("{seed}$random")) as u32;
+    low
+}
+
+/// FNV-1a 64 over the Latin-1 codes of `text`'s characters, as `run.vhd`'s `fnv_1a_64`
+/// (`character'pos`).
+///
+/// A character beyond Latin-1 counts with its low 8 bits; hex seeds are ASCII.
+fn fnv_1a_64(text: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    text.chars().fold(OFFSET_BASIS, |hash, character| {
+        let code = u32::from(character) & 0xff;
+        (hash ^ u64::from(code)).wrapping_mul(PRIME)
+    })
+}
+
 // -------------------------------------------------------------------------------------------------
 // Results
 // -------------------------------------------------------------------------------------------------
@@ -217,6 +248,21 @@ pub struct SimulationRequest {
     /// They mustn't set a key of the simulation
     /// ([`SIMULATION_KEYS`](crate::simulator::SIMULATION_KEYS)); the caller checks them.
     pub options: RunOptions,
+    /// The seed of every run of the request; `None` for the configuration's `seed` simulation
+    /// option, else a new seed per run.
+    pub seed: Option<SeedChoice>,
+}
+
+/// How a request chooses the seed of its runs.
+///
+/// A request without one, and `Last` without a stored seed, take the configuration's `seed`
+/// simulation option, else a new seed per run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedChoice {
+    /// The seed of the testcase's last result, if it has one.
+    Last,
+    /// This seed.
+    Value(String),
 }
 
 /// Everything a simulation plan is made from.
@@ -256,13 +302,46 @@ pub struct PlannedTest {
     run_options: RunOptions,
     assert_level: AssertLevel,
     disable_ieee_asserts: bool,
+    /// The configuration's `seed` simulation option.
     seed: Option<String>,
+    /// The seed choice of the request that the test runs for.
+    seed_choice: Option<SeedChoice>,
+}
+
+/// The seed of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnSeed {
+    /// The seed.
+    pub value: String,
+    /// The request asked for the last result's seed, which had none, so the run fell back to the
+    /// seed without a choice.
+    pub missing_last: bool,
 }
 
 impl PlannedTest {
-    /// The seed: the `seed` simulation option, or a new random one.
-    pub fn seed(&self) -> String {
-        self.seed.clone().unwrap_or_else(generate_seed)
+    /// The seed of a run, given the seed of the testcase's last result, which `last` reads.
+    ///
+    /// A request's [`SeedChoice::Value`] wins; [`SeedChoice::Last`] takes `last()`, if any.
+    /// Otherwise, as without a choice, the seed is the configuration's `seed` simulation option,
+    /// or a new random one; [`DrawnSeed::missing_last`] tells that `Last` fell back.
+    pub fn seed(&self, last: impl FnOnce() -> Option<String>) -> DrawnSeed {
+        let mut missing_last = false;
+        let chosen = match &self.seed_choice {
+            Some(SeedChoice::Value(value)) => Some(value.clone()),
+            Some(SeedChoice::Last) => {
+                let seed = last();
+                missing_last = seed.is_none();
+                seed
+            },
+            None => None,
+        };
+        let value = chosen
+            .or_else(|| self.seed.clone())
+            .unwrap_or_else(generate_seed);
+        DrawnSeed {
+            value,
+            missing_last,
+        }
     }
 
     /// The generics of a run with `seed`, including `runner_cfg` and `output_path`.
@@ -326,6 +405,7 @@ impl PlannedTest {
             disable_ieee_asserts: self.disable_ieee_asserts,
             wait: self.gui,
             name: &self.name,
+            random_seed: random_seed(seed),
             lease_options,
         })
     }
@@ -346,15 +426,16 @@ pub struct SimulationPlan {
     /// The tests, sorted by name.
     pub tests: Vec<PlannedTest>,
     /// Warnings about patterns that match no testcase, or that ask for GUI mode but match
-    /// several, and about testcases that requests with different run options match.
+    /// several, and about testcases that requests with different run options or seeds match.
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl SimulationPlan {
     /// Matches `requests` against the testcases of `input.discovery`.
     ///
-    /// A testcase matched by several requests runs once, paused if any of them asks for it, and
-    /// with the run options of the first of them over those of its configuration.
+    /// A testcase matched by several requests runs once, paused if any of them asks for it, with
+    /// the run options of the first of them over those of its configuration, and with the first's
+    /// seed choice.
     pub fn new(input: &SimulationInput<'_>, requests: &[SimulationRequest]) -> Self {
         let discovery = input.discovery;
         let names: Vec<&str> = discovery
@@ -386,8 +467,9 @@ impl SimulationPlan {
                 let configuration = &run.configuration;
                 let sim_options = input.sim_options.overridden_by(&configuration.sim_options);
                 let mut run_options = sim_options.run_options.unwrap_or_default();
-                if let Some(options) = request_options.of(&name) {
-                    overlay_run_options(&mut run_options, options);
+                let request = request_options.of(&name);
+                if let Some(request) = request {
+                    overlay_run_options(&mut run_options, &request.options);
                 }
                 let top = configuration.vhdl_configuration_name.clone().map_or_else(
                     || Top::Entity {
@@ -424,6 +506,7 @@ impl SimulationPlan {
                         .unwrap_or(AssertLevel::Error),
                     disable_ieee_asserts: sim_options.disable_ieee_warnings.unwrap_or(false),
                     seed: sim_options.seed,
+                    seed_choice: request.and_then(|request| request.seed.clone()),
                 })
             })
             .collect();
@@ -442,8 +525,8 @@ impl SimulationPlan {
             });
         let conflicting_options = request_options.conflicts.into_iter().map(|(name, pattern)| {
             Diagnostic::warning(format!(
-                "requests with different run options match '{name}'; it runs once, with those of \
-                 '{pattern}'"
+                "requests with different run options or seeds match '{name}'; it runs once, with \
+                 those of '{pattern}'"
             ))
         });
         let diagnostics = unmatched
@@ -459,12 +542,12 @@ impl SimulationPlan {
     }
 }
 
-/// The run options of the requests of a plan, by testcase.
+/// The run options and seed choices of the requests of a plan, by testcase.
 struct RequestOptions<'a> {
     /// The requests, with their compiled patterns.
     requests: Vec<(&'a SimulationRequest, Pattern)>,
-    /// The testcases that requests with different run options match, with the pattern of the
-    /// first of them, whose options they run with.
+    /// The testcases that requests with different run options or seeds match, with the pattern
+    /// of the first of them, whose options and seed they run with.
     conflicts: Vec<(String, String)>,
 }
 
@@ -479,20 +562,21 @@ impl<'a> RequestOptions<'a> {
         }
     }
 
-    /// Returns the run options of the testcase `name`: those of the first request that matches
-    /// it, if any; records a conflict if a later one has others.
-    fn of(&mut self, name: &str) -> Option<&'a RunOptions> {
+    /// Returns the request whose run options and seed choice the testcase `name` runs with: the
+    /// first that matches it, if any; records a conflict if a later one has other options or
+    /// another seed choice.
+    fn of(&mut self, name: &str) -> Option<&'a SimulationRequest> {
         let mut matching = self
             .requests
             .iter()
             .filter(|(_, pattern)| pattern.matches(name))
             .map(|&(request, _)| request);
         let first = matching.next()?;
-        if matching.any(|request| request.options != first.options) {
+        if matching.any(|request| request.options != first.options || request.seed != first.seed) {
             self.conflicts
                 .push((name.to_owned(), first.pattern.clone()));
         }
-        Some(&first.options)
+        Some(first)
     }
 }
 
@@ -915,6 +999,7 @@ fn cancelled_before_start(
 /// as a cancel before the start.
 /// Its result and [`SimulationEvent::TestFinished`] carry the seed of the run once the simulator
 /// was spawned, also if it is cancelled afterwards; a run that failed before has none.
+/// A run that asked for the last result's seed, which had none, adds a note to its diagnostics.
 async fn run_test(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -954,6 +1039,16 @@ async fn run_test(
         },
     };
     let duration = started.elapsed();
+    if seed.as_ref().is_some_and(|seed| seed.missing_last) {
+        diagnostics.push(Diagnostic::new(
+            Severity::Note,
+            format!(
+                "{}: the last result has no seed; it runs with a new one",
+                test.name
+            ),
+        ));
+    }
+    let seed = seed.map(|seed| seed.value);
 
     let result = TestResult {
         outcome,
@@ -1035,7 +1130,7 @@ struct Executed {
     /// The outcome, or why the test failed without one.
     outcome: Result<TestOutcome, String>,
     /// The seed, once the simulator was spawned.
-    seed: Option<String>,
+    seed: Option<DrawnSeed>,
     /// The simulator, if it ended held.
     handover: Option<Handover>,
 }
@@ -1068,7 +1163,7 @@ async fn run_simulator(
     test: &PlannedTest,
     context: &SimulationContext,
     lease: Result<Lease, String>,
-) -> Result<(SimulatorEnd, String), String> {
+) -> Result<(SimulatorEnd, DrawnSeed), String> {
     test.paths.prepare().map_err(|error| {
         format!(
             "failed to prepare the output directory {}: {error}",
@@ -1078,16 +1173,17 @@ async fn run_simulator(
     let mut lease =
         lease.map_err(|error| format!("failed to lease the simulation threads: {error}"))?;
     let ended = lease.take_ended();
-    let seed = test.seed();
+    // Read at the start, so that it is the seed of the result that this run replaces.
+    let seed = test.seed(|| context.results.seed_of(&test.name));
     let command = test
         .command_with(
             &context.simulator,
-            &seed,
+            &seed.value,
             &context.run_defaults,
             &lease.options,
         )
         .map_err(|error| error.to_string())?;
-    let header = format!("Seed for {}: {seed}\n", test.name);
+    let header = format!("Seed for {}: {}\n", test.name, seed.value);
     tracing::debug!(name = %test.name, ?command, "starting simulation");
     let outcome = process::run_to_file_held(
         &command,

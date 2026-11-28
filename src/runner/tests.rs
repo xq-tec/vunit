@@ -77,6 +77,30 @@ fn generated_seeds_are_16_hex_digits_and_differ() {
     assert_ne!(generate_seed(), seed);
 }
 
+/// The seed of `$random` is what VUnit's `get_seed(runner_cfg, "$random")` derives: the low 32
+/// bits of FNV-1a 64 over the seed and the salt.
+#[test]
+fn random_seed_is_fnv_1a_of_the_seed_and_salt() {
+    assert_eq!(fnv_1a_64(""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv_1a_64("a"), 0xaf63_dc4c_8601_ec8c);
+    for seed in ["1", "0123456789abcdef"] {
+        let hash = fnv_1a_64(&format!("{seed}$random"));
+        assert_eq!(u64::from(random_seed(seed)), hash & 0xffff_ffff);
+    }
+    assert_ne!(random_seed("1"), random_seed("2"));
+    // risim-runner reports `get_seed(runner_cfg, "$random")` of this seed as the integer
+    // -1467280116, the same bits.
+    assert_eq!(random_seed("0123456789abcdef"), 2_827_687_180);
+
+    let mut fixture = Fixture::new();
+    fixture.add("/ws/tb_a.vhd", &testbench("tb_a", "", &[]));
+    let plan = fixture.plan(&[("*", false)]);
+    assert_eq!(
+        run_options(&plan.tests[0], "1")["seed"],
+        json!(random_seed("1"))
+    );
+}
+
 // -------------------------------------------------------------------------------------------------
 // Results
 // -------------------------------------------------------------------------------------------------
@@ -289,6 +313,7 @@ fn command_of_an_explicit_test() {
             "ieee-asserts": "enable",
             "paused": true,
             "name": "Lib.Tb_A.Test, 1",
+            "seed": random_seed("abc"),
         })
     );
     assert_eq!(
@@ -373,7 +398,7 @@ fn configurations_set_options_seed_and_vhdl_configuration() {
     );
 
     let vhdl_cfg = &plan.tests[0];
-    assert_eq!(vhdl_cfg.seed(), "project-seed");
+    assert_eq!(vhdl_cfg.seed(|| None).value, "project-seed");
     let vhdl_cfg_options = run_options(vhdl_cfg, "s");
     assert_eq!(vhdl_cfg_options["tops"], json!(["vhdl:cfg1"]));
     assert_eq!(vhdl_cfg_options["finish-after"], "1 ms");
@@ -381,7 +406,7 @@ fn configurations_set_options_seed_and_vhdl_configuration() {
     assert_eq!(vhdl_cfg_options["ieee-asserts"], "disable");
 
     let warn = &plan.tests[1];
-    assert_eq!(warn.seed(), "config-seed");
+    assert_eq!(warn.seed(|| None).value, "config-seed");
     let warn_options = run_options(warn, "s");
     assert_eq!(warn_options["tops"], json!(["vhdl:tb_cfg(a)"]));
     assert_eq!(generic(&warn_options, "value"), Some("7"));
@@ -438,6 +463,7 @@ fn request_options_override_the_configuration() {
             .iter()
             .map(|&(key, value)| (key.to_owned(), value.into()))
             .collect(),
+        seed: None,
     };
     let plan = fixture.plan_requests(&[
         request("lib.tb_a.t1", &[("opt-level", "off")]),
@@ -455,8 +481,67 @@ fn request_options_override_the_configuration() {
     assert_eq!(
         plan.diagnostics,
         [Diagnostic::warning(
-            "requests with different run options match 'Lib.tb_a.t1'; it runs once, with those of \
-             'lib.tb_a.t1'"
+            "requests with different run options or seeds match 'Lib.tb_a.t1'; it runs once, with \
+             those of 'lib.tb_a.t1'"
+        )]
+    );
+}
+
+/// A request's seed choice picks the seed of its runs: a value wins over the configuration's
+/// seed, `last` takes the stored seed or falls back to the configuration's, and requests with
+/// different seeds that match one testcase give a warning.
+#[test]
+fn request_seeds_choose_the_seed() {
+    let mut fixture = Fixture::new();
+    fixture.add("/ws/tb_a.vhd", &testbench("tb_a", "", &["t1", "t2"]));
+    fixture.sim_options.seed = Some("config-seed".to_owned());
+    let request = |pattern: &str, seed: Option<SeedChoice>| SimulationRequest {
+        pattern: pattern.to_owned(),
+        seed,
+        ..SimulationRequest::default()
+    };
+    let given = || Some(SeedChoice::Value("0123456789abcdef".to_owned()));
+    let drawn = |seed: &str, missing_last: bool| DrawnSeed {
+        value: seed.to_owned(),
+        missing_last,
+    };
+    let stored = || Some("fedcba9876543210".to_owned());
+    // The first test of a plan of the one request of `seed`.
+    let first = |of: &Fixture, seed| {
+        let mut plan = of.plan_requests(&[request("*", seed)]);
+        assert_eq!(plan.diagnostics, []);
+        plan.tests.remove(0)
+    };
+
+    assert_eq!(
+        first(&fixture, given()).seed(stored),
+        drawn("0123456789abcdef", false)
+    );
+    let last = first(&fixture, Some(SeedChoice::Last));
+    assert_eq!(last.seed(stored), drawn("fedcba9876543210", false));
+    assert_eq!(last.seed(|| None), drawn("config-seed", true));
+    assert_eq!(
+        first(&fixture, None).seed(stored),
+        drawn("config-seed", false)
+    );
+
+    // Without a configured seed, the fallback of `last` is a new one.
+    fixture.sim_options.seed = None;
+    let fallback = first(&fixture, Some(SeedChoice::Last)).seed(|| None);
+    assert!(fallback.missing_last);
+    assert_eq!(fallback.value.len(), 16);
+
+    let conflicting = fixture.plan_requests(&[
+        request("lib.tb_a.t1", given()),
+        request("*", Some(SeedChoice::Last)),
+    ]);
+    assert_eq!(conflicting.tests[0].seed(stored).value, "0123456789abcdef");
+    assert_eq!(conflicting.tests[1].seed(stored).value, "fedcba9876543210");
+    assert_eq!(
+        conflicting.diagnostics,
+        [Diagnostic::warning(
+            "requests with different run options or seeds match 'Lib.tb_a.t1'; it runs once, with \
+             those of 'lib.tb_a.t1'"
         )]
     );
 }
