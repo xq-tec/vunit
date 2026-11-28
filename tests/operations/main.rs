@@ -1556,6 +1556,17 @@ async fn simulates_and_records_results() {
     assert!(failed.started_at <= failed.finished_at);
     // A failed run completed, so it measured the duration.
     assert!(failed.duration_ms.is_some());
+    // Every result and its event keep the seed of the run.
+    assert!(
+        saved
+            .values()
+            .all(|result| result.seed.as_deref() == Some("0123456789abcdef")),
+        "{saved:?}"
+    );
+    assert!(run.events.iter().all(|event| match event {
+        SimulationEvent::TestFinished { seed, .. } => seed.as_deref() == Some("0123456789abcdef"),
+        _ => true,
+    }));
 
     // A rerun replaces the output directory.
     let stale = fail_paths.dir.join("stale.txt");
@@ -2261,6 +2272,10 @@ async fn cancel_terminates_and_skips_simulations() {
         run.event_names()
             .contains(&("test_finished", "lib.tb_tests.slow".to_owned()))
     );
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        SimulationEvent::TestFinished { name, seed: None, .. } if name == "lib.tb_tests.slow"
+    )));
     let saved = TestResults::load(&workspace.layout).results;
     assert_eq!(saved["lib.tb_tests.slow"], previous);
     assert_eq!(
@@ -2297,8 +2312,9 @@ async fn simulation_spawn_failure_fails_the_test() {
     let paths = TestOutputPaths::new(&workspace.layout, "lib.tb_tests.pass");
     let output = fs::read_to_string(&paths.output_file).expect("output.txt");
     assert!(output.contains(&failed_to_run), "{output}");
-    // A simulator that didn't run doesn't measure the duration.
+    // A simulator that didn't run doesn't measure the duration and has no seed.
     assert_eq!(results.snapshot()["lib.tb_tests.pass"].duration_ms, None);
+    assert_eq!(results.snapshot()["lib.tb_tests.pass"].seed, None);
     assert!(
         run.events
             .iter()
@@ -2323,6 +2339,7 @@ async fn run_options_that_set_a_simulation_key_fail_the_test() {
     let output = fs::read_to_string(&paths.output_file).expect("output.txt");
     assert!(output.contains(expected), "{output}");
     assert!(workspace.take_log().is_empty());
+    assert_eq!(results.snapshot()["lib.tb_tests.pass"].seed, None);
 }
 
 /// Compiles the UART example of VUnit (`tests/operations/uart`) with the real analyzer and

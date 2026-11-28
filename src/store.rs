@@ -866,6 +866,13 @@ pub struct TestResult {
     /// value can predict the duration of the next run. `None` if no run has completed yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// The seed of the run, 16 hex digits, which the first line of its `output.txt` names; `None`
+    /// if the simulator didn't start.
+    ///
+    /// Unlike [`duration_ms`](Self::duration_ms), a result without a seed doesn't keep the
+    /// previous one, so the seed always belongs to the result's `output.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
 }
 
 /// The last result of every testcase (`results.json`).
@@ -927,7 +934,8 @@ impl ResultStore {
 
     /// Records the result of `testcase` and saves the results.
     ///
-    /// A result without [`TestResult::duration_ms`] keeps the duration of the previous result.
+    /// A result without [`TestResult::duration_ms`] keeps the duration of the previous result;
+    /// one without [`TestResult::seed`] doesn't keep its seed.
     ///
     /// # Errors
     ///
@@ -1079,6 +1087,7 @@ mod tests {
             finished_at: Timestamp(2_500),
             output_path: "/ws/risim-out/test_output/x/output.txt".into(),
             duration_ms: (outcome != TestOutcome::Cancelled).then_some(1_400),
+            seed: None,
         }
     }
 
@@ -1156,6 +1165,35 @@ mod tests {
         let results = ResultStore::load(&layout).snapshot();
         assert_eq!(results["lib.tb.a"].outcome, TestOutcome::Passed);
         assert_eq!(results["lib.tb.a"].duration_ms, None);
+        assert_eq!(results["lib.tb.a"].seed, None);
+    }
+
+    #[test]
+    fn results_keep_their_seed() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let seeded = TestResult {
+            seed: Some("0123456789abcdef".to_owned()),
+            ..result(TestOutcome::Failed)
+        };
+        store.record("lib.tb.a", seeded).unwrap();
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(text.contains(r#""seed":"0123456789abcdef""#), "{text}");
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"]
+                .seed
+                .as_deref(),
+            Some("0123456789abcdef")
+        );
+
+        // A later run without a seed, such as a spawn failure, doesn't inherit it.
+        store
+            .record("lib.tb.a", result(TestOutcome::Failed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].seed, None);
+        assert_eq!(ResultStore::load(&layout).snapshot()["lib.tb.a"].seed, None);
     }
 
     /// The owner record of the tests' locks.
@@ -1258,6 +1296,7 @@ mod tests {
             finished_at: Timestamp(2),
             output_path: "output.txt".into(),
             duration_ms: Some(1),
+            seed: None,
         };
 
         // `risim-out/` is missing: nothing creates it.

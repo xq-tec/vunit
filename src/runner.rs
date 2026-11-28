@@ -31,6 +31,8 @@
 //!   before it started keeps its previous result, since its output directory is unchanged.
 //!   The recorded duration is that of the last run that completed (passed or failed), so it can
 //!   predict the next run.
+//!   A result keeps the seed of its run, which the first line of its `output.txt` names; a run
+//!   whose simulator didn't start has none.
 //!
 //! Differences from VUnit:
 //!
@@ -539,6 +541,8 @@ pub enum SimulationEvent {
         output_path: Utf8PathBuf,
         /// How long the simulator ran; zero if it didn't start.
         duration: Duration,
+        /// The seed of the run, 16 hex digits; `None` if the simulator didn't start.
+        seed: Option<String>,
     },
     /// A problem with a simulation: a spawn failure, an unreadable results file, or a pattern
     /// that matches nothing or can't run in GUI mode.
@@ -742,6 +746,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
                         outcome: TestOutcome::Failed,
                         output_path: output_files[index].clone(),
                         duration: Duration::ZERO,
+                        seed: None,
                     });
                 }
             },
@@ -898,6 +903,7 @@ fn cancelled_before_start(
         outcome: TestOutcome::Cancelled,
         output_path: test.paths.output_file.clone(),
         duration: Duration::ZERO,
+        seed: None,
     });
     (TestOutcome::Cancelled, Vec::new())
 }
@@ -907,6 +913,8 @@ fn cancelled_before_start(
 ///
 /// The test first gets the lease of its threads; a cancel while it waits for the lease counts
 /// as a cancel before the start.
+/// Its result and [`SimulationEvent::TestFinished`] carry the seed of the run once the simulator
+/// was spawned, also if it is cancelled afterwards; a run that failed before has none.
 async fn run_test(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -932,8 +940,12 @@ async fn run_test(
     let started = Instant::now();
     let mut diagnostics = Vec::new();
     // Only a simulator that ran to an outcome measures the duration of the test.
-    let (executed, handover) = execute(test, context, lease).await;
-    let (outcome, completed) = match executed {
+    let Executed {
+        outcome,
+        seed,
+        handover,
+    } = execute(test, context, lease).await;
+    let (outcome, completed) = match outcome {
         Ok(outcome) => (outcome, outcome != TestOutcome::Cancelled),
         Err(message) => {
             append_to_output(&test.paths.output_file, &message);
@@ -949,6 +961,7 @@ async fn run_test(
         finished_at: Timestamp::now(),
         output_path: test.paths.output_file.clone(),
         duration_ms: completed.then(|| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        seed: seed.clone(),
     };
     // Recording writes and syncs `results.json`, which mustn't block the runtime.
     let results = Arc::clone(&context.results);
@@ -973,12 +986,14 @@ async fn run_test(
         outcome,
         output_path: test.paths.output_file.clone(),
         duration,
+        seed,
     });
     (outcome, diagnostics, handover)
 }
 
 /// Prepares the output directory, runs the simulator with the run options of `lease`, and reads
-/// the results; returns the outcome, and the simulator if it ended held.
+/// the results; returns the outcome, the seed once the simulator was spawned, and the simulator
+/// if it ended held.
 ///
 /// The lease is kept until the simulator exits or is handed over; a lease that wasn't granted
 /// fails the test.
@@ -986,14 +1001,43 @@ async fn execute(
     test: &PlannedTest,
     context: &SimulationContext,
     lease: Result<Lease, String>,
-) -> (Result<TestOutcome, String>, Option<Handover>) {
-    let (exit_success, handover) = match run_simulator(test, context, lease).await {
-        Ok(SimulatorEnd::Exited { success }) => (success, None),
-        Ok(SimulatorEnd::Held { success, handover }) => (success, Some(*handover)),
-        Ok(SimulatorEnd::Cancelled) => return (Ok(TestOutcome::Cancelled), None),
-        Err(message) => return (Err(message), None),
+) -> Executed {
+    let (end, seed) = match run_simulator(test, context, lease).await {
+        Ok(ran) => ran,
+        Err(message) => {
+            return Executed {
+                outcome: Err(message),
+                seed: None,
+                handover: None,
+            };
+        },
     };
-    (read_outcome(test, exit_success), handover)
+    let (exit_success, handover) = match end {
+        SimulatorEnd::Exited { success } => (success, None),
+        SimulatorEnd::Held { success, handover } => (success, Some(*handover)),
+        SimulatorEnd::Cancelled => {
+            return Executed {
+                outcome: Ok(TestOutcome::Cancelled),
+                seed: Some(seed),
+                handover: None,
+            };
+        },
+    };
+    Executed {
+        outcome: read_outcome(test, exit_success),
+        seed: Some(seed),
+        handover,
+    }
+}
+
+/// What [`execute`] learned about a run.
+struct Executed {
+    /// The outcome, or why the test failed without one.
+    outcome: Result<TestOutcome, String>,
+    /// The seed, once the simulator was spawned.
+    seed: Option<String>,
+    /// The simulator, if it ended held.
+    handover: Option<Handover>,
 }
 
 /// How the simulator of a test ended.
@@ -1016,12 +1060,15 @@ struct Handover {
 }
 
 /// Prepares the output directory and runs the simulator with the run options of `lease`, until
-/// it exits, is cancelled, or ends held.
+/// it exits, is cancelled, or ends held; returns how it ended, with the seed of the run.
+///
+/// A failure to prepare, lease, build the command line, or spawn the simulator is an error, and
+/// the run has no seed.
 async fn run_simulator(
     test: &PlannedTest,
     context: &SimulationContext,
     lease: Result<Lease, String>,
-) -> Result<SimulatorEnd, String> {
+) -> Result<(SimulatorEnd, String), String> {
     test.paths.prepare().map_err(|error| {
         format!(
             "failed to prepare the output directory {}: {error}",
@@ -1052,7 +1099,7 @@ async fn run_simulator(
     )
     .await
     .map_err(|error| format!("failed to run {}: {error}", context.simulator.path()))?;
-    Ok(match outcome {
+    let end = match outcome {
         HeldOutcome::Ended(process::Outcome::Exited(status)) => SimulatorEnd::Exited {
             success: status.success(),
         },
@@ -1064,7 +1111,8 @@ async fn run_simulator(
                 guard: lease.guard,
             }),
         },
-    })
+    };
+    Ok((end, seed))
 }
 
 /// The outcome of a simulation of `test` that ended, given whether its exit status was a

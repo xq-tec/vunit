@@ -275,6 +275,8 @@ pub enum WorkspaceEventKind {
         ///
         /// Zero if it never started.
         duration: Duration,
+        /// The seed of the run, 16 hex digits; `None` if the simulator didn't start.
+        seed: Option<String>,
     },
     /// All testcases of a simulate operation are done.
     SimulationFinished {
