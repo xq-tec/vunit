@@ -105,48 +105,6 @@ fn main() -> ExitCode {
     let args = Arguments::from_args();
     let trials = vec![
         trial(
-            "compiles_in_order_and_incrementally",
-            compiles_in_order_and_incrementally,
-        ),
-        trial("failure_skips_dependents", failure_skips_dependents),
-        trial(
-            "files_of_a_library_compile_in_one_batch",
-            files_of_a_library_compile_in_one_batch,
-        ),
-        trial(
-            "obsolete_reports_recompile_their_files",
-            obsolete_reports_recompile_their_files,
-        ),
-        trial(
-            "crash_fails_the_files_without_errors",
-            crash_fails_the_files_without_errors,
-        ),
-        trial("independent_libraries_compile_in_parallel", || {
-            parallelism(4, true)
-        }),
-        trial("semaphore_limits_parallelism", || parallelism(1, false)),
-        trial(
-            "diagnostics_are_live_and_persisted",
-            diagnostics_are_live_and_persisted,
-        ),
-        trial(
-            "unparsable_failure_output_becomes_a_diagnostic",
-            unparsable_failure_output,
-        ),
-        trial(
-            "cancel_terminates_the_process_tree",
-            cancel_terminates_the_process_tree,
-        ),
-        trial(
-            "simulator_change_recompiles_everything",
-            simulator_change_recompiles_everything,
-        ),
-        trial("spawn_failure_fails_the_file", spawn_failure_fails_the_file),
-        trial(
-            "dependency_cycle_fails_the_compile",
-            dependency_cycle_fails_the_compile,
-        ),
-        trial(
             "detect_rejects_other_programs",
             detect_rejects_other_programs,
         ),
@@ -191,11 +149,69 @@ fn main() -> ExitCode {
             env::var_os("RISIM_RUNNER").is_none() || env::var_os("RISIM_ANALYZER").is_none(),
         ),
     ];
-    let trials = [trials, sv_trials(), held_trials(), workspace::trials()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let trials = [
+        compile_trials(),
+        trials,
+        sv_trials(),
+        held_trials(),
+        workspace::trials(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     libtest_mimic::run(&args, trials).exit_code()
+}
+
+/// The trials of compiles and their diagnostics.
+fn compile_trials() -> Vec<Trial> {
+    vec![
+        trial(
+            "compiles_in_order_and_incrementally",
+            compiles_in_order_and_incrementally,
+        ),
+        trial("failure_skips_dependents", failure_skips_dependents),
+        trial(
+            "files_of_a_library_compile_in_one_batch",
+            files_of_a_library_compile_in_one_batch,
+        ),
+        trial(
+            "obsolete_reports_recompile_their_files",
+            obsolete_reports_recompile_their_files,
+        ),
+        trial(
+            "crash_fails_the_files_without_errors",
+            crash_fails_the_files_without_errors,
+        ),
+        trial("independent_libraries_compile_in_parallel", || {
+            parallelism(4, true)
+        }),
+        trial("semaphore_limits_parallelism", || parallelism(1, false)),
+        trial(
+            "diagnostics_are_live_and_persisted",
+            diagnostics_are_live_and_persisted,
+        ),
+        trial(
+            "unparsable_failure_output_becomes_a_diagnostic",
+            unparsable_failure_output,
+        ),
+        trial(
+            "compile_diagnostics_carry_their_code_and_notes",
+            compile_diagnostics_carry_their_code_and_notes,
+        ),
+        trial(
+            "cancel_terminates_the_process_tree",
+            cancel_terminates_the_process_tree,
+        ),
+        trial(
+            "simulator_change_recompiles_everything",
+            simulator_change_recompiles_everything,
+        ),
+        trial("spawn_failure_fails_the_file", spawn_failure_fails_the_file),
+        trial(
+            "dependency_cycle_fails_the_compile",
+            dependency_cycle_fails_the_compile,
+        ),
+    ]
 }
 
 /// The trials of SystemVerilog and Verilog files.
@@ -1026,6 +1042,53 @@ async fn unparsable_failure_output() {
     assert!(diagnostics[1].message.contains("something odd happened"));
     assert_eq!(diagnostics[1].file.as_ref(), Some(&pkg));
     assert_eq!(diagnostics[1].range, None);
+}
+
+/// Compile diagnostics keep the analyzer's code and relaxability, and a report in an include file
+/// has its includer in `related`.
+async fn compile_diagnostics_carry_their_code_and_notes() {
+    let mut workspace = Workspace::new().await;
+    workspace.write(
+        "src/pkg.vhd",
+        "-- fake: warning look here\npackage pkg is end package;\n",
+    );
+    workspace.write(
+        "src/tb_pkg.vhd",
+        &format!("use work.pkg.all;\n{}", testbench("tb_pkg", "")),
+    );
+    workspace.write("rtl/defs.svh", "`define W 8\n");
+    workspace.write(
+        "rtl/b.sv",
+        "`include \"defs.svh\"\n// -- fake: include-error rtl/defs.svh broken\nmodule b;\nendmodule\n",
+    );
+    workspace.spec.add_library("lib", ["src/*.vhd"]);
+    workspace.spec.add_library("rtl", ["rtl/*.sv"]);
+    let run = workspace.compile(&mut CompileState::default()).await;
+    let diagnostics = |library: &str, path: &str| {
+        let key = FileKey::new(library, &workspace.root.join(path));
+        run.report
+            .diagnostics
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let warnings = diagnostics("lib", "src/pkg.vhd");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    assert_eq!(warning.severity, Severity::Warning);
+    assert_eq!(warning.code.as_deref(), Some("fake"));
+    assert_eq!(warning.relaxable, Some(false));
+    assert!(warning.related.is_empty());
+
+    let errors = diagnostics("rtl", "rtl/b.sv");
+    let error = errors.first().expect("the include error");
+    assert_eq!(error.code.as_deref(), Some("fake"));
+    let related: Vec<(&str, &str)> = error
+        .related
+        .iter()
+        .map(|note| (note.message.as_str(), file_name(note.file.as_str())))
+        .collect();
+    assert_eq!(related, [("included from here", "b.sv")]);
 }
 
 async fn cancel_terminates_the_process_tree() {

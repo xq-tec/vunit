@@ -734,6 +734,10 @@ pub struct CompileState {
     pub compiling: bool,
 }
 
+/// The version of `state.json`; a change discards every compiled library.
+///
+/// Optional fields, such as those that diagnostics gained, load from older files through their
+/// serde defaults and need no bump.
 const STATE_VERSION: u32 = 1;
 
 impl CompileState {
@@ -1404,6 +1408,52 @@ mod tests {
         assert_eq!(CompileState::load(&layout), state);
         let text = fs::read_to_string(layout.state_file()).unwrap();
         assert!(text.contains(r#""lib:/a.vhd""#), "{text}");
+    }
+
+    #[test]
+    fn diagnostics_without_codes_load_and_codes_round_trip() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        // A `state.json` of a version that didn't know codes, relaxability, and notes.
+        let key = "07".repeat(32);
+        fs::write(
+            layout.state_file(),
+            format!(
+                r#"{{"version":{STATE_VERSION},"simulator":null,"files":{{"lib:/a.vhd":{{"compile_key":"{key}","diagnostics":[{{"severity":"warning","message":"w","file":"/a.vhd"}}]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let loaded = CompileState::load(&layout);
+        let file = &loaded.files[&FileKey::new("lib", Utf8Path::new("/a.vhd"))];
+        assert_eq!(
+            file.diagnostics,
+            [Diagnostic::warning("w").in_file("/a.vhd")]
+        );
+
+        let range = Some(crate::diagnostics::Range {
+            start: crate::diagnostics::Position::new(1, 2),
+            end: crate::diagnostics::Position::new(1, 3),
+        });
+        let mut state = loaded;
+        state
+            .files
+            .get_mut(&FileKey::new("lib", Utf8Path::new("/a.vhd")))
+            .unwrap()
+            .diagnostics = vec![
+            Diagnostic::warning("w")
+                .in_file("/a.vhd")
+                .at(range)
+                .with_code("c")
+                .with_relaxable(true)
+                .with_related(vec![crate::DiagnosticNote {
+                    message: "here".to_owned(),
+                    file: "/b.vhd".into(),
+                    range,
+                }]),
+        ];
+        state.save(&layout).unwrap();
+        assert_eq!(CompileState::load(&layout), state);
     }
 
     #[test]

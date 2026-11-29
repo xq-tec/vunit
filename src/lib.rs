@@ -56,6 +56,7 @@ pub mod watch;
 pub mod workspace;
 
 pub use crate::diagnostics::Diagnostic;
+pub use crate::diagnostics::DiagnosticNote;
 pub use crate::diagnostics::DiagnosticSource;
 pub use crate::diagnostics::error_chain;
 pub use crate::discovery::Testcase;

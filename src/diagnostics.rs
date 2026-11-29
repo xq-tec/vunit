@@ -98,6 +98,31 @@ pub struct Diagnostic {
     /// The range in `file` the message refers to, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
+    /// The analyzer's code, such as `type-mismatch`; `None` for riSim's own checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Whether relaxed mode turns the error into a warning, or made this warning of one.
+    ///
+    /// `None` where the producer doesn't know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaxable: Option<bool>,
+    /// The notes of the report that have a location on disk.
+    ///
+    /// They also follow the diagnostic as separate [`Severity::Note`] diagnostics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<DiagnosticNote>,
+}
+
+/// A located note of a [`Diagnostic`], such as the previous declaration of a duplicate one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DiagnosticNote {
+    /// The human-readable message.
+    pub message: String,
+    /// The file the note points to.
+    pub file: Utf8PathBuf,
+    /// The range in `file` the note points to, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<Range>,
 }
 
 impl Diagnostic {
@@ -118,6 +143,9 @@ impl Diagnostic {
             message: message.into(),
             file: None,
             range: None,
+            code: None,
+            relaxable: None,
+            related: Vec::new(),
         }
     }
 
@@ -132,6 +160,27 @@ impl Diagnostic {
     #[must_use]
     pub const fn at(mut self, range: Option<Range>) -> Self {
         self.range = range;
+        self
+    }
+
+    /// Sets the analyzer's code.
+    #[must_use]
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// Sets whether relaxed mode turns the error into a warning.
+    #[must_use]
+    pub const fn with_relaxable(mut self, relaxable: bool) -> Self {
+        self.relaxable = Some(relaxable);
+        self
+    }
+
+    /// Sets the located notes.
+    #[must_use]
+    pub fn with_related(mut self, related: Vec<DiagnosticNote>) -> Self {
+        self.related = related;
         self
     }
 }
@@ -274,6 +323,10 @@ pub struct AnalysisReport {
     /// Further information, each with an optional location.
     #[serde(default)]
     pub notes: Vec<ReportNote>,
+    /// Whether relaxed mode turns the error into a warning, or made this warning of one;
+    /// hydrolyze always writes it.
+    #[serde(default)]
+    pub relaxable: bool,
 }
 
 /// A location of a JSON report.
@@ -355,7 +408,11 @@ impl AnalysisReport {
     }
 
     /// Converts the report into diagnostics: the report itself, then one note per note with a
-    /// location on disk. Notes without such a location are appended to the message.
+    /// location on disk.
+    ///
+    /// The report's diagnostic carries the code, whether it is relaxable, and the located notes
+    /// as `related`; the located notes also follow it as separate notes, for clients that don't
+    /// read `related`. Notes without a location on disk are appended to the message.
     ///
     /// Relative paths are resolved against `cwd`; `source` returns the contents of a file, for
     /// converting byte offsets. A report without a location on disk is attached to `file`, the
@@ -367,7 +424,7 @@ impl AnalysisReport {
         mut source: impl FnMut(&Utf8Path) -> Option<&'source [u8]>,
     ) -> Vec<Diagnostic> {
         let mut message = self.message.clone();
-        let mut notes = Vec::new();
+        let mut related = Vec::new();
         for note in &self.notes {
             let located = note.location.as_ref().and_then(|location| {
                 let path = location.path(cwd)?;
@@ -375,17 +432,30 @@ impl AnalysisReport {
                 Some((path, range))
             });
             if let Some((path, range)) = located {
-                notes.push(
-                    Diagnostic::new(Severity::Note, note.message.clone())
-                        .in_file(path)
-                        .at(range),
-                );
+                related.push(DiagnosticNote {
+                    message: note.message.clone(),
+                    file: path,
+                    range,
+                });
             } else {
                 message.push('\n');
                 message.push_str(&note.message);
             }
         }
-        let diagnostic = Diagnostic::new(self.severity, message);
+        let notes: Vec<Diagnostic> = related
+            .iter()
+            .map(|note| {
+                Diagnostic::new(Severity::Note, note.message.clone())
+                    .in_file(note.file.clone())
+                    .at(note.range)
+            })
+            .collect();
+        let mut diagnostic = Diagnostic::new(self.severity, message)
+            .with_relaxable(self.relaxable)
+            .with_related(related);
+        if let Some(code) = &self.code {
+            diagnostic = diagnostic.with_code(code.clone());
+        }
         let diagnostic = match self
             .location
             .as_ref()
@@ -475,6 +545,20 @@ mod tests {
                 message: "m".to_owned(),
                 location: None,
                 notes: Vec::new(),
+                relaxable: false,
+            })
+        );
+        assert_eq!(
+            ReportLine::parse(
+                r#"{"type":"diagnostic","severity":"error","code":"x","message":"m","relaxable":true}"#
+            ),
+            ReportLine::Diagnostic(AnalysisReport {
+                severity: Severity::Error,
+                code: Some("x".to_owned()),
+                message: "m".to_owned(),
+                location: None,
+                notes: Vec::new(),
+                relaxable: true,
             })
         );
     }
@@ -502,6 +586,10 @@ mod tests {
                 (path == "/root/src/e.vhd").then_some(source.as_bytes())
             },
         );
+        let note_range = Some(Range {
+            start: Position::new(1, 1),
+            end: Position::new(1, 2),
+        });
         assert_eq!(
             diagnostics,
             [
@@ -510,13 +598,17 @@ mod tests {
                     .at(Some(Range {
                         start: Position::new(2, 11),
                         end: Position::new(2, 11),
-                    })),
+                    }))
+                    .with_code("c")
+                    .with_relaxable(false)
+                    .with_related(vec![DiagnosticNote {
+                        message: "declared here".to_owned(),
+                        file: "/abs/p.vhd".into(),
+                        range: note_range,
+                    }]),
                 Diagnostic::new(Severity::Note, "declared here")
                     .in_file("/abs/p.vhd")
-                    .at(Some(Range {
-                        start: Position::new(1, 1),
-                        end: Position::new(1, 2),
-                    })),
+                    .at(note_range),
             ]
         );
         assert_eq!(read, ["/abs/p.vhd", "/root/src/e.vhd"]);
@@ -539,8 +631,40 @@ mod tests {
             });
         assert_eq!(
             diagnostics,
-            [Diagnostic::error("cannot read").in_file("/root/a.vhd")]
+            [Diagnostic::error("cannot read")
+                .in_file("/root/a.vhd")
+                .with_code("io")
+                .with_relaxable(false)]
         );
+    }
+
+    #[test]
+    fn reports_carry_code_relaxable_and_located_notes() {
+        let report = parse_report(
+            r#"{"type":"diagnostic","severity":"error","code":"protected-type-required","message":"m","relaxable":true,"location":{"file":"a.vhd","start":{"line":1,"column":1,"offset":0},"end":{"line":1,"column":2,"offset":1}},"notes":[{"message":"here","location":{"file":"b.vhd"}}]}"#,
+        );
+        let diagnostics =
+            report.to_diagnostics(Utf8Path::new("/root"), Utf8Path::new("/root/a.vhd"), |_| {
+                None
+            });
+        let [main, note] = diagnostics.as_slice() else {
+            panic!("expected two diagnostics: {diagnostics:?}");
+        };
+        assert_eq!(main.code.as_deref(), Some("protected-type-required"));
+        assert_eq!(main.relaxable, Some(true));
+        assert_eq!(
+            main.related,
+            [DiagnosticNote {
+                message: "here".to_owned(),
+                file: "/root/b.vhd".into(),
+                range: None,
+            }]
+        );
+        assert_eq!(
+            *note,
+            Diagnostic::new(Severity::Note, "here").in_file("/root/b.vhd")
+        );
+        assert_eq!(note.code, None);
     }
 
     #[test]
