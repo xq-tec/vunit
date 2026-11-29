@@ -43,8 +43,8 @@
 //! `[options]` can also be written inline, `options = { relaxed = true }`, which stays correct
 //! anywhere above the tables.
 //! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
-//! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, and `opt.<name>` of every
-//! simulation ([`SimOptions::run_options`]); the run options of a
+//! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `skipped-constructs`, and
+//! `opt.<name>` of every simulation ([`SimOptions::run_options`]); the run options of a
 //! configuration go over them ([`SimOptions::overridden_by`]).
 //! `relaxed = false` is the same as no key.
 //!
@@ -139,8 +139,8 @@ pub struct ReadError {
 /// Reads and parses the configuration file at `path`.
 ///
 /// `check_run_options` checks the run options of its `[options]` table (`relaxed`,
-/// `opt-level`, `opt`, and the snapshot keys), one key at a time; a key that it rejects is an
-/// error and isn't applied.
+/// `opt-level`, `opt`, the snapshot keys, and `skipped-constructs`), one key at a time; a key that
+/// it rejects is an error and isn't applied.
 ///
 /// # Errors
 ///
@@ -187,7 +187,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 }
 
 /// The keys of `[options]` that are project level only: the run options.
-const PROJECT_KEYS: [&str; 7] = [
+const PROJECT_KEYS: [&str; 8] = [
     "relaxed",
     "opt-level",
     "opt",
@@ -195,7 +195,12 @@ const PROJECT_KEYS: [&str; 7] = [
     "snapshot-interval",
     "snapshot-keep",
     "snapshot-memory",
+    SKIPPED_CONSTRUCTS,
 ];
+
+/// The run option of what riSim does with the SystemVerilog verification constructs that it
+/// skips, `"warn"` or `"error"`.
+const SKIPPED_CONSTRUCTS: &str = "skipped-constructs";
 
 /// The keys of `[options]` that a library can set too.
 const SHARED_KEYS: [&str; 6] = [
@@ -553,6 +558,9 @@ impl Parser<'_> {
                 "snapshots" | "snapshot-interval" | "snapshot-keep" | "snapshot-memory" => {
                     self.snapshot_option(key, &entry, value_span, run_options);
                 },
+                SKIPPED_CONSTRUCTS => {
+                    self.skipped_constructs_option(key, entry, value_span, run_options);
+                },
                 "opt" => match entry {
                     toml::Value::Table(modes) => self.opt_modes(modes, table, run_options),
                     _ => self.diagnostic(
@@ -596,6 +604,35 @@ impl Parser<'_> {
         } else {
             let message = format!("{what} is {}, not {entry}", kind.description());
             self.diagnostic(Severity::Error, message, span);
+        }
+    }
+
+    /// Adds the key `key`, `skipped-constructs`, of `[options]` with the value `entry` at `span`
+    /// to `run_options` as the run option of the same name, if it is `"warn"` or `"error"` and
+    /// the check accepts it.
+    fn skipped_constructs_option(
+        &mut self,
+        key: String,
+        entry: toml::Value,
+        span: Option<ops::Range<usize>>,
+        run_options: &mut RunOptions,
+    ) {
+        match entry {
+            toml::Value::String(mode) if mode == "warn" || mode == "error" => {
+                self.run_option(
+                    key,
+                    mode.into(),
+                    "'skipped-constructs' in [options]",
+                    span,
+                    run_options,
+                );
+            },
+            other => {
+                let message = format!(
+                    "'skipped-constructs' in [options] is \"warn\" or \"error\", not {other}"
+                );
+                self.diagnostic(Severity::Error, message, span);
+            },
         }
     }
 
@@ -1362,16 +1399,16 @@ files = []
                     Severity::Error,
                     "unknown option 'colour' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding",
+                     skipped-constructs, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding",
                     Some(Position::new(2, 1))
                 ),
                 (
                     Severity::Error,
                     "unknown option 'top' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding",
+                     skipped-constructs, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1462,9 +1499,9 @@ files = []
                 Severity::Error,
                 "unknown option 'libraries' in [options]; expected one of: relaxed, opt-level, \
                  opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                 include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                 encoding; keys after the [options] header belong to it, so put them above \
-                 the header, or write options = { … }",
+                 skipped-constructs, include-dirs, defines, compilation-unit, keywords, \
+                 default-timescale, encoding; keys after the [options] header belong to it, so \
+                 put them above the header, or write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -2409,6 +2446,60 @@ wake-guards = "off"
         );
     }
 
+    /// `skipped-constructs` becomes the run option of the same name; another value or type is an
+    /// error at the value, and is left out.
+    #[test]
+    fn options_table_takes_skipped_constructs() {
+        let config = parse_str("[options]\nskipped-constructs = \"error\"\n");
+        assert_eq!(messages(&config), []);
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([(
+                "skipped-constructs".to_owned(),
+                "error".into()
+            )]))
+        );
+        let warn = parse_str("options = { skipped-constructs = \"warn\" }\n");
+        assert_eq!(messages(&warn), []);
+        assert_eq!(
+            warn.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([(
+                "skipped-constructs".to_owned(),
+                "warn".into()
+            )]))
+        );
+        for (value, shown) in [("\"ignore\"", "\"ignore\""), ("true", "true")] {
+            let wrong = parse_str(&format!("[options]\nskipped-constructs = {value}\n"));
+            assert_eq!(
+                messages(&wrong),
+                [(
+                    Severity::Error,
+                    format!(
+                        "'skipped-constructs' in [options] is \"warn\" or \"error\", not {shown}"
+                    )
+                    .as_str(),
+                    Some(Position::new(2, 22))
+                )]
+            );
+            assert_eq!(
+                wrong.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::new())
+            );
+        }
+        // A project-level key, as the other run options.
+        let library = parse_str(
+            "[libraries.lib]\nfiles = []\noptions = { skipped-constructs = \"error\" }\n",
+        );
+        assert_eq!(
+            messages(&library),
+            [(
+                Severity::Error,
+                "'skipped-constructs' is a project option; set it in [options]",
+                Some(Position::new(3, 13))
+            )]
+        );
+    }
+
     /// A table in `[options.opt]` is an error that names the quoted form, also an empty one, and
     /// a mode that isn't a string is an error at the mode; other keys of `[options]` are unknown,
     /// also those of other run options.
@@ -2433,8 +2524,8 @@ loops = "on"
                     Severity::Error,
                     "unknown option 'finish-after' in [options]; expected one of: relaxed, \
                      opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
-                     snapshot-memory, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding",
+                     snapshot-memory, skipped-constructs, include-dirs, defines, \
+                     compilation-unit, keywords, default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
