@@ -17,7 +17,7 @@
 //! ├── libraries/<lib>/          library archives (`<lib>.hlib`)
 //! ├── compile_output/<lib>/<file-stem>_<hash>.txt
 //! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results}
-//! └── results.json              last result per testcase
+//! └── results.json              last result per testcase, with the digest of a failed test's output
 //! ```
 //!
 //! AI NOTICE: Generated, minimally reviewed.
@@ -51,6 +51,7 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::diagnostics::Diagnostic;
+use crate::digest::TestDigest;
 use crate::simulator::SimulatorIdentity;
 pub use crate::sources::OUTPUT_DIR;
 use crate::sync::lock_unpoisoned;
@@ -877,6 +878,12 @@ pub struct TestResult {
     /// previous one, so the seed always belongs to the result's `output.txt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
+    /// The digest of the run's `output.txt`, for a failed test; `None` otherwise, or if the file
+    /// couldn't be read.
+    ///
+    /// Like [`seed`](Self::seed), it always belongs to the result's `output.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<TestDigest>,
 }
 
 /// The last result of every testcase (`results.json`).
@@ -1100,6 +1107,7 @@ mod tests {
             output_path: "/ws/risim-out/test_output/x/output.txt".into(),
             duration_ms: (outcome != TestOutcome::Cancelled).then_some(1_400),
             seed: None,
+            digest: None,
         }
     }
 
@@ -1178,6 +1186,7 @@ mod tests {
         assert_eq!(results["lib.tb.a"].outcome, TestOutcome::Passed);
         assert_eq!(results["lib.tb.a"].duration_ms, None);
         assert_eq!(results["lib.tb.a"].seed, None);
+        assert_eq!(results["lib.tb.a"].digest, None);
     }
 
     #[test]
@@ -1212,6 +1221,40 @@ mod tests {
         assert_eq!(store.snapshot()["lib.tb.a"].seed, None);
         assert_eq!(store.seed_of("lib.tb.a"), None);
         assert_eq!(ResultStore::load(&layout).snapshot()["lib.tb.a"].seed, None);
+    }
+
+    #[test]
+    fn results_keep_their_digest() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let digest = TestDigest {
+            counts: crate::digest::ReportCounts {
+                error: 2,
+                ..Default::default()
+            },
+            end_time_fs: Some(1_000),
+            output_lines: 7,
+            ..TestDigest::default()
+        };
+        let failed = TestResult {
+            digest: Some(digest.clone()),
+            ..result(TestOutcome::Failed)
+        };
+        store.record("lib.tb.a", failed).unwrap();
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(text.contains(r#""output_lines":7"#), "{text}");
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"].digest,
+            Some(digest)
+        );
+
+        // A later result without a digest doesn't inherit it.
+        store
+            .record("lib.tb.a", result(TestOutcome::Passed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].digest, None);
     }
 
     /// The owner record of the tests' locks.
@@ -1315,6 +1358,7 @@ mod tests {
             output_path: "output.txt".into(),
             duration_ms: Some(1),
             seed: None,
+            digest: None,
         };
 
         // `risim-out/` is missing: nothing creates it.

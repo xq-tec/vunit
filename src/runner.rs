@@ -37,6 +37,8 @@
 //!   predict the next run.
 //!   A result keeps the seed of its run, which the first line of its `output.txt` names; a run
 //!   whose simulator didn't start has none.
+//!   A failed test records a digest of its `output.txt` ([`read_digest`]), with the stop level
+//!   of its `vhdl_assert_stop_level`.
 //!
 //! Differences from VUnit:
 //!
@@ -75,6 +77,9 @@ use crate::compile;
 use crate::configuration::directory_generic;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::Severity;
+use crate::digest::ReportSeverity;
+use crate::digest::TestDigest;
+use crate::digest::read_digest;
 use crate::discovery::Discovery;
 use crate::pattern;
 use crate::pattern::Pattern;
@@ -627,6 +632,8 @@ pub enum SimulationEvent {
         duration: Duration,
         /// The seed of the run, 16 hex digits; `None` if the simulator didn't start.
         seed: Option<String>,
+        /// The digest of `output.txt`, for a failed test whose file could be read.
+        digest: Option<TestDigest>,
     },
     /// A problem with a simulation: a spawn failure, an unreadable results file, or a pattern
     /// that matches nothing or can't run in GUI mode.
@@ -831,6 +838,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
                         output_path: output_files[index].clone(),
                         duration: Duration::ZERO,
                         seed: None,
+                        digest: None,
                     });
                 }
             },
@@ -988,8 +996,18 @@ fn cancelled_before_start(
         output_path: test.paths.output_file.clone(),
         duration: Duration::ZERO,
         seed: None,
+        digest: None,
     });
     (TestOutcome::Cancelled, Vec::new())
+}
+
+/// The severity from which reports stop a simulation with the assertion stop level `level`.
+const fn stop_level(level: AssertLevel) -> ReportSeverity {
+    match level {
+        AssertLevel::Warning => ReportSeverity::Warning,
+        AssertLevel::Error => ReportSeverity::Error,
+        AssertLevel::Failure => ReportSeverity::Failure,
+    }
 }
 
 /// Runs one test that holds a simulation permit of `threads` threads; returns its outcome, the
@@ -999,6 +1017,8 @@ fn cancelled_before_start(
 /// as a cancel before the start.
 /// Its result and [`SimulationEvent::TestFinished`] carry the seed of the run once the simulator
 /// was spawned, also if it is cancelled afterwards; a run that failed before has none.
+/// A failed test's result and event carry the digest of its `output.txt`, which also holds the
+/// message of a failure without an outcome.
 /// A run that asked for the last result's seed, which had none, adds a note to its diagnostics.
 async fn run_test(
     test: &PlannedTest,
@@ -1050,21 +1070,39 @@ async fn run_test(
     }
     let seed = seed.map(|seed| seed.value);
 
-    let result = TestResult {
+    let mut result = TestResult {
         outcome,
         started_at,
         finished_at: Timestamp::now(),
         output_path: test.paths.output_file.clone(),
         duration_ms: completed.then(|| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
         seed: seed.clone(),
+        digest: None,
     };
-    // Recording writes and syncs `results.json`, which mustn't block the runtime.
+    // Reading `output.txt` and recording, which writes and syncs `results.json`, mustn't block
+    // the runtime.
     let results = Arc::clone(&context.results);
     let name = test.name.clone();
-    let recorded = task::spawn_blocking(move || results.record(&name, result))
-        .await
-        .map_err(io::Error::other)
-        .flatten();
+    let digest_of = (outcome == TestOutcome::Failed).then(|| {
+        (
+            test.paths.output_file.clone(),
+            stop_level(test.assert_level),
+        )
+    });
+    let recorded = task::spawn_blocking(move || {
+        result.digest = digest_of.and_then(|(path, level)| {
+            read_digest(&path, level)
+                .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
+                .ok()
+        });
+        let digest = result.digest.clone();
+        (results.record(&name, result), digest)
+    })
+    .await;
+    let (recorded, digest) = match recorded {
+        Ok(recorded) => recorded,
+        Err(error) => (Err(io::Error::other(error)), None),
+    };
     if let Err(error) = recorded {
         diagnostics.push(Diagnostic::warning(format!(
             "failed to save the test results: {error}"
@@ -1082,6 +1120,7 @@ async fn run_test(
         output_path: test.paths.output_file.clone(),
         duration,
         seed,
+        digest,
     });
     (outcome, diagnostics, handover)
 }

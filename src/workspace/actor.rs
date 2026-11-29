@@ -880,6 +880,7 @@ impl Actor {
                 output_path,
                 duration,
                 seed,
+                digest,
             } => {
                 simulation.counts.record(outcome);
                 let tags = simulation.tags.clone();
@@ -891,6 +892,7 @@ impl Actor {
                     output_path,
                     duration,
                     seed,
+                    digest,
                 });
             },
             SimulationEvent::Finished { counts } => {

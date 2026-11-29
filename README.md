@@ -141,6 +141,7 @@ while let Some(event) = receiver.recv().await {
 
 Everything a workspace generates goes to `<root>/risim-out/`: the extracted VUnit and OSVVM sources, compiled libraries, compile and test output, and the JSON state files.
 `results.json` keeps the last result of each testcase (`ResultStore`): its outcome, times, and output file, the duration of its last completed run, and the seed of its run, which the first line of its `output.txt` also names; a run whose simulator didn't start has no seed.
+A failed test's result also keeps a digest of its `output.txt` (`digest` module): the report that stopped the simulation, the VUnit log entry behind VUnit's stop, the report counts per severity, and the number of output lines.
 A lock file keeps other processes from using the same directory at the same time, and `owner.json` names the process that holds it (`RuntimeOptions::lock_owner`).
 A workspace whose `risim-out/` is deleted or replaced while it is open cancels its running operations and writes nothing more to it; its next operation locks the directory again and compiles everything (the `workspace` module documents the details).
 

@@ -42,6 +42,8 @@ use risim_vunit_frontend::compile::CompileStatus;
 use risim_vunit_frontend::compile::FileStatus;
 use risim_vunit_frontend::compile::PlanInput;
 use risim_vunit_frontend::diagnostics::Severity;
+use risim_vunit_frontend::digest::ReportKind;
+use risim_vunit_frontend::digest::ReportSeverity;
 use risim_vunit_frontend::discovery;
 use risim_vunit_frontend::runner;
 use risim_vunit_frontend::runner::SeedChoice;
@@ -113,6 +115,10 @@ fn main() -> ExitCode {
             simulates_and_records_results,
         ),
         trial("a_seed_choice_picks_the_seed", a_seed_choice_picks_the_seed),
+        trial(
+            "a_failed_test_records_its_digest",
+            a_failed_test_records_its_digest,
+        ),
         trial(
             "non_zero_exit_code_fails_a_passed_test",
             non_zero_exit_code_fails_a_passed_test,
@@ -1751,6 +1757,66 @@ async fn a_seed_choice_picks_the_seed() {
         SimulationEvent::Diagnostic { testcase: Some(name), diagnostic }
             if name == "lib.tb_tests.pass" && diagnostic.severity == Severity::Note
     )));
+}
+
+/// A failed test's result and event carry the digest of its `output.txt`, with VUnit's log
+/// entry behind the stop; a passed test has none.
+async fn a_failed_test_records_its_digest() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let failing = "lib.tb_tests.fail, really";
+    workspace.sim_directive(
+        failing,
+        "print   1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2.",
+    );
+    workspace.sim_directive(
+        failing,
+        "print core_pkg.vhd:85:7:@1000000 fs:(report failure): Stop simulation on log level \
+         error (core_pkg)",
+    );
+    workspace.sim_directive(failing, "fail");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let run = workspace
+        .simulate(&[("*fail*", false), ("*.pass", false)], &results)
+        .await;
+    assert_eq!(
+        run.outcomes(),
+        [
+            (failing, TestOutcome::Failed),
+            ("lib.tb_tests.pass", TestOutcome::Passed),
+        ]
+    );
+    let digest_of = |testcase: &str| {
+        run.events
+            .iter()
+            .find_map(|event| match event {
+                SimulationEvent::TestFinished { name, digest, .. } if name == testcase => {
+                    Some(digest.clone())
+                },
+                _ => None,
+            })
+            .expect("the testcase finished")
+    };
+    let digest = digest_of(failing).expect("a digest");
+    let stop = digest.stop.as_ref().expect("a stop");
+    assert_eq!(stop.kind, ReportKind::Report);
+    assert_eq!(stop.severity, ReportSeverity::Failure);
+    assert_eq!(stop.message, "Stop simulation on log level error");
+    let entry = digest.log_entry.as_ref().expect("a log entry");
+    assert_eq!(entry.level, "ERROR");
+    assert_eq!(entry.message, "Equality check failed - Got 1. Expected 2.");
+    assert_eq!(digest.counts.failure, 1);
+    assert_eq!(digest.end_time_fs, Some(1_000_000));
+    assert!(digest.output_lines >= 3, "{digest:?}");
+    assert_eq!(digest_of("lib.tb_tests.pass"), None);
+
+    let snapshot = results.snapshot();
+    assert_eq!(snapshot[failing].digest.as_ref(), Some(&digest));
+    assert_eq!(snapshot["lib.tb_tests.pass"].digest, None);
+    assert_eq!(
+        TestResults::load(&workspace.layout).results[failing].digest,
+        Some(digest)
+    );
 }
 
 async fn non_zero_exit_code_fails_a_passed_test() {
