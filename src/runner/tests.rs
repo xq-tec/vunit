@@ -15,6 +15,7 @@ use crate::discovery;
 use crate::simulator::RUN_OPTIONS_FORMAT;
 use crate::spec::ConfigurationSpec;
 use crate::spec::TestConfigSpec;
+use crate::test_support::TempRoot;
 use crate::test_support::add_vhdl;
 use crate::test_support::simulator;
 use crate::threads::NoLeases;
@@ -314,6 +315,7 @@ fn command_of_an_explicit_test() {
             "paused": true,
             "name": "Lib.Tb_A.Test, 1",
             "seed": random_seed("abc"),
+            "summary-path": test.paths.summary_file,
         })
     );
     assert_eq!(
@@ -610,4 +612,240 @@ async fn cancelled_simulation_starts_nothing_despite_free_permits() {
         started += usize::from(matches!(event, SimulationEvent::TestStarted { .. }));
     }
     assert_eq!(started, 0);
+}
+
+/// The run summary of risim-runner's README § 5, which the runner's tests serialize too.
+const SUMMARY_EXAMPLE: &str = r#"{
+  "version": 1,
+  "status": 1,
+  "end": {"kind": "error"},
+  "time": {"fs": 1000000, "delta": 2},
+  "stop": {
+    "kind": "report",
+    "severity": "failure",
+    "message": "Stop simulation on log level error",
+    "file": "/abs/core_pkg.vhd", "line": 85, "column": 7,
+    "design_unit": "vunit_lib.core_pkg",
+    "instance_path": ":tb_fail:test_runner:",
+    "time": {"fs": 1000000, "delta": 2},
+    "preceding_text": "1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2."
+  },
+  "counts": {"note": 0, "warning": 0, "error": 1, "failure": 1, "execution_error": 0}
+}"#;
+
+#[test]
+fn the_summary_example_is_read() {
+    let temp = TempRoot::new();
+    let path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
+    let read = summary::read(&path).expect("the summary");
+    assert_eq!(read.version, 1);
+    assert_eq!(read.status, 1);
+    assert_eq!(read.end, summary::SummaryEnd::Error);
+    assert_eq!(
+        read.time,
+        Some(summary::SummaryTime {
+            fs: 1_000_000,
+            delta: Some(2)
+        })
+    );
+    let stop = read.stop.expect("the stop");
+    assert_eq!(stop.kind, summary::StopKind::Report);
+    assert_eq!(stop.severity.as_deref(), Some("failure"));
+    assert_eq!(stop.instance_path.as_deref(), Some(":tb_fail:test_runner:"));
+    assert_eq!(stop.line, Some(85));
+    assert_eq!(read.counts.error, 1);
+    assert_eq!(read.counts.failure, 1);
+}
+
+#[test]
+fn every_end_kind_is_read() {
+    let temp = TempRoot::new();
+    for (end, expected) in [
+        (
+            json!({"kind": "finished", "status": 3}),
+            summary::SummaryEnd::Finished { status: 3 },
+        ),
+        (
+            json!({"kind": "stopped", "status": 0}),
+            summary::SummaryEnd::Stopped { status: 0 },
+        ),
+        (
+            json!({"kind": "budget", "budget": "max-deltas", "limit": "10000"}),
+            summary::SummaryEnd::Budget {
+                budget: summary::SummaryBudget::MaxDeltas,
+                limit: "10000".to_owned(),
+            },
+        ),
+        (
+            json!({"kind": "client-stop"}),
+            summary::SummaryEnd::ClientStop,
+        ),
+        (json!({"kind": "error"}), summary::SummaryEnd::Error),
+    ] {
+        let text = json!({
+            "version": 1,
+            "status": 0,
+            "end": end,
+            "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 0},
+        });
+        let path = temp.write("run_summary.json", text.to_string());
+        assert_eq!(
+            summary::read(&path).map(|read| read.end),
+            Some(expected),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_unknown_or_invalid_summary_is_none() {
+    let temp = TempRoot::new();
+    assert_eq!(summary::read(&temp.root.join("run_summary.json")), None);
+    let version_2 = SUMMARY_EXAMPLE.replace(r#""version": 1"#, r#""version": 2"#);
+    for (name, text) in [
+        ("version_2.json", version_2.as_str()),
+        ("invalid.json", "{\"version\": 1, \"status\":"),
+        ("incomplete.json", r#"{"version": 1}"#),
+    ] {
+        assert_eq!(summary::read(&temp.write(name, text)), None, "{name}");
+    }
+}
+
+#[test]
+fn the_digest_comes_from_the_summary() {
+    let temp = TempRoot::new();
+    let summary_path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
+    // The output's own stop and counts differ, so that the test sees where each part comes from.
+    let output = temp.write(
+        "output.txt",
+        "Seed for lib.tb.test: 1\n\
+         @500 fs:(report note): hello (tb)\n\
+         1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2.\n\
+         /abs/core_pkg.vhd:85:7:@1000000 fs:(report failure): Stop simulation on log level error (core_pkg)\n",
+    );
+    let read = summary::read(&summary_path);
+    let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
+    assert_eq!(digest.end, Some(crate::digest::DigestEnd::Error));
+    assert_eq!(digest.end_time_fs, Some(1_000_000));
+    assert_eq!(digest.end_delta, Some(2));
+    assert_eq!(digest.output_lines, 4);
+    assert_eq!(
+        digest.counts,
+        crate::digest::ReportCounts {
+            note: 0,
+            warning: 0,
+            error: 1,
+            failure: 1,
+        }
+    );
+    let stop = digest.stop.expect("the stop");
+    assert_eq!(stop.design_unit.as_deref(), Some("vunit_lib.core_pkg"));
+    assert_eq!(stop.instance_path.as_deref(), Some(":tb_fail:test_runner:"));
+    assert_eq!(stop.delta, Some(2));
+    assert_eq!(
+        stop.preceding_text.as_deref(),
+        Some("1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2.")
+    );
+    let entry = digest.log_entry.expect("the promoted log entry");
+    assert_eq!(entry.logger, "check");
+    assert_eq!(entry.message, "Equality check failed - Got 1. Expected 2.");
+}
+
+#[test]
+fn the_log_entry_falls_back_to_the_output() {
+    let temp = TempRoot::new();
+    let without_text = SUMMARY_EXAMPLE.replace(
+        r#""preceding_text": "1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2.""#,
+        r#""preceding_text": "unrelated""#,
+    );
+    let summary_path = temp.write("run_summary.json", without_text);
+    let output = temp.write(
+        "output.txt",
+        "Seed for lib.tb.test: 1\n\
+         1000000 fs - check - ERROR - From the output\n\
+         /abs/core_pkg.vhd:85:7:@1000000 fs:(report failure): Stop simulation on log level error (core_pkg)\n",
+    );
+    let read = summary::read(&summary_path);
+    let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
+    assert_eq!(
+        digest.log_entry.map(|entry| entry.message),
+        Some("From the output".to_owned())
+    );
+}
+
+#[test]
+fn without_a_summary_the_digest_comes_from_the_output() {
+    let temp = TempRoot::new();
+    let output = temp.write(
+        "output.txt",
+        "Seed for lib.tb.test: 1\ntb.vhd:3:5:@700 fs:(report failure): broken (tb)\n",
+    );
+    let digest = read_digest_with(&output, ReportSeverity::Error, None).unwrap();
+    assert_eq!(digest.end, None);
+    assert_eq!(digest.end_time_fs, Some(700));
+    assert_eq!(digest.stop.expect("the stop").message, "broken");
+    // A summary without an output still gives a digest.
+    let summary_path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
+    let read = summary::read(&summary_path);
+    let from_summary = read_digest_with(
+        &temp.root.join("missing.txt"),
+        ReportSeverity::Error,
+        read.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(from_summary.output_lines, 0);
+    assert_eq!(from_summary.end, Some(crate::digest::DigestEnd::Error));
+}
+
+#[test]
+fn the_digest_keeps_the_whole_message_of_the_summary() {
+    let temp = TempRoot::new();
+    let text = json!({
+        "version": 1,
+        "status": 1,
+        "end": {"kind": "error"},
+        "time": {"fs": 5000, "delta": 1},
+        "stop": {
+            "kind": "execution-error",
+            "message": "too many Active iterations in one cycle\nthe next batch runs top.p",
+            "instance_path": "top",
+            "time": {"fs": 5000, "delta": 1},
+        },
+        "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 1},
+    });
+    let summary_path = temp.write("run_summary.json", text.to_string());
+    let output = temp.write("output.txt", "Seed for lib.tb.test: 1\n");
+    let read = summary::read(&summary_path);
+    let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
+    let stop = digest.stop.expect("the stop");
+    assert_eq!(stop.kind, crate::digest::ReportKind::Error);
+    assert_eq!(stop.severity, ReportSeverity::Error);
+    assert_eq!(
+        stop.message,
+        "too many Active iterations in one cycle\nthe next batch runs top.p"
+    );
+    assert_eq!(stop.location, None);
+    assert_eq!(digest.log_entry, None);
+    assert_eq!(digest.counts, crate::digest::ReportCounts::default());
+}
+
+#[test]
+fn the_message_of_an_error_end_without_a_stop_becomes_the_stop() {
+    let temp = TempRoot::new();
+    let text = json!({
+        "version": 1,
+        "status": 1,
+        "end": {"kind": "error"},
+        "message": "error: no entity named tb in library lib",
+        "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 0},
+    });
+    let summary_path = temp.write("run_summary.json", text.to_string());
+    let output = temp.write("output.txt", "Seed for lib.tb.test: 1\n");
+    let read = summary::read(&summary_path);
+    let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
+    let stop = digest.stop.expect("the stop");
+    assert_eq!(stop.kind, crate::digest::ReportKind::Error);
+    assert_eq!(stop.severity, ReportSeverity::Error);
+    assert_eq!(stop.message, "error: no entity named tb in library lib");
+    assert_eq!((stop.time_fs, stop.delta), (0, None));
 }

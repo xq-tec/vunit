@@ -2,10 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The digest of a failed test's `output.txt`: the report that stopped it, VUnit's log entry
-//! that caused the stop, the report counts, and the size of the output.
+//! The digest of a failed test's output: the report that stopped it, VUnit's log entry that
+//! caused the stop, what ended the run, the report counts, and the size of the output.
 //!
-//! The digest is read from the lines of `output.txt`:
+//! The digest comes from the simulator's run summary (`run_summary.json`,
+//! [`crate::runner`]) where there is one ([`read_digest_with`]):
+//!
+//! - **From the summary:** the end, the stop with its whole message, its instance path, the
+//!   text that its process wrote before it, and its delta cycle, the end time with its delta
+//!   cycle, and the counts.
+//!   An `error` end without a stop, such as an elaboration error, gives an execution error with
+//!   the end's message as the stop.
+//! - **The log entry** of VUnit's stop is the last entry of its level in the text before the
+//!   stop, else in `output.txt`.
+//! - **From `output.txt`:** the number of lines.
+//!
+//! Without a summary, after a crash or a kill, the digest is read from the lines of
+//! `output.txt` alone:
 //!
 //! - **Reports** of the simulator, `[<file>:<line>:<column>:]@<n> fs:(<kind> <severity>):
 //!   <message>[ (<design unit>)]`, and its execution errors, `…@<n> fs:(error): <message>…`.
@@ -41,6 +54,13 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::runner::summary::RunSummary;
+use crate::runner::summary::StopKind;
+use crate::runner::summary::StopRecord;
+use crate::runner::summary::SummaryBudget;
+use crate::runner::summary::SummaryEnd;
+use crate::runner::summary::SummaryTime;
+
 #[cfg(test)]
 mod tests;
 
@@ -74,6 +94,54 @@ pub struct TestDigest {
     /// The number of lines of `output.txt`, its header and a final unterminated line included.
     #[serde(default)]
     pub output_lines: u64,
+    /// What ended the run, from the run summary; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<DigestEnd>,
+    /// The delta cycle of the end time, from the run summary; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_delta: Option<u64>,
+}
+
+/// What ended a run, from its run summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DigestEnd {
+    /// The end of events, `std.env.finish`, `$finish`, or `finish-after`.
+    Finished {
+        /// The exit status.
+        status: i32,
+    },
+    /// `std.env.stop` or `$stop`.
+    Stopped {
+        /// The exit status.
+        status: i32,
+    },
+    /// A budget of the run.
+    Budget {
+        /// Which budget.
+        budget: BudgetKind,
+        /// Its limit, as text, such as `10000` or `30 s`.
+        limit: String,
+    },
+    /// The client's stop.
+    ClientStop,
+    /// A stopping report, an execution error, or an error of the run, such as an elaboration
+    /// error.
+    Error,
+}
+
+/// A budget of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetKind {
+    /// `timeout`: the running time of the run.
+    Timeout,
+    /// `max-time`: the simulation time.
+    MaxTime,
+    /// `max-deltas`: the delta cycles of one time step.
+    MaxDeltas,
+    /// `max-active-iterations`: the Active iterations of one SystemVerilog cycle.
+    MaxActiveIterations,
 }
 
 /// The report that stopped a test.
@@ -83,16 +151,25 @@ pub struct StopReport {
     pub kind: ReportKind,
     /// Its severity; [`ReportSeverity::Error`] for an execution error.
     pub severity: ReportSeverity,
-    /// The first line of its message.
+    /// Its message: the whole message from the run summary, else its first line.
     pub message: String,
     /// The simulation time, in fs.
     pub time_fs: u64,
+    /// The delta cycle of the time, from the run summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<u64>,
     /// Where it was reported, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<SourceLocation>,
     /// The design unit that reported it, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design_unit: Option<String>,
+    /// The instance path of its process, such as `:tb:test_runner:`, from the run summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_path: Option<String>,
+    /// The text that its process wrote before it in its cycle, from the run summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preceding_text: Option<String>,
 }
 
 /// The kind of a report line.
@@ -282,7 +359,15 @@ impl DigestBuilder {
             counts: self.counts,
             end_time_fs: self.end_time_fs,
             output_lines: self.output_lines,
+            end: None,
+            end_delta: None,
         }
+    }
+
+    /// Returns the last log entry of `level` (as printed, in upper case) in the lines read.
+    fn last_entry(mut self, level: &str) -> Option<LogEntry> {
+        self.close_entry();
+        self.entries.remove(level)
     }
 
     /// Counts a report line, and takes it as the stop if it is the first at the stop level.
@@ -332,6 +417,133 @@ struct OpenEntry {
 /// Fails if the file can't be opened or read.
 pub fn read_digest(path: &Utf8Path, stop_level: ReportSeverity) -> io::Result<TestDigest> {
     digest_of(BufReader::new(File::open(path)?), stop_level)
+}
+
+/// Reads the digest of a failed test from its run summary `summary` and its output file `path`
+/// (module docs), or from the output file alone without a summary, whose reports stop the
+/// simulation from `stop_level` on.
+///
+/// # Errors
+///
+/// Fails if the file can't be opened or read and there is no summary.
+pub(crate) fn read_digest_with(
+    path: &Utf8Path,
+    stop_level: ReportSeverity,
+    summary: Option<&RunSummary>,
+) -> io::Result<TestDigest> {
+    let read = read_digest(path, stop_level);
+    let Some(summary) = summary else {
+        return read;
+    };
+    let mut digest = read
+        .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the output"))
+        .unwrap_or_default();
+    apply_summary(&mut digest, summary);
+    Ok(digest)
+}
+
+/// Replaces what `digest` read from the output file with what `summary` says, but for the
+/// number of lines and, failing one in the text before the stop, VUnit's log entry.
+fn apply_summary(digest: &mut TestDigest, summary: &RunSummary) {
+    let counts = &summary.counts;
+    digest.counts = ReportCounts {
+        note: counts.note,
+        warning: counts.warning,
+        error: counts.error,
+        failure: counts.failure,
+    };
+    digest.end = Some(match &summary.end {
+        SummaryEnd::Finished { status } => DigestEnd::Finished { status: *status },
+        SummaryEnd::Stopped { status } => DigestEnd::Stopped { status: *status },
+        SummaryEnd::Budget { budget, limit } => DigestEnd::Budget {
+            budget: match budget {
+                SummaryBudget::Timeout => BudgetKind::Timeout,
+                SummaryBudget::MaxTime => BudgetKind::MaxTime,
+                SummaryBudget::MaxDeltas => BudgetKind::MaxDeltas,
+                SummaryBudget::MaxActiveIterations => BudgetKind::MaxActiveIterations,
+            },
+            limit: limit.clone(),
+        },
+        SummaryEnd::ClientStop => DigestEnd::ClientStop,
+        SummaryEnd::Error => DigestEnd::Error,
+    });
+    let end_time = summary
+        .time
+        .or_else(|| summary.stop.as_ref().map(|stop| stop.time));
+    digest.end_time_fs = end_time.map(|time| time.fs);
+    digest.end_delta = end_time.and_then(|time| time.delta);
+    let from_output = digest.log_entry.take();
+    digest.stop = match (&summary.stop, &summary.message) {
+        (Some(stop), _) => Some(Box::new(stop_report(stop))),
+        (None, Some(message)) => Some(Box::new(error_end_report(message, end_time))),
+        (None, None) => None,
+    };
+    digest.log_entry = summary.stop.as_ref().and_then(|stop| {
+        let captures = VUNIT_STOP_RE.captures(&stop.message)?;
+        let level = captures["level"].to_uppercase();
+        let preceding = stop.preceding_text.as_deref().and_then(|text| {
+            let mut builder = DigestBuilder::new(ReportSeverity::Failure);
+            for line in text.lines() {
+                builder.line(line);
+            }
+            builder.last_entry(&level)
+        });
+        preceding.map(Box::new).or(from_output)
+    });
+}
+
+/// Returns the stop report of an `error` end of a run summary without a stop, such as an
+/// elaboration error: an execution error with the end's message, at the end's time if any.
+fn error_end_report(message: &str, time: Option<SummaryTime>) -> StopReport {
+    StopReport {
+        kind: ReportKind::Error,
+        severity: ReportSeverity::Error,
+        message: capped(message),
+        time_fs: time.map_or(0, |time| time.fs),
+        delta: time.and_then(|time| time.delta),
+        location: None,
+        design_unit: None,
+        instance_path: None,
+        preceding_text: None,
+    }
+}
+
+/// Returns the stop report of the stop of a run summary.
+fn stop_report(stop: &StopRecord) -> StopReport {
+    let (kind, severity) = match stop.kind {
+        StopKind::ExecutionError => (ReportKind::Error, ReportSeverity::Error),
+        kind => (
+            if kind == StopKind::Assertion {
+                ReportKind::Assertion
+            } else {
+                ReportKind::Report
+            },
+            match stop.severity.as_deref() {
+                Some("note") => ReportSeverity::Note,
+                Some("warning") => ReportSeverity::Warning,
+                Some("error") => ReportSeverity::Error,
+                _ => ReportSeverity::Failure,
+            },
+        ),
+    };
+    StopReport {
+        kind,
+        severity,
+        message: capped(&stop.message),
+        time_fs: stop.time.fs,
+        delta: stop.time.delta,
+        location: match (&stop.file, stop.line) {
+            (Some(file), Some(line)) => Some(SourceLocation {
+                file: file.clone(),
+                line,
+                column: stop.column,
+            }),
+            _ => None,
+        },
+        design_unit: stop.design_unit.clone(),
+        instance_path: stop.instance_path.clone(),
+        preceding_text: stop.preceding_text.as_deref().map(capped),
+    }
 }
 
 /// Reads the lines of `reader` into a digest, each cut to [`MAX_LINE_BYTES`].
@@ -421,8 +633,11 @@ fn report(line: &str) -> Option<StopReport> {
         severity,
         message: capped(message),
         time_fs,
+        delta: None,
         location,
         design_unit,
+        instance_path: None,
+        preceding_text: None,
     })
 }
 

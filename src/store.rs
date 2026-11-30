@@ -16,7 +16,7 @@
 //! ├── builtins/<hash>/…         extracted VUnit/OSVVM sources
 //! ├── libraries/<lib>/          library archives (`<lib>.hlib`)
 //! ├── compile_output/<lib>/<file-stem>_<hash>.txt
-//! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results}
+//! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results, run_summary.json}
 //! └── results.json              last result per testcase, with the digest of a failed test's output
 //! ```
 //!
@@ -233,6 +233,8 @@ pub struct TestOutputPaths {
     pub output_file: Utf8PathBuf,
     /// The file the VUnit runner writes its progress to.
     pub results_file: Utf8PathBuf,
+    /// The run summary that the simulator writes at its end (the run option `summary-path`).
+    pub summary_file: Utf8PathBuf,
 }
 
 impl TestOutputPaths {
@@ -241,10 +243,12 @@ impl TestOutputPaths {
         let dir = layout.test_output_dir(testcase);
         let output_file = dir.join("output.txt");
         let results_file = dir.join("vunit_results");
+        let summary_file = dir.join("run_summary.json");
         Self {
             dir,
             output_file,
             results_file,
+            summary_file,
         }
     }
 
@@ -1084,6 +1088,7 @@ mod tests {
         let paths = TestOutputPaths::new(&layout, "lib.tb.t");
         assert_eq!(paths.output_file, dir.join("output.txt"));
         assert_eq!(paths.results_file, dir.join("vunit_results"));
+        assert_eq!(paths.summary_file, dir.join("run_summary.json"));
     }
 
     #[test]

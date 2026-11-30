@@ -37,8 +37,10 @@
 //!   predict the next run.
 //!   A result keeps the seed of its run, which the first line of its `output.txt` names; a run
 //!   whose simulator didn't start has none.
-//!   A failed test records a digest of its `output.txt` ([`read_digest`]), with the stop level
-//!   of its `vhdl_assert_stop_level`.
+//!   A failed test records a digest ([`read_digest_with`]) of the run summary that the simulator
+//!   writes at its end into `run_summary.json` (the run option `summary-path`, [`summary`]) and
+//!   of its `output.txt`, or of `output.txt` alone without a summary, with the stop level of its
+//!   `vhdl_assert_stop_level`.
 //!
 //! Differences from VUnit:
 //!
@@ -79,7 +81,7 @@ use crate::diagnostics::Diagnostic;
 use crate::diagnostics::Severity;
 use crate::digest::ReportSeverity;
 use crate::digest::TestDigest;
-use crate::digest::read_digest;
+use crate::digest::read_digest_with;
 use crate::discovery::Discovery;
 use crate::pattern;
 use crate::pattern::Pattern;
@@ -114,6 +116,7 @@ use crate::threads::WaitReason;
 use crate::vhdl_parser::latin1;
 use crate::vhdl_standard::VhdlStandard;
 
+pub(crate) mod summary;
 #[cfg(test)]
 mod tests;
 
@@ -412,6 +415,7 @@ impl PlannedTest {
             name: &self.name,
             random_seed: random_seed(seed),
             lease_options,
+            summary_path: &self.paths.summary_file,
         })
     }
 
@@ -1050,6 +1054,8 @@ async fn run_test(
         seed,
         handover,
     } = execute(test, context, lease).await;
+    // A simulator that didn't run wrote no summary; the file would be an earlier run's.
+    let ran = outcome.is_ok();
     let (outcome, completed) = match outcome {
         Ok(outcome) => (outcome, outcome != TestOutcome::Cancelled),
         Err(message) => {
@@ -1086,12 +1092,14 @@ async fn run_test(
     let digest_of = (outcome == TestOutcome::Failed).then(|| {
         (
             test.paths.output_file.clone(),
+            ran.then(|| test.paths.summary_file.clone()),
             stop_level(test.assert_level),
         )
     });
     let recorded = task::spawn_blocking(move || {
-        result.digest = digest_of.and_then(|(path, level)| {
-            read_digest(&path, level)
+        result.digest = digest_of.and_then(|(path, summary_path, level)| {
+            let summary = summary_path.as_deref().and_then(summary::read);
+            read_digest_with(&path, level, summary.as_ref())
                 .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
                 .ok()
         });

@@ -44,12 +44,15 @@ fn the_vunit_stop_promotes_its_log_entry() {
             severity: ReportSeverity::Failure,
             message: "Stop simulation on log level error".to_owned(),
             time_fs: 28_000_156_250_000,
+            delta: None,
             location: Some(SourceLocation {
                 file: "/ws/risim-out/builtins/0123/vhdl/core/src/core_pkg.vhd".to_owned(),
                 line: 85,
                 column: Some(7),
             }),
             design_unit: Some("core_pkg".to_owned()),
+            instance_path: None,
+            preceding_text: None,
         }))
     );
     assert_eq!(
@@ -173,12 +176,15 @@ fn an_execution_error_stops_without_counting() {
             severity: ReportSeverity::Error,
             message: "index out of range".to_owned(),
             time_fs: 5000,
+            delta: None,
             location: Some(SourceLocation {
                 file: "tb.vhd".to_owned(),
                 line: 20,
                 column: Some(9),
             }),
             design_unit: Some("tb".to_owned()),
+            instance_path: None,
+            preceding_text: None,
         }))
     );
     assert_eq!(digest.counts, ReportCounts::default());

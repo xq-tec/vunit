@@ -74,7 +74,7 @@ pub fn overlay_run_options(options: &mut RunOptions, layer: &RunOptions) {
 
 /// The keys of the run options that [`Simulator::simulate_command`] sets for every simulation, so
 /// that the run options of a configuration can't set them.
-pub const SIMULATION_KEYS: [&str; 11] = [
+pub const SIMULATION_KEYS: [&str; 12] = [
     "format",
     "work",
     "workdir",
@@ -86,6 +86,7 @@ pub const SIMULATION_KEYS: [&str; 11] = [
     "paused",
     "name",
     "seed",
+    "summary-path",
 ];
 
 /// What identifies a riSim installation: the runner, the analyzer, and the runner's `--version`.
@@ -383,6 +384,7 @@ impl Simulator {
                 ("paused", json!(args.wait)),
                 ("name", json!(args.name)),
                 ("seed", json!(args.random_seed)),
+                ("summary-path", json!(args.summary_path)),
             ]
             .map(|(key, value)| (key.to_owned(), value)),
         );
@@ -464,6 +466,9 @@ pub struct SimulateArgs<'a> {
     /// The run options of the simulation's lease ([`crate::threads::Lease`]), which go over the
     /// run options of the configuration and the defaults.
     pub lease_options: &'a RunOptions,
+    /// The file into which the simulator writes its run summary (the run option
+    /// `summary-path`), which the runner reads ([`crate::runner`]).
+    pub summary_path: &'a Utf8Path,
 }
 
 #[cfg(test)]
@@ -677,6 +682,7 @@ mod tests {
             name: "lib.tb.test",
             random_seed: 7,
             lease_options: &lease_options,
+            summary_path: Utf8Path::new("/out/test_output/t/run_summary.json"),
         };
         let command = simulator().simulate_command(&args).unwrap();
         let options: Value = serde_json::from_str(&command[2]).unwrap();
@@ -727,6 +733,7 @@ mod tests {
             name: "lib.tb.test",
             random_seed: 7,
             lease_options: &RunOptions::new(),
+            summary_path: Utf8Path::new("/out/test_output/t/run_summary.json"),
         };
         let options = |command: Vec<String>| {
             let [runner, run, options] = command.as_slice() else {
@@ -752,6 +759,7 @@ mod tests {
                 "paused": true,
                 "name": "lib.tb.test",
                 "seed": 7,
+                "summary-path": "/out/test_output/t/run_summary.json",
                 "relaxed": true,
                 "finish-after": "1 ms",
                 "opt-level": "off",
