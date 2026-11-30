@@ -38,7 +38,7 @@ The fork also fixes seven testcases of `vunit/vhdl/verification_components/test`
 
 ## Tests
 
-The `acceptance` test target ports VUnit's `tests/acceptance` (artificial VHDL testbenches and the package body dependency test) and the `run.py` of every VUnit VHDL library with a test directory. Verilog's acceptance testbenches (`tests/acceptance/artificial/verilog`) are compiled only, since riSim doesn't simulate SystemVerilog yet. It leaves out what needs unsupported features: simulating Verilog, `add_package`, test history, the check and location preprocessors, com codec generation, and the testbenches that `run.py` generates with Python. The expected outcomes follow VUnit, adapted to the deviations below; `tests/acceptance/vhdl_libraries.rs` lists the tests that fail only because every test runs in its own simulation.
+The `acceptance` test target ports VUnit's `tests/acceptance` (artificial VHDL testbenches and the package body dependency test) and the `run.py` of every VUnit VHDL library with a test directory. Verilog's acceptance testbenches (`tests/acceptance/artificial/verilog`) are compiled only, since riSim doesn't run SystemVerilog testbenches yet. It leaves out what needs unsupported features: simulating Verilog, `add_package`, test history, the check and location preprocessors, com codec generation, and the testbenches that `run.py` generates with Python. The expected outcomes follow VUnit, adapted to the deviations below; `tests/acceptance/vhdl_libraries.rs` lists the tests that fail only because every test runs in its own simulation.
 
 ## Module mapping
 
