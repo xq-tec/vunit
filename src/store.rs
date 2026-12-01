@@ -16,8 +16,10 @@
 //! ├── builtins/<hash>/…         extracted VUnit/OSVVM sources
 //! ├── libraries/<lib>/          library archives (`<lib>.hlib`)
 //! ├── compile_output/<lib>/<file-stem>_<hash>.txt
-//! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results, run_summary.json}
-//! └── results.json              last result per testcase, with the digest of a failed test's output
+//! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results, run_summary.json,
+//! │                                   wave.vcd|wave.fst}
+//! └── results.json              last result per testcase, with the digest of a failed test's
+//!                               output and the wave file of a run that wrote one
 //! ```
 //!
 //! AI NOTICE: Generated, minimally reviewed.
@@ -888,6 +890,12 @@ pub struct TestResult {
     /// Like [`seed`](Self::seed), it always belongs to the result's `output.txt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<TestDigest>,
+    /// The wave file that the run wrote into its output directory (the run option `wave`), for
+    /// a passed or failed test whose file exists; `None` otherwise.
+    ///
+    /// Like [`seed`](Self::seed), it always belongs to the result's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_path: Option<Utf8PathBuf>,
 }
 
 /// The last result of every testcase (`results.json`).
@@ -1113,6 +1121,7 @@ mod tests {
             duration_ms: (outcome != TestOutcome::Cancelled).then_some(1_400),
             seed: None,
             digest: None,
+            wave_path: None,
         }
     }
 
@@ -1192,6 +1201,37 @@ mod tests {
         assert_eq!(results["lib.tb.a"].duration_ms, None);
         assert_eq!(results["lib.tb.a"].seed, None);
         assert_eq!(results["lib.tb.a"].digest, None);
+        assert_eq!(results["lib.tb.a"].wave_path, None);
+    }
+
+    /// A result keeps its wave file in `results.json`; a later one without a file doesn't
+    /// inherit it.
+    #[test]
+    fn results_keep_their_wave_file() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let waved = TestResult {
+            wave_path: Some("/ws/risim-out/test_output/x/wave.vcd".into()),
+            ..result(TestOutcome::Failed)
+        };
+        store.record("lib.tb.a", waved).unwrap();
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(
+            text.contains(r#""wave_path":"/ws/risim-out/test_output/x/wave.vcd""#),
+            "{text}"
+        );
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"].wave_path,
+            Some("/ws/risim-out/test_output/x/wave.vcd".into())
+        );
+        store
+            .record("lib.tb.a", result(TestOutcome::Passed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].wave_path, None);
+        let saved = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(!saved.contains("wave_path"), "{saved}");
     }
 
     #[test]
@@ -1364,6 +1404,7 @@ mod tests {
             duration_ms: Some(1),
             seed: None,
             digest: None,
+            wave_path: None,
         };
 
         // `risim-out/` is missing: nothing creates it.

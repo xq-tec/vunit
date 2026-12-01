@@ -37,9 +37,9 @@ A workspace is opened from a `risim-config.toml`:
 
 ```toml
 # The options of the project: relaxed analysis and elaboration, the optimization preset, and rows
-# or groups of optimizations over it, the snapshots, and the budgets of every run; then the
-# options of SystemVerilog and Verilog files, and the encoding of all files. Only tables follow
-# the header.
+# or groups of optimizations over it, the snapshots, the budgets of every run, and its wave
+# file; then the options of SystemVerilog and Verilog files, and the encoding of all files. Only
+# tables follow the header.
 [options]
 relaxed = true
 opt-level = "full"
@@ -47,6 +47,8 @@ snapshots = "on"
 snapshot-interval = 0.5
 timeout = 60
 max-deltas = 100000
+wave = "vcd"
+wave-signals = ["tb.dut.*", "tb.clk"]
 include-dirs = ["inc"]
 defines = { WIDTH = "8", DEBUG = true, "MAX(a,b)" = "((a)>(b)?(a):(b))" }
 encoding = "utf-8"
@@ -78,6 +80,8 @@ version = "1.4"
 - `skipped-constructs` is the run option of the same name, `"warn"` or `"error"`: whether the SystemVerilog verification constructs that riSim skips, such as concurrent assertions, warn or are elaboration errors.
 - `timeout`, `max-time`, and `max-deltas` are the budgets of every run, the run options of the same name: `timeout` is a number of seconds of running time, `max-time` a simulation time as a string (`"10 ms"`), and `max-deltas` an integer, the most delta cycles of one time step.
   A run that exceeds one fails, and its digest's `end` names the budget.
+- `wave`, `wave-signals`, and `wave-depth` are the run options of the same name: `wave` is the format of a wave file of every run, such as `"vcd"`, `wave-signals` a string of comma-separated globs of signal paths or a list of globs, which becomes that string, and `wave-depth` an integer.
+  Each run with `wave` writes `wave.<format>` into its test output directory (`simulator::wave_file`, the run option `wave-path`, which `[options]` can't set).
 - Each key `NAME` of `[options.opt]` (or `opt = { … }`) is the run option `opt.NAME`, with a string mode.
   A dotted name is quoted (`"mir.cse" = "off"`); a table in `[options.opt]`, such as `mir.cse = "off"` or `[options.opt.mir]`, is an error that names the quoted form.
 
@@ -147,6 +151,7 @@ while let Some(event) = receiver.recv().await {
 
 Everything a workspace generates goes to `<root>/risim-out/`: the extracted VUnit and OSVVM sources, compiled libraries, compile and test output, and the JSON state files.
 `results.json` keeps the last result of each testcase (`ResultStore`): its outcome, times, and output file, the duration of its last completed run, and the seed of its run, which the first line of its `output.txt` also names; a run whose simulator didn't start has no seed.
+A result of a run that passed or failed and wrote a wave file (the run option `wave`) keeps its path, `wave.<format>` next to `output.txt`, which `TestFinished` carries too.
 A failed test's result also keeps a digest of its output (`digest` module): what ended the run, the report that stopped the simulation, with the instance path of its process and the text that the process wrote before it, the VUnit log entry behind VUnit's stop, the report counts per severity, the end time, and the number of output lines.
 The digest comes from the run summary that risim-runner writes into `run_summary.json` next to `output.txt` (the run option `summary-path`, `runner::summary`; risim-runner's README § 5 has the contract), and from `output.txt` alone where the simulator wrote none, as after a crash or a kill.
 A lock file keeps other processes from using the same directory at the same time, and `owner.json` names the process that holds it (`RuntimeOptions::lock_owner`).
@@ -161,7 +166,7 @@ The test then finishes with the exit status that the simulation reported, with i
 Before a test of the same testcase recreates its output directory, the provider ends that simulator (`LeaseProvider::release_held`), and `ThreadBudget::waiters` tells it when tests wait for threads, which held simulators may keep.
 
 A simulation runs `risim-runner run <options>`, with its options as one JSON object, whose keys are the long option names of `risim run` (riSim's `risim-run-options`).
-The object has the keys that every simulation sets (`simulator::SIMULATION_KEYS`: the libraries, the top-level unit as the one element of `tops`, tagged `vhdl:` since the testbenches are VHDL, the generics, the assertion and GUI options, the testcase name, `seed`, the seed of SystemVerilog's implicit `$random`, which follows from the run's seed as `get_seed(runner_cfg, "$random")` does, and `summary-path`, the test's `run_summary.json`), the run options of the configuration (`SimOptions::run_options`, such as the run keys `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, and `skipped-constructs` of the `[options]` of `risim-config.toml`), and the defaults of the runtime that these don't set (`RuntimeOptions::run_defaults`, such as those that riSim's hub takes from its environment).
+The object has the keys that every simulation sets (`simulator::SIMULATION_KEYS`: the libraries, the top-level unit as the one element of `tops`, tagged `vhdl:` since the testbenches are VHDL, the generics, the assertion and GUI options, the testcase name, `seed`, the seed of SystemVerilog's implicit `$random`, which follows from the run's seed as `get_seed(runner_cfg, "$random")` does, `summary-path`, the test's `run_summary.json`, and, if the run options have `wave`, `wave-path`, the test's `wave.<format>`), the run options of the configuration (`SimOptions::run_options`, such as the run keys `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, the budgets, and the wave keys of the `[options]` of `risim-config.toml`), and the defaults of the runtime that these don't set (`RuntimeOptions::run_defaults`, such as those that riSim's hub takes from its environment).
 The run options go over the defaults by the layer rule of riSim's `risim-run-options` (`simulator::overlay_run_options`), and those of a test configuration over the project's by the same rule: a later layer's `opt-level` drops the `opt.*` keys of the earlier ones, and its `opt.<name>` the keys `opt.<name>.*`.
 The run options of a `SimulationRequest` (`options`, such as the optimizations that riSim's GUI chooses) go over those of the configuration by the same rule.
 A `SimulationRequest` also chooses the seed of its runs (`seed`, a `SeedChoice`): a given seed, or `Last`, the seed of the testcase's last result; without a choice, or for `Last` without a stored seed, a run takes the configuration's `seed` simulation option, else a new seed, and `Last` without a stored seed adds a note to the test's diagnostics.

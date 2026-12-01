@@ -120,6 +120,10 @@ fn main() -> ExitCode {
             a_failed_test_records_its_digest,
         ),
         trial(
+            "a_run_with_wave_records_its_wave_file",
+            a_run_with_wave_records_its_wave_file,
+        ),
+        trial(
             "non_zero_exit_code_fails_a_passed_test",
             non_zero_exit_code_fails_a_passed_test,
         ),
@@ -1817,6 +1821,76 @@ async fn a_failed_test_records_its_digest() {
         TestResults::load(&workspace.layout).results[failing].digest,
         Some(digest)
     );
+}
+
+/// A run whose options have `wave` writes `wave.<format>` into its output directory, which the
+/// result and the event of a passed or failed test name, if the file exists; a run without
+/// `wave` names none.
+async fn a_run_with_wave_records_its_wave_file() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let failing = "lib.tb_tests.fail, really";
+    let passing = "lib.tb_tests.pass";
+    let without = "lib.tb_implicit.all";
+    workspace.sim_directive(failing, "fail");
+    workspace.sim_directive(without, "no-wave");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let wave = RunOptions::from_iter([("wave".to_owned(), json!("vcd"))]);
+    let requests = ["*fail*", "*.pass", "*.all"]
+        .map(|pattern| SimulationRequest {
+            pattern: pattern.to_owned(),
+            options: wave.clone(),
+            ..SimulationRequest::default()
+        })
+        .to_vec();
+    let run = workspace.simulate_requests(requests, &results).await;
+    assert_eq!(
+        run.outcomes(),
+        [
+            (without, TestOutcome::Passed),
+            (failing, TestOutcome::Failed),
+            (passing, TestOutcome::Passed),
+        ]
+    );
+    let wave_of = |simulated: &SimRun, testcase: &str| {
+        simulated
+            .events
+            .iter()
+            .find_map(|event| match event {
+                SimulationEvent::TestFinished {
+                    name, wave_path, ..
+                } if name == testcase => Some(wave_path.clone()),
+                _ => None,
+            })
+            .expect("the testcase finished")
+    };
+    for testcase in [failing, passing] {
+        let expected = TestOutputPaths::new(&workspace.layout, testcase)
+            .dir
+            .join("wave.vcd");
+        assert_eq!(
+            run_options(&workspace.layout, testcase)["wave-path"],
+            json!(expected)
+        );
+        assert_eq!(wave_of(&run, testcase).as_ref(), Some(&expected));
+        assert_eq!(
+            results.snapshot()[testcase].wave_path.as_ref(),
+            Some(&expected)
+        );
+    }
+    // The simulator didn't write its file.
+    assert_eq!(wave_of(&run, without), None);
+    assert_eq!(results.snapshot()[without].wave_path, None);
+
+    // Without `wave`, no `wave-path` and no file.
+    let again = workspace.simulate(&[("*.pass", false)], &results).await;
+    assert_eq!(again.outcomes(), [(passing, TestOutcome::Passed)]);
+    assert_eq!(
+        run_options(&workspace.layout, passing).get("wave-path"),
+        None
+    );
+    assert_eq!(wave_of(&again, passing), None);
+    assert_eq!(results.snapshot()[passing].wave_path, None);
 }
 
 async fn non_zero_exit_code_fails_a_passed_test() {

@@ -37,8 +37,10 @@
 //!   - `print <text>`: print `text` to stdout;
 //!   - `sleep <ms>`, `hang`: as for `analyze`;
 //!   - `hold`: after writing the results, append `held <testcase> <exit code>` to the log
-//!     instead of `simend <testcase>`, and sleep for an hour, as a simulator held at the end.
+//!     instead of `simend <testcase>`, and sleep for an hour, as a simulator held at the end;
+//!   - `no-wave`: don't write the wave file.
 //!
+//!   With the key `wave-path`, it writes `fake wave` into that file.
 //!   Without `fail` or `no-results`, the enabled test passes: `vunit_results` records its start
 //!   and the end of the suite.
 //!
@@ -322,6 +324,7 @@ fn simulate(options: &str) -> ExitCode {
     let mut results = true;
     let mut suite_done = true;
     let mut hold = false;
+    let mut wave = true;
     for directive in directives.lines().filter_map(|line| {
         let (testcase, directive) = line.split_once('\t')?;
         (testcase == name).then_some(directive)
@@ -334,6 +337,7 @@ fn simulate(options: &str) -> ExitCode {
             },
             "no-results" => results = false,
             "hold" => hold = true,
+            "no-wave" => wave = false,
             "print" => println!("{argument}"),
             _ if shared_directive(command, argument, &mut code) => {},
             _ => eprintln!("fake risim-runner: unknown directive {directive}"),
@@ -357,6 +361,9 @@ fn simulate(options: &str) -> ExitCode {
             .expect("open vunit_results");
         file.write_all(contents.as_bytes())
             .expect("write vunit_results");
+    }
+    if wave && let Some(path) = options["wave-path"].as_str() {
+        fs::write(path, "fake wave").expect("write the wave file");
     }
     if hold {
         log(&format!("held {name} {code}"));

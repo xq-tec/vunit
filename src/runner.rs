@@ -41,6 +41,8 @@
 //!   writes at its end into `run_summary.json` (the run option `summary-path`, [`summary`]) and
 //!   of its `output.txt`, or of `output.txt` alone without a summary, with the stop level of its
 //!   `vhdl_assert_stop_level`.
+//!   A test whose run options have `wave` writes `wave.<format>` into its output directory
+//!   ([`wave_file`]), which a passed or failed result names if the file exists.
 //!
 //! Differences from VUnit:
 //!
@@ -95,6 +97,7 @@ use crate::simulator::SimulateArgs;
 use crate::simulator::Simulator;
 use crate::simulator::Top;
 use crate::simulator::overlay_run_options;
+use crate::simulator::wave_file;
 use crate::spec::AssertLevel;
 use crate::spec::SimOptions;
 use crate::store::OutputLayout;
@@ -416,7 +419,16 @@ impl PlannedTest {
             random_seed: random_seed(seed),
             lease_options,
             summary_path: &self.paths.summary_file,
+            output_dir: &self.paths.dir,
         })
+    }
+
+    /// The wave file that a run writes with the run options `run_defaults` unless the
+    /// configuration's set them ([`wave_file`]); `None` if the run options have no `wave`.
+    pub fn wave_file(&self, run_defaults: &RunOptions) -> Option<Utf8PathBuf> {
+        let mut options = run_defaults.clone();
+        overlay_run_options(&mut options, &self.run_options);
+        wave_file(&options, &self.paths.dir)
     }
 
     /// The outcome of a finished simulation given the contents of `vunit_results`.
@@ -638,6 +650,8 @@ pub enum SimulationEvent {
         seed: Option<String>,
         /// The digest of `output.txt`, for a failed test whose file could be read.
         digest: Option<TestDigest>,
+        /// The wave file of a passed or failed run that wrote one ([`PlannedTest::wave_file`]).
+        wave_path: Option<Utf8PathBuf>,
     },
     /// A problem with a simulation: a spawn failure, an unreadable results file, or a pattern
     /// that matches nothing or can't run in GUI mode.
@@ -843,6 +857,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
                         duration: Duration::ZERO,
                         seed: None,
                         digest: None,
+                        wave_path: None,
                     });
                 }
             },
@@ -1001,6 +1016,7 @@ fn cancelled_before_start(
         duration: Duration::ZERO,
         seed: None,
         digest: None,
+        wave_path: None,
     });
     (TestOutcome::Cancelled, Vec::new())
 }
@@ -1023,6 +1039,7 @@ const fn stop_level(level: AssertLevel) -> ReportSeverity {
 /// was spawned, also if it is cancelled afterwards; a run that failed before has none.
 /// A failed test's result and event carry the digest of its `output.txt`, which also holds the
 /// message of a failure without an outcome.
+/// A passed or failed run's result and event carry its wave file, if it wrote one.
 /// A run that asked for the last result's seed, which had none, adds a note to its diagnostics.
 async fn run_test(
     test: &PlannedTest,
@@ -1076,7 +1093,7 @@ async fn run_test(
     }
     let seed = seed.map(|seed| seed.value);
 
-    let mut result = TestResult {
+    let result = TestResult {
         outcome,
         started_at,
         finished_at: Timestamp::now(),
@@ -1084,33 +1101,9 @@ async fn run_test(
         duration_ms: completed.then(|| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
         seed: seed.clone(),
         digest: None,
+        wave_path: None,
     };
-    // Reading `output.txt` and recording, which writes and syncs `results.json`, mustn't block
-    // the runtime.
-    let results = Arc::clone(&context.results);
-    let name = test.name.clone();
-    let digest_of = (outcome == TestOutcome::Failed).then(|| {
-        (
-            test.paths.output_file.clone(),
-            ran.then(|| test.paths.summary_file.clone()),
-            stop_level(test.assert_level),
-        )
-    });
-    let recorded = task::spawn_blocking(move || {
-        result.digest = digest_of.and_then(|(path, summary_path, level)| {
-            let summary = summary_path.as_deref().and_then(summary::read);
-            read_digest_with(&path, level, summary.as_ref())
-                .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
-                .ok()
-        });
-        let digest = result.digest.clone();
-        (results.record(&name, result), digest)
-    })
-    .await;
-    let (recorded, digest) = match recorded {
-        Ok(recorded) => recorded,
-        Err(error) => (Err(io::Error::other(error)), None),
-    };
+    let (recorded, digest, wave_path) = record_result(test, context, result, ran).await;
     if let Err(error) = recorded {
         diagnostics.push(Diagnostic::warning(format!(
             "failed to save the test results: {error}"
@@ -1129,8 +1122,53 @@ async fn run_test(
         duration,
         seed,
         digest,
+        wave_path,
     });
     (outcome, diagnostics, handover)
+}
+
+/// Completes `result` of a run of `test` with the digest of a failed run, and the wave file of a
+/// run that `ran` to a passed or failed outcome, records it, and returns how recording went, the
+/// digest, and the wave file.
+async fn record_result(
+    test: &PlannedTest,
+    context: &SimulationContext,
+    mut result: TestResult,
+    ran: bool,
+) -> (io::Result<()>, Option<TestDigest>, Option<Utf8PathBuf>) {
+    // Reading `output.txt` and recording, which writes and syncs `results.json`, mustn't block
+    // the runtime.
+    let results = Arc::clone(&context.results);
+    let name = test.name.clone();
+    let outcome = result.outcome;
+    let digest_of = (outcome == TestOutcome::Failed).then(|| {
+        (
+            test.paths.output_file.clone(),
+            ran.then(|| test.paths.summary_file.clone()),
+            stop_level(test.assert_level),
+        )
+    });
+    // A run that the simulator didn't finish, or that was cancelled, may have left a partial file.
+    let wave_of = (ran && matches!(outcome, TestOutcome::Passed | TestOutcome::Failed))
+        .then(|| test.wave_file(&context.run_defaults))
+        .flatten();
+    let recorded = task::spawn_blocking(move || {
+        result.wave_path = wave_of.filter(|path| path.is_file());
+        result.digest = digest_of.and_then(|(path, summary_path, level)| {
+            let summary = summary_path.as_deref().and_then(summary::read);
+            read_digest_with(&path, level, summary.as_ref())
+                .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
+                .ok()
+        });
+        let digest = result.digest.clone();
+        let wave_path = result.wave_path.clone();
+        (results.record(&name, result), digest, wave_path)
+    })
+    .await;
+    match recorded {
+        Ok(recorded) => recorded,
+        Err(error) => (Err(io::Error::other(error)), None, None),
+    }
 }
 
 /// Prepares the output directory, runs the simulator with the run options of `lease`, and reads

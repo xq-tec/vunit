@@ -6,9 +6,9 @@
 //!
 //! ```toml
 //! # The options of the project: relaxed analysis and elaboration, the optimization preset, and
-//! # rows or groups of optimizations over it, where dotted names are quoted, the snapshots, and
-//! # the budgets of every run; then the options of SystemVerilog and Verilog files, and the
-//! # encoding of all files.
+//! # rows or groups of optimizations over it, where dotted names are quoted, the snapshots, the
+//! # budgets of every run, and its wave file; then the options of SystemVerilog and Verilog
+//! # files, and the encoding of all files.
 //! # Only tables follow, since bare keys after the header would belong to `[options]`.
 //! [options]
 //! relaxed = true
@@ -18,6 +18,9 @@
 //! timeout = 60
 //! max-time = "10 ms"
 //! max-deltas = 100000
+//! wave = "vcd"
+//! wave-signals = ["tb.dut.*", "tb.clk"]
+//! wave-depth = 3
 //! include-dirs = ["inc"]
 //! defines = { WIDTH = "8", DEBUG = true, "MAX(a,b)" = "((a)>(b)?(a):(b))" }
 //! compilation-unit = "file"
@@ -48,11 +51,16 @@
 //! anywhere above the tables.
 //! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
 //! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
-//! `skipped-constructs`, `timeout`, `max-time`, `max-deltas`, and `opt.<name>` of every
-//! simulation ([`SimOptions::run_options`]); the run options of a configuration go over them
-//! ([`SimOptions::overridden_by`]).
-//! The snapshot keys and the budgets have the JSON types of their run options:
-//! `timeout` is a number of seconds, `max-time` a time as a string, and `max-deltas` an integer.
+//! `skipped-constructs`, `timeout`, `max-time`, `max-deltas`, `wave`, `wave-signals`,
+//! `wave-depth`, and `opt.<name>` of every simulation ([`SimOptions::run_options`]); the run
+//! options of a configuration go over them ([`SimOptions::overridden_by`]).
+//! The snapshot keys, the budgets, and the wave keys have the JSON types of their run options:
+//! `timeout` is a number of seconds, `max-time` a time as a string, `max-deltas` and `wave-depth`
+//! integers, and `wave` a format, such as `"vcd"`.
+//! `wave-signals` is a string of comma-separated globs, or a list of globs, which becomes that
+//! string.
+//! `wave-path` is no key: every simulation with `wave` writes `wave.<format>` into its output
+//! directory ([`crate::simulator::wave_file`]).
 //! `relaxed = false` and `unbuffered-reads = false` are the same as no key.
 //!
 //! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, and `encoding`
@@ -194,7 +202,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 }
 
 /// The keys of `[options]` that are project level only: the run options.
-const PROJECT_KEYS: [&str; 12] = [
+const PROJECT_KEYS: [&str; 15] = [
     "relaxed",
     "opt-level",
     "opt",
@@ -207,7 +215,17 @@ const PROJECT_KEYS: [&str; 12] = [
     "timeout",
     "max-time",
     "max-deltas",
+    "wave",
+    WAVE_SIGNALS,
+    "wave-depth",
 ];
+
+/// The run option of the globs of the signals in the wave file, a string of comma-separated
+/// globs.
+const WAVE_SIGNALS: &str = "wave-signals";
+
+/// The run option of the wave file's path, which every simulation sets itself.
+const WAVE_PATH: &str = "wave-path";
 
 /// The run option of what riSim does with the SystemVerilog verification constructs that it
 /// skips, `"warn"` or `"error"`.
@@ -262,11 +280,14 @@ struct RawVunit {
     features: Vec<Spanned<String>>,
 }
 
-/// The type of the value of a typed run option key of `[options]`: a snapshot key or a budget.
+/// The type of the value of a typed run option key of `[options]`: a snapshot key, a budget, or
+/// a wave key.
 #[derive(Clone, Copy)]
 enum RunValue {
     /// A string, such as `"on"`.
     Text,
+    /// A file format as a string, such as `"vcd"`.
+    Format,
     /// A time as a string, such as `"1 ms"`.
     Time,
     /// A number of seconds, integer or not, such as `10` or `0.5`.
@@ -277,10 +298,11 @@ enum RunValue {
 
 impl RunValue {
     /// The type of the key `key`, one of `snapshots`, `snapshot-interval`, `snapshot-keep`,
-    /// `snapshot-memory`, `timeout`, `max-time`, and `max-deltas`.
+    /// `snapshot-memory`, `timeout`, `max-time`, `max-deltas`, `wave`, and `wave-depth`.
     fn of(key: &str) -> Self {
         match key {
             "snapshots" => Self::Text,
+            "wave" => Self::Format,
             "max-time" => Self::Time,
             "snapshot-interval" | "timeout" => Self::Seconds,
             _ => Self::Integer,
@@ -290,7 +312,9 @@ impl RunValue {
     /// Returns the JSON value of `value` if it has this type.
     fn json(self, value: &toml::Value) -> Option<serde_json::Value> {
         match (self, value) {
-            (Self::Text | Self::Time, toml::Value::String(text)) => Some(text.clone().into()),
+            (Self::Text | Self::Format | Self::Time, toml::Value::String(text)) => {
+                Some(text.clone().into())
+            },
             (Self::Seconds | Self::Integer, toml::Value::Integer(integer)) => {
                 Some((*integer).into())
             },
@@ -305,6 +329,7 @@ impl RunValue {
     const fn description(self) -> &'static str {
         match self {
             Self::Text => "a string, such as \"on\"",
+            Self::Format => "a format, such as \"vcd\"",
             Self::Time => "a time, such as \"1 ms\"",
             Self::Seconds => "a number of seconds, such as 10 or 0.5",
             Self::Integer => "an integer",
@@ -560,9 +585,18 @@ impl Parser<'_> {
                     }
                 },
                 "snapshots" | "snapshot-interval" | "snapshot-keep" | "snapshot-memory"
-                | "timeout" | "max-time" | "max-deltas" => {
+                | "timeout" | "max-time" | "max-deltas" | "wave" | "wave-depth" => {
                     self.typed_option(key, &entry, value_span, run_options);
                 },
+                WAVE_SIGNALS => self.wave_signals_option(key, entry, value_span, run_options),
+                WAVE_PATH => self.diagnostic(
+                    Severity::Error,
+                    format!(
+                        "'{WAVE_PATH}' can't be set in [options]; every simulation with 'wave' \
+                         writes wave.<format> into its output directory"
+                    ),
+                    key_span,
+                ),
                 SKIPPED_CONSTRUCTS => {
                     self.skipped_constructs_option(key, entry, value_span, run_options);
                 },
@@ -618,8 +652,8 @@ impl Parser<'_> {
         }
     }
 
-    /// Adds the snapshot or budget key `key` of `[options]` with the value `entry` at `span` to
-    /// `run_options` as the run option of the same name, if it has the key's type
+    /// Adds the snapshot, budget, or wave key `key` of `[options]` with the value `entry` at
+    /// `span` to `run_options` as the run option of the same name, if it has the key's type
     /// ([`RunValue`]) and the check accepts it.
     fn typed_option(
         &mut self,
@@ -636,6 +670,37 @@ impl Parser<'_> {
             let message = format!("{what} is {}, not {entry}", kind.description());
             self.diagnostic(Severity::Error, message, span);
         }
+    }
+
+    /// Adds the key `key`, `wave-signals`, of `[options]` with the value `entry` at `span` to
+    /// `run_options` as the run option of the same name, if it is a string or a list of strings,
+    /// which become one string of comma-separated globs, and the check accepts it.
+    fn wave_signals_option(
+        &mut self,
+        key: String,
+        entry: toml::Value,
+        span: Option<ops::Range<usize>>,
+        run_options: &mut RunOptions,
+    ) {
+        let what = format!("'{key}' in [options]");
+        let globs = match entry {
+            toml::Value::String(globs) => Some(globs),
+            toml::Value::Array(list) => list
+                .iter()
+                .map(|glob| glob.as_str())
+                .collect::<Option<Vec<_>>>()
+                .map(|globs| globs.join(",")),
+            _ => None,
+        };
+        let Some(globs) = globs else {
+            let message = format!(
+                "{what} is a string of comma-separated globs or a list of globs, such as \
+                 [\"tb.dut.*\"]"
+            );
+            self.diagnostic(Severity::Error, message, span);
+            return;
+        };
+        self.run_option(key, globs.into(), &what, span, run_options);
     }
 
     /// Adds the key `key`, `skipped-constructs`, of `[options]` with the value `entry` at `span`
@@ -1434,8 +1499,8 @@ files = []
                     "unknown option 'colour' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
                      unbuffered-reads, skipped-constructs, timeout, max-time, max-deltas, \
-                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding",
+                     wave, wave-signals, wave-depth, include-dirs, defines, compilation-unit, \
+                     keywords, default-timescale, encoding",
                     Some(Position::new(2, 1))
                 ),
                 (
@@ -1443,8 +1508,8 @@ files = []
                     "unknown option 'top' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
                      unbuffered-reads, skipped-constructs, timeout, max-time, max-deltas, \
-                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding",
+                     wave, wave-signals, wave-depth, include-dirs, defines, compilation-unit, \
+                     keywords, default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1540,8 +1605,9 @@ files = []
                 Severity::Error,
                 "unknown option 'libraries' in [options]; expected one of: relaxed, opt-level, \
                  opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                 unbuffered-reads, skipped-constructs, timeout, max-time, max-deltas, \
-                 include-dirs, defines, compilation-unit, keywords, default-timescale, encoding; \
+                 unbuffered-reads, skipped-constructs, timeout, max-time, max-deltas, wave, \
+                 wave-signals, wave-depth, include-dirs, defines, compilation-unit, keywords, \
+                 default-timescale, encoding; \
                  keys after the [options] header belong to it, so put them above the header, \
                  or write options = { … }",
                 Some(Position::new(3, 1))
@@ -2568,6 +2634,100 @@ wake-guards = "off"
         );
     }
 
+    /// The wave keys of `[options]` become the run options of the same name: `wave` a string,
+    /// `wave-depth` an integer, and `wave-signals` a string, also from a list of strings.
+    #[test]
+    fn options_table_takes_the_wave_keys() {
+        let config = parse_str(
+            "[options]\nwave = \"vcd\"\nwave-signals = \"tb.dut.*,tb.clk\"\nwave-depth = 3\n",
+        );
+        assert_eq!(messages(&config), []);
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([
+                ("wave".to_owned(), "vcd".into()),
+                ("wave-signals".to_owned(), "tb.dut.*,tb.clk".into()),
+                ("wave-depth".to_owned(), 3.into()),
+            ]))
+        );
+        let list = parse_str("options = { wave-signals = [\"tb.dut.*\", \"tb.clk\"] }\n");
+        assert_eq!(messages(&list), []);
+        assert_eq!(
+            list.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([(
+                "wave-signals".to_owned(),
+                "tb.dut.*,tb.clk".into()
+            )]))
+        );
+    }
+
+    /// A wave key of another type is an error at the value and is left out; `wave-path` is an
+    /// error at the key, since every simulation sets it; in a library's options, the wave keys
+    /// are project options.
+    #[test]
+    fn options_table_wave_errors() {
+        let config = parse_str(
+            "[options]\nwave = true\nwave-signals = [\"tb.*\", 1]\nwave-depth = \"3\"\n\
+             wave-path = \"w.vcd\"\n",
+        );
+        assert_eq!(
+            messages(&config),
+            [
+                (
+                    Severity::Error,
+                    "'wave' in [options] is a format, such as \"vcd\", not true",
+                    Some(Position::new(2, 8))
+                ),
+                (
+                    Severity::Error,
+                    "'wave-signals' in [options] is a string of comma-separated globs or a list \
+                     of globs, such as [\"tb.dut.*\"]",
+                    Some(Position::new(3, 16))
+                ),
+                (
+                    Severity::Error,
+                    "'wave-depth' in [options] is an integer, not \"3\"",
+                    Some(Position::new(4, 14))
+                ),
+                (
+                    Severity::Error,
+                    "'wave-path' can't be set in [options]; every simulation with 'wave' writes \
+                     wave.<format> into its output directory",
+                    Some(Position::new(5, 1))
+                ),
+            ]
+        );
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::new())
+        );
+
+        let library = parse_str(
+            "[libraries.lib]\nfiles = []\noptions = { wave = \"vcd\", wave-signals = \"x\", \
+             wave-depth = 1 }\n",
+        );
+        assert_eq!(
+            messages(&library),
+            [
+                (
+                    Severity::Error,
+                    "'wave' is a project option; set it in [options]",
+                    Some(Position::new(3, 13))
+                ),
+                (
+                    Severity::Error,
+                    "'wave-signals' is a project option; set it in [options]",
+                    Some(Position::new(3, 27))
+                ),
+                (
+                    Severity::Error,
+                    "'wave-depth' is a project option; set it in [options]",
+                    Some(Position::new(3, 47))
+                ),
+            ]
+        );
+    }
+
     /// `skipped-constructs` becomes the run option of the same name; another value or type is an
     /// error at the value, and is left out.
     #[test]
@@ -2647,8 +2807,8 @@ loops = "on"
                     "unknown option 'finish-after' in [options]; expected one of: relaxed, \
                      opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
                      snapshot-memory, unbuffered-reads, skipped-constructs, timeout, max-time, \
-                     max-deltas, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding",
+                     max-deltas, wave, wave-signals, wave-depth, include-dirs, defines, \
+                     compilation-unit, keywords, default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -2680,8 +2840,8 @@ loops = "on"
         );
     }
 
-    /// Rejects `opt-level` `o3`, the row `bad` and `snapshot-keep` 0, as riSim's hub rejects
-    /// them.
+    /// Rejects `opt-level` `o3`, the row `bad`, `snapshot-keep` 0, `wave` `fst`, and an empty
+    /// `wave-signals`, as riSim's hub rejects them.
     fn check(options: &RunOptions) -> Result<(), String> {
         if options.get("opt-level").is_some_and(|level| level == "o3") {
             return Err("unknown variant `o3`".to_owned());
@@ -2695,7 +2855,42 @@ loops = "on"
         if options.contains_key("opt.bad") {
             return Err("unknown optimization `bad`".to_owned());
         }
+        if options.get("wave").is_some_and(|wave| wave == "fst") {
+            return Err("unknown variant `fst`, expected `vcd`".to_owned());
+        }
+        if options.get("wave-signals").is_some_and(|globs| globs == "") {
+            return Err("`wave-signals` has an empty glob".to_owned());
+        }
         Ok(())
+    }
+
+    /// The check sees the wave keys too, `wave-signals` as the joined string of a list.
+    #[test]
+    fn wave_options_are_checked() {
+        let config = parse(
+            Utf8Path::new(PATH),
+            "[options]\nwave = \"fst\"\nwave-signals = []\nwave-depth = 2\n",
+            Some(check),
+        );
+        assert_eq!(
+            messages(&config),
+            [
+                (
+                    Severity::Error,
+                    "invalid 'wave' in [options]: unknown variant `fst`, expected `vcd`",
+                    Some(Position::new(2, 8))
+                ),
+                (
+                    Severity::Error,
+                    "invalid 'wave-signals' in [options]: `wave-signals` has an empty glob",
+                    Some(Position::new(3, 16))
+                ),
+            ]
+        );
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([("wave-depth".to_owned(), 2.into())]))
+        );
     }
 
     /// The check sees one key at a time; a key that it rejects is an error at the key, and is

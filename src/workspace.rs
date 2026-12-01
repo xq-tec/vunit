@@ -281,6 +281,8 @@ pub enum WorkspaceEventKind {
         seed: Option<String>,
         /// The digest of `output.txt`, for a failed test whose file could be read.
         digest: Option<TestDigest>,
+        /// The wave file of a passed or failed run that wrote one (the run option `wave`).
+        wave_path: Option<Utf8PathBuf>,
     },
     /// All testcases of a simulate operation are done.
     SimulationFinished {
