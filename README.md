@@ -37,13 +37,16 @@ A workspace is opened from a `risim-config.toml`:
 
 ```toml
 # The options of the project: relaxed analysis and elaboration, the optimization preset, and rows
-# or groups of optimizations over it, and the snapshots; then the options of SystemVerilog and
-# Verilog files, and the encoding of all files. Only tables follow the header.
+# or groups of optimizations over it, the snapshots, and the budgets of every run; then the
+# options of SystemVerilog and Verilog files, and the encoding of all files. Only tables follow
+# the header.
 [options]
 relaxed = true
 opt-level = "full"
 snapshots = "on"
 snapshot-interval = 0.5
+timeout = 60
+max-deltas = 100000
 include-dirs = ["inc"]
 defines = { WIDTH = "8", DEBUG = true, "MAX(a,b)" = "((a)>(b)?(a):(b))" }
 encoding = "utf-8"
@@ -73,6 +76,8 @@ version = "1.4"
 - `snapshots`, `snapshot-interval`, `snapshot-keep`, and `snapshot-memory` are the run options of the same name: `snapshots` is a string, `snapshot-interval` a number of seconds, and `snapshot-keep` and `snapshot-memory` integers.
 - `unbuffered-reads = true` is the run option `unbuffered-reads`, which turns off the buffer of file reads; `unbuffered-reads = false` is the same as no key.
 - `skipped-constructs` is the run option of the same name, `"warn"` or `"error"`: whether the SystemVerilog verification constructs that riSim skips, such as concurrent assertions, warn or are elaboration errors.
+- `timeout`, `max-time`, and `max-deltas` are the budgets of every run, the run options of the same name: `timeout` is a number of seconds of running time, `max-time` a simulation time as a string (`"10 ms"`), and `max-deltas` an integer, the most delta cycles of one time step.
+  A run that exceeds one fails, and its digest's `end` names the budget.
 - Each key `NAME` of `[options.opt]` (or `opt = { … }`) is the run option `opt.NAME`, with a string mode.
   A dotted name is quoted (`"mir.cse" = "off"`); a table in `[options.opt]`, such as `mir.cse = "off"` or `[options.opt.mir]`, is an error that names the quoted form.
 
@@ -87,7 +92,7 @@ version = "1.4"
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
-`relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, and `skipped-constructs` are project level only.
+`relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, and the budgets are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.

@@ -6,14 +6,18 @@
 //!
 //! ```toml
 //! # The options of the project: relaxed analysis and elaboration, the optimization preset, and
-//! # rows or groups of optimizations over it, where dotted names are quoted, and the snapshots;
-//! # then the options of SystemVerilog and Verilog files, and the encoding of all files.
+//! # rows or groups of optimizations over it, where dotted names are quoted, the snapshots, and
+//! # the budgets of every run; then the options of SystemVerilog and Verilog files, and the
+//! # encoding of all files.
 //! # Only tables follow, since bare keys after the header would belong to `[options]`.
 //! [options]
 //! relaxed = true
 //! opt-level = "full"
 //! snapshots = "on"
 //! snapshot-interval = 0.5
+//! timeout = 60
+//! max-time = "10 ms"
+//! max-deltas = 100000
 //! include-dirs = ["inc"]
 //! defines = { WIDTH = "8", DEBUG = true, "MAX(a,b)" = "((a)>(b)?(a):(b))" }
 //! compilation-unit = "file"
@@ -44,9 +48,11 @@
 //! anywhere above the tables.
 //! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
 //! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
-//! `skipped-constructs`, and `opt.<name>` of every simulation ([`SimOptions::run_options`]); the
-//! run options of a
-//! configuration go over them ([`SimOptions::overridden_by`]).
+//! `skipped-constructs`, `timeout`, `max-time`, `max-deltas`, and `opt.<name>` of every
+//! simulation ([`SimOptions::run_options`]); the run options of a configuration go over them
+//! ([`SimOptions::overridden_by`]).
+//! The snapshot keys and the budgets have the JSON types of their run options:
+//! `timeout` is a number of seconds, `max-time` a time as a string, and `max-deltas` an integer.
 //! `relaxed = false` and `unbuffered-reads = false` are the same as no key.
 //!
 //! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, and `encoding`
@@ -188,7 +194,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 }
 
 /// The keys of `[options]` that are project level only: the run options.
-const PROJECT_KEYS: [&str; 9] = [
+const PROJECT_KEYS: [&str; 12] = [
     "relaxed",
     "opt-level",
     "opt",
@@ -198,6 +204,9 @@ const PROJECT_KEYS: [&str; 9] = [
     "snapshot-memory",
     "unbuffered-reads",
     SKIPPED_CONSTRUCTS,
+    "timeout",
+    "max-time",
+    "max-deltas",
 ];
 
 /// The run option of what riSim does with the SystemVerilog verification constructs that it
@@ -253,23 +262,27 @@ struct RawVunit {
     features: Vec<Spanned<String>>,
 }
 
-/// The type of the value of a snapshot key of `[options]`.
+/// The type of the value of a typed run option key of `[options]`: a snapshot key or a budget.
 #[derive(Clone, Copy)]
-enum SnapshotValue {
+enum RunValue {
     /// A string, such as `"on"`.
     Text,
-    /// A number, integer or not, such as `10` or `0.5`.
-    Number,
+    /// A time as a string, such as `"1 ms"`.
+    Time,
+    /// A number of seconds, integer or not, such as `10` or `0.5`.
+    Seconds,
     /// An integer.
     Integer,
 }
 
-impl SnapshotValue {
-    /// The type of the snapshot key `key`.
+impl RunValue {
+    /// The type of the key `key`, one of `snapshots`, `snapshot-interval`, `snapshot-keep`,
+    /// `snapshot-memory`, `timeout`, `max-time`, and `max-deltas`.
     fn of(key: &str) -> Self {
         match key {
             "snapshots" => Self::Text,
-            "snapshot-interval" => Self::Number,
+            "max-time" => Self::Time,
+            "snapshot-interval" | "timeout" => Self::Seconds,
             _ => Self::Integer,
         }
     }
@@ -277,11 +290,11 @@ impl SnapshotValue {
     /// Returns the JSON value of `value` if it has this type.
     fn json(self, value: &toml::Value) -> Option<serde_json::Value> {
         match (self, value) {
-            (Self::Text, toml::Value::String(text)) => Some(text.clone().into()),
-            (Self::Number | Self::Integer, toml::Value::Integer(integer)) => {
+            (Self::Text | Self::Time, toml::Value::String(text)) => Some(text.clone().into()),
+            (Self::Seconds | Self::Integer, toml::Value::Integer(integer)) => {
                 Some((*integer).into())
             },
-            (Self::Number, toml::Value::Float(float)) => {
+            (Self::Seconds, toml::Value::Float(float)) => {
                 serde_json::Number::from_f64(*float).map(Into::into)
             },
             _ => None,
@@ -292,7 +305,8 @@ impl SnapshotValue {
     const fn description(self) -> &'static str {
         match self {
             Self::Text => "a string, such as \"on\"",
-            Self::Number => "a number of seconds, such as 10 or 0.5",
+            Self::Time => "a time, such as \"1 ms\"",
+            Self::Seconds => "a number of seconds, such as 10 or 0.5",
             Self::Integer => "an integer",
         }
     }
@@ -545,8 +559,9 @@ impl Parser<'_> {
                         );
                     }
                 },
-                "snapshots" | "snapshot-interval" | "snapshot-keep" | "snapshot-memory" => {
-                    self.snapshot_option(key, &entry, value_span, run_options);
+                "snapshots" | "snapshot-interval" | "snapshot-keep" | "snapshot-memory"
+                | "timeout" | "max-time" | "max-deltas" => {
+                    self.typed_option(key, &entry, value_span, run_options);
                 },
                 SKIPPED_CONSTRUCTS => {
                     self.skipped_constructs_option(key, entry, value_span, run_options);
@@ -603,17 +618,17 @@ impl Parser<'_> {
         }
     }
 
-    /// Adds the snapshot key `key` of `[options]` with the value `entry` at `span` to
-    /// `run_options` as the run option of the same name, if it has the key's type and the check
-    /// accepts it.
-    fn snapshot_option(
+    /// Adds the snapshot or budget key `key` of `[options]` with the value `entry` at `span` to
+    /// `run_options` as the run option of the same name, if it has the key's type
+    /// ([`RunValue`]) and the check accepts it.
+    fn typed_option(
         &mut self,
         key: String,
         entry: &toml::Value,
         span: Option<ops::Range<usize>>,
         run_options: &mut RunOptions,
     ) {
-        let kind = SnapshotValue::of(&key);
+        let kind = RunValue::of(&key);
         let what = format!("'{key}' in [options]");
         if let Some(json) = kind.json(entry) {
             self.run_option(key, json, &what, span, run_options);
@@ -1418,16 +1433,18 @@ files = []
                     Severity::Error,
                     "unknown option 'colour' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     unbuffered-reads, skipped-constructs, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding",
+                     unbuffered-reads, skipped-constructs, timeout, max-time, max-deltas, \
+                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
+                     encoding",
                     Some(Position::new(2, 1))
                 ),
                 (
                     Severity::Error,
                     "unknown option 'top' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     unbuffered-reads, skipped-constructs, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding",
+                     unbuffered-reads, skipped-constructs, timeout, max-time, max-deltas, \
+                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
+                     encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1523,9 +1540,10 @@ files = []
                 Severity::Error,
                 "unknown option 'libraries' in [options]; expected one of: relaxed, opt-level, \
                  opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                 unbuffered-reads, skipped-constructs, include-dirs, defines, compilation-unit, \
-                 keywords, default-timescale, encoding; keys after the [options] header belong to \
-                 it, so put them above the header, or write options = { … }",
+                 unbuffered-reads, skipped-constructs, timeout, max-time, max-deltas, \
+                 include-dirs, defines, compilation-unit, keywords, default-timescale, encoding; \
+                 keys after the [options] header belong to it, so put them above the header, \
+                 or write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -2470,6 +2488,86 @@ wake-guards = "off"
         );
     }
 
+    /// The budget keys of `[options]` become the run options of the same name, with their JSON
+    /// types: a number of seconds, also an integer one, a time as a string, and an integer.
+    #[test]
+    fn options_table_takes_the_budget_keys() {
+        let config =
+            parse_str("[options]\ntimeout = 0.5\nmax-time = \"10 ms\"\nmax-deltas = 100000\n");
+        assert_eq!(messages(&config), []);
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([
+                ("timeout".to_owned(), 0.5.into()),
+                ("max-time".to_owned(), "10 ms".into()),
+                ("max-deltas".to_owned(), 100_000.into()),
+            ]))
+        );
+        let integer = parse_str("options = { timeout = 30 }\n");
+        assert_eq!(
+            integer.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([("timeout".to_owned(), 30.into())]))
+        );
+    }
+
+    /// A budget key of another type is an error at the value, in file order, and is left out;
+    /// in a library's options, it is a project option.
+    #[test]
+    fn options_table_budget_errors() {
+        let config =
+            parse_str("[options]\ntimeout = \"30 s\"\nmax-time = 1000\nmax-deltas = 1.5\n");
+        assert_eq!(
+            messages(&config),
+            [
+                (
+                    Severity::Error,
+                    "'timeout' in [options] is a number of seconds, such as 10 or 0.5, not \
+                     \"30 s\"",
+                    Some(Position::new(2, 11))
+                ),
+                (
+                    Severity::Error,
+                    "'max-time' in [options] is a time, such as \"1 ms\", not 1000",
+                    Some(Position::new(3, 12))
+                ),
+                (
+                    Severity::Error,
+                    "'max-deltas' in [options] is an integer, not 1.5",
+                    Some(Position::new(4, 14))
+                ),
+            ]
+        );
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::new())
+        );
+
+        let library = parse_str(
+            "[libraries.lib]\nfiles = []\noptions = { timeout = 30, max-time = \"1 ms\", \
+             max-deltas = 10 }\n",
+        );
+        assert_eq!(
+            messages(&library),
+            [
+                (
+                    Severity::Error,
+                    "'timeout' is a project option; set it in [options]",
+                    Some(Position::new(3, 13))
+                ),
+                (
+                    Severity::Error,
+                    "'max-time' is a project option; set it in [options]",
+                    Some(Position::new(3, 27))
+                ),
+                (
+                    Severity::Error,
+                    "'max-deltas' is a project option; set it in [options]",
+                    Some(Position::new(3, 46))
+                ),
+            ]
+        );
+    }
+
     /// `skipped-constructs` becomes the run option of the same name; another value or type is an
     /// error at the value, and is left out.
     #[test]
@@ -2548,8 +2646,9 @@ loops = "on"
                     Severity::Error,
                     "unknown option 'finish-after' in [options]; expected one of: relaxed, \
                      opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
-                     snapshot-memory, unbuffered-reads, skipped-constructs, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding",
+                     snapshot-memory, unbuffered-reads, skipped-constructs, timeout, max-time, \
+                     max-deltas, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -2590,6 +2689,9 @@ loops = "on"
         if options.get("snapshot-keep").is_some_and(|keep| keep == 0) {
             return Err("`snapshot-keep` must be at least 1".to_owned());
         }
+        if options.get("max-deltas").is_some_and(|deltas| deltas == 0) {
+            return Err("`max-deltas` must be at least 1".to_owned());
+        }
         if options.contains_key("opt.bad") {
             return Err("unknown optimization `bad`".to_owned());
         }
@@ -2602,8 +2704,8 @@ loops = "on"
     fn run_options_are_checked() {
         let config = parse(
             Utf8Path::new(PATH),
-            "[options]\nopt-level = \"o3\"\nsnapshot-keep = 0\nsnapshots = \"on\"\n[options.opt]\n\
-             bad = \"on\"\nmir = \"off\"\n",
+            "[options]\nopt-level = \"o3\"\nsnapshot-keep = 0\nmax-deltas = 0\nsnapshots = \"on\"\n\
+             [options.opt]\nbad = \"on\"\nmir = \"off\"\n",
             Some(check),
         );
         assert_eq!(
@@ -2621,8 +2723,13 @@ loops = "on"
                 ),
                 (
                     Severity::Error,
+                    "invalid 'max-deltas' in [options]: `max-deltas` must be at least 1",
+                    Some(Position::new(4, 14))
+                ),
+                (
+                    Severity::Error,
                     "invalid 'bad' in [options.opt]: unknown optimization `bad`",
-                    Some(Position::new(6, 1))
+                    Some(Position::new(7, 1))
                 ),
             ]
         );
