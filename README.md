@@ -96,7 +96,7 @@ version = "1.4"
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
-`relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, and the budgets are project level only.
+`relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, the budgets, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.
