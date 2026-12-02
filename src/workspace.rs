@@ -69,7 +69,9 @@ use crate::builtins;
 use crate::config;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::DiagnosticSource;
+use crate::digest::TestDigest;
 use crate::discovery::Testcase;
+pub use crate::runner::SeedChoice;
 pub use crate::runner::SimulationRequest;
 use crate::runtime::Runtime;
 use crate::sources;
@@ -275,6 +277,12 @@ pub enum WorkspaceEventKind {
         ///
         /// Zero if it never started.
         duration: Duration,
+        /// The seed of the run, 16 hex digits; `None` if the simulator didn't start.
+        seed: Option<String>,
+        /// The digest of `output.txt`, for a failed test whose file could be read.
+        digest: Option<TestDigest>,
+        /// The wave file of a passed or failed run that wrote one (the run option `wave`).
+        wave_path: Option<Utf8PathBuf>,
     },
     /// All testcases of a simulate operation are done.
     SimulationFinished {

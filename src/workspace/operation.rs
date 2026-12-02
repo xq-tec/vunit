@@ -3,7 +3,7 @@
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
 //! Compile and simulate operations, and how queued requests merge: simulates whose requests
-//! have different run options don't.
+//! have different run options or seeds don't.
 //!
 //! AI NOTICE: Generated, minimally reviewed.
 
@@ -129,7 +129,8 @@ impl Operation {
     }
 
     /// Whether `later` may merge into this queued operation: unless both simulate and not all
-    /// their requests have the same run options, which then run in operations of their own.
+    /// their requests have the same run options and seed choice, which then run in operations of
+    /// their own.
     pub(super) fn merges_with(&self, later: &Self) -> bool {
         let (
             Self::Simulate { requests, .. },
@@ -142,15 +143,17 @@ impl Operation {
             return true;
         };
         let mut all = requests.iter().chain(later_requests);
-        all.next()
-            .is_none_or(|first| all.all(|request| request.options == first.options))
+        all.next().is_none_or(|first| {
+            all.all(|request| request.options == first.options && request.seed == first.seed)
+        })
     }
 
     /// Merges a later request into this queued one, if it [`merges_with`](Self::merges_with) it.
     ///
     /// Two compiles stay a compile; anything with a simulate becomes a simulate.
     /// Tags and requests are united, keeping the order they were first requested in; requests
-    /// with the same pattern and run options merge into one that runs paused if either does.
+    /// with the same pattern, run options, and seed choice merge into one that runs paused if
+    /// either does.
     /// The merged operation has the smallest process and thread limits of the two, so that it
     /// keeps the promise of either request.
     #[must_use]
@@ -194,14 +197,17 @@ fn min_limit<T: Ord>(limit: Option<T>, other: Option<T>) -> Option<T> {
     }
 }
 
-/// Appends `later` to `requests`, merging requests with the same pattern and run options.
+/// Appends `later` to `requests`, merging requests with the same pattern, run options, and seed
+/// choice.
 fn merge_requests(
     mut requests: Vec<SimulationRequest>,
     later: Vec<SimulationRequest>,
 ) -> Vec<SimulationRequest> {
     for request in later {
         match requests.iter_mut().find(|existing| {
-            existing.pattern == request.pattern && existing.options == request.options
+            existing.pattern == request.pattern
+                && existing.options == request.options
+                && existing.seed == request.seed
         }) {
             Some(existing) => existing.gui |= request.gui,
             None => requests.push(request),
@@ -213,6 +219,7 @@ fn merge_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::SeedChoice;
     use crate::simulator::RunOptions;
 
     #[expect(clippy::unnecessary_wraps, reason = "requests take optional tags")]
@@ -234,6 +241,7 @@ mod tests {
                 pattern: pattern.to_owned(),
                 gui,
                 options: RunOptions::new(),
+                seed: None,
             })
             .collect()
     }
@@ -273,6 +281,42 @@ mod tests {
                 .collect(),
         );
         assert!(!mixed.merges_with(&off));
+    }
+
+    #[test]
+    fn simulates_with_different_seeds_dont_merge() {
+        let simulate = |requests| Operation::simulate(requests, tag("s"), None, None);
+        let seeded = |seed: Option<SeedChoice>, entries| {
+            requests(entries)
+                .into_iter()
+                .map(|request| SimulationRequest {
+                    seed: seed.clone(),
+                    ..request
+                })
+                .collect::<Vec<_>>()
+        };
+        let value = || Some(SeedChoice::Value("0123456789abcdef".to_owned()));
+        let last = simulate(seeded(Some(SeedChoice::Last), &[("a", false)]));
+        let fixed = simulate(seeded(value(), &[("a", false)]));
+        let fresh = simulate(requests(&[("a", false)]));
+        assert!(!last.merges_with(&fixed));
+        assert!(!last.merges_with(&fresh));
+        assert!(!fixed.merges_with(&fresh));
+        // Equal seeds merge, and so do their requests of the same pattern.
+        let again = simulate(seeded(value(), &[("a", true)]));
+        assert!(fixed.merges_with(&again));
+        let Operation::Simulate { requests, .. } = fixed.merge(again) else {
+            panic!("two simulates merge into a simulate");
+        };
+        assert_eq!(
+            requests,
+            vec![SimulationRequest {
+                pattern: "a".to_owned(),
+                gui: true,
+                options: RunOptions::new(),
+                seed: value(),
+            }]
+        );
     }
 
     #[test]

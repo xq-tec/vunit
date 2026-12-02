@@ -42,8 +42,11 @@ use risim_vunit_frontend::compile::CompileStatus;
 use risim_vunit_frontend::compile::FileStatus;
 use risim_vunit_frontend::compile::PlanInput;
 use risim_vunit_frontend::diagnostics::Severity;
+use risim_vunit_frontend::digest::ReportKind;
+use risim_vunit_frontend::digest::ReportSeverity;
 use risim_vunit_frontend::discovery;
 use risim_vunit_frontend::runner;
+use risim_vunit_frontend::runner::SeedChoice;
 use risim_vunit_frontend::runner::SimulationContext;
 use risim_vunit_frontend::runner::SimulationEvent;
 use risim_vunit_frontend::runner::SimulationInput;
@@ -83,6 +86,7 @@ use risim_vunit_frontend::threads::ThreadBudget;
 use risim_vunit_frontend::threads::ThreadState;
 use risim_vunit_frontend::threads::WaitReason;
 use serde_json::Value;
+use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -103,54 +107,21 @@ fn main() -> ExitCode {
     let args = Arguments::from_args();
     let trials = vec![
         trial(
-            "compiles_in_order_and_incrementally",
-            compiles_in_order_and_incrementally,
-        ),
-        trial("failure_skips_dependents", failure_skips_dependents),
-        trial(
-            "files_of_a_library_compile_in_one_batch",
-            files_of_a_library_compile_in_one_batch,
-        ),
-        trial(
-            "obsolete_reports_recompile_their_files",
-            obsolete_reports_recompile_their_files,
-        ),
-        trial(
-            "crash_fails_the_files_without_errors",
-            crash_fails_the_files_without_errors,
-        ),
-        trial("independent_libraries_compile_in_parallel", || {
-            parallelism(4, true)
-        }),
-        trial("semaphore_limits_parallelism", || parallelism(1, false)),
-        trial(
-            "diagnostics_are_live_and_persisted",
-            diagnostics_are_live_and_persisted,
-        ),
-        trial(
-            "unparsable_failure_output_becomes_a_diagnostic",
-            unparsable_failure_output,
-        ),
-        trial(
-            "cancel_terminates_the_process_tree",
-            cancel_terminates_the_process_tree,
-        ),
-        trial(
-            "simulator_change_recompiles_everything",
-            simulator_change_recompiles_everything,
-        ),
-        trial("spawn_failure_fails_the_file", spawn_failure_fails_the_file),
-        trial(
-            "dependency_cycle_fails_the_compile",
-            dependency_cycle_fails_the_compile,
-        ),
-        trial(
             "detect_rejects_other_programs",
             detect_rejects_other_programs,
         ),
         trial(
             "simulates_and_records_results",
             simulates_and_records_results,
+        ),
+        trial("a_seed_choice_picks_the_seed", a_seed_choice_picks_the_seed),
+        trial(
+            "a_failed_test_records_its_digest",
+            a_failed_test_records_its_digest,
+        ),
+        trial(
+            "a_run_with_wave_records_its_wave_file",
+            a_run_with_wave_records_its_wave_file,
         ),
         trial(
             "non_zero_exit_code_fails_a_passed_test",
@@ -188,11 +159,69 @@ fn main() -> ExitCode {
             env::var_os("RISIM_RUNNER").is_none() || env::var_os("RISIM_ANALYZER").is_none(),
         ),
     ];
-    let trials = [trials, sv_trials(), held_trials(), workspace::trials()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let trials = [
+        compile_trials(),
+        trials,
+        sv_trials(),
+        held_trials(),
+        workspace::trials(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     libtest_mimic::run(&args, trials).exit_code()
+}
+
+/// The trials of compiles and their diagnostics.
+fn compile_trials() -> Vec<Trial> {
+    vec![
+        trial(
+            "compiles_in_order_and_incrementally",
+            compiles_in_order_and_incrementally,
+        ),
+        trial("failure_skips_dependents", failure_skips_dependents),
+        trial(
+            "files_of_a_library_compile_in_one_batch",
+            files_of_a_library_compile_in_one_batch,
+        ),
+        trial(
+            "obsolete_reports_recompile_their_files",
+            obsolete_reports_recompile_their_files,
+        ),
+        trial(
+            "crash_fails_the_files_without_errors",
+            crash_fails_the_files_without_errors,
+        ),
+        trial("independent_libraries_compile_in_parallel", || {
+            parallelism(4, true)
+        }),
+        trial("semaphore_limits_parallelism", || parallelism(1, false)),
+        trial(
+            "diagnostics_are_live_and_persisted",
+            diagnostics_are_live_and_persisted,
+        ),
+        trial(
+            "unparsable_failure_output_becomes_a_diagnostic",
+            unparsable_failure_output,
+        ),
+        trial(
+            "compile_diagnostics_carry_their_code_and_notes",
+            compile_diagnostics_carry_their_code_and_notes,
+        ),
+        trial(
+            "cancel_terminates_the_process_tree",
+            cancel_terminates_the_process_tree,
+        ),
+        trial(
+            "simulator_change_recompiles_everything",
+            simulator_change_recompiles_everything,
+        ),
+        trial("spawn_failure_fails_the_file", spawn_failure_fails_the_file),
+        trial(
+            "dependency_cycle_fails_the_compile",
+            dependency_cycle_fails_the_compile,
+        ),
+    ]
 }
 
 /// The trials of SystemVerilog and Verilog files.
@@ -515,13 +544,7 @@ impl Workspace {
         results: &Arc<ResultStore>,
         cancel_on: impl Fn(&SimulationEvent) -> bool + Send + 'static,
     ) -> SimRun {
-        let loaded = {
-            let mut cache = SOURCE_CACHE.lock().expect("cache lock");
-            sources::build_project(&self.root, &self.spec, &BUILTINS, &mut cache)
-        };
-        assert_eq!(loaded.config_diagnostics, [], "config diagnostics");
-        let found = discovery::discover(&loaded.project, &self.spec.test_configs);
-        let requests: Vec<SimulationRequest> = requests
+        let requests = requests
             .iter()
             .map(|&(pattern, gui)| SimulationRequest {
                 pattern: pattern.to_owned(),
@@ -529,6 +552,24 @@ impl Workspace {
                 ..SimulationRequest::default()
             })
             .collect();
+        self.simulate_requests_until(requests, results, cancel_on)
+            .await
+    }
+
+    /// Discovers the testcases and simulates those matching `requests`, cancelling as soon as an
+    /// event satisfies `cancel_on`.
+    async fn simulate_requests_until(
+        &self,
+        requests: Vec<SimulationRequest>,
+        results: &Arc<ResultStore>,
+        cancel_on: impl Fn(&SimulationEvent) -> bool + Send + 'static,
+    ) -> SimRun {
+        let loaded = {
+            let mut cache = SOURCE_CACHE.lock().expect("cache lock");
+            sources::build_project(&self.root, &self.spec, &BUILTINS, &mut cache)
+        };
+        assert_eq!(loaded.config_diagnostics, [], "config diagnostics");
+        let found = discovery::discover(&loaded.project, &self.spec.test_configs);
         let plan = SimulationPlan::new(
             &SimulationInput {
                 layout: &self.layout,
@@ -581,6 +622,16 @@ impl Workspace {
 
     async fn simulate(&self, requests: &[(&str, bool)], results: &Arc<ResultStore>) -> SimRun {
         self.simulate_until(requests, results, |_| false).await
+    }
+
+    /// Discovers the testcases and simulates those matching `requests`.
+    async fn simulate_requests(
+        &self,
+        requests: Vec<SimulationRequest>,
+        results: &Arc<ResultStore>,
+    ) -> SimRun {
+        self.simulate_requests_until(requests, results, |_| false)
+            .await
     }
 
     /// Adds a directive for `testcase` to the fake simulator.
@@ -1001,6 +1052,53 @@ async fn unparsable_failure_output() {
     assert!(diagnostics[1].message.contains("something odd happened"));
     assert_eq!(diagnostics[1].file.as_ref(), Some(&pkg));
     assert_eq!(diagnostics[1].range, None);
+}
+
+/// Compile diagnostics keep the analyzer's code and relaxability, and a report in an include file
+/// has its includer in `related`.
+async fn compile_diagnostics_carry_their_code_and_notes() {
+    let mut workspace = Workspace::new().await;
+    workspace.write(
+        "src/pkg.vhd",
+        "-- fake: warning look here\npackage pkg is end package;\n",
+    );
+    workspace.write(
+        "src/tb_pkg.vhd",
+        &format!("use work.pkg.all;\n{}", testbench("tb_pkg", "")),
+    );
+    workspace.write("rtl/defs.svh", "`define W 8\n");
+    workspace.write(
+        "rtl/b.sv",
+        "`include \"defs.svh\"\n// -- fake: include-error rtl/defs.svh broken\nmodule b;\nendmodule\n",
+    );
+    workspace.spec.add_library("lib", ["src/*.vhd"]);
+    workspace.spec.add_library("rtl", ["rtl/*.sv"]);
+    let run = workspace.compile(&mut CompileState::default()).await;
+    let diagnostics = |library: &str, path: &str| {
+        let key = FileKey::new(library, &workspace.root.join(path));
+        run.report
+            .diagnostics
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let warnings = diagnostics("lib", "src/pkg.vhd");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    assert_eq!(warning.severity, Severity::Warning);
+    assert_eq!(warning.code.as_deref(), Some("fake"));
+    assert_eq!(warning.relaxable, Some(false));
+    assert!(warning.related.is_empty());
+
+    let errors = diagnostics("rtl", "rtl/b.sv");
+    let error = errors.first().expect("the include error");
+    assert_eq!(error.code.as_deref(), Some("fake"));
+    let related: Vec<(&str, &str)> = error
+        .related
+        .iter()
+        .map(|note| (note.message.as_str(), file_name(note.file.as_str())))
+        .collect();
+    assert_eq!(related, [("included from here", "b.sv")]);
 }
 
 async fn cancel_terminates_the_process_tree() {
@@ -1556,6 +1654,17 @@ async fn simulates_and_records_results() {
     assert!(failed.started_at <= failed.finished_at);
     // A failed run completed, so it measured the duration.
     assert!(failed.duration_ms.is_some());
+    // Every result and its event keep the seed of the run.
+    assert!(
+        saved
+            .values()
+            .all(|result| result.seed.as_deref() == Some("0123456789abcdef")),
+        "{saved:?}"
+    );
+    assert!(run.events.iter().all(|event| match event {
+        SimulationEvent::TestFinished { seed, .. } => seed.as_deref() == Some("0123456789abcdef"),
+        _ => true,
+    }));
 
     // A rerun replaces the output directory.
     let stale = fail_paths.dir.join("stale.txt");
@@ -1566,6 +1675,222 @@ async fn simulates_and_records_results() {
         [("lib.tb_tests.fail, really", TestOutcome::Failed)]
     );
     assert!(!stale.exists());
+}
+
+/// A request's seed choice picks the seed of its runs: `last` repeats the seed of the testcase's
+/// last result, a value is taken as is, and `last` without a stored seed runs with a new one and
+/// a note.
+async fn a_seed_choice_picks_the_seed() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    workspace.sim_directive("lib.tb_tests.fail, really", "fail");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let failing = "lib.tb_tests.fail, really";
+    let request = |pattern: &str, seed: Option<SeedChoice>| SimulationRequest {
+        pattern: pattern.to_owned(),
+        seed,
+        ..SimulationRequest::default()
+    };
+    // The seed in the header of the output, and the `$random` seed of the run options.
+    let seeds_of_the_run = |testcase: &str| {
+        let paths = TestOutputPaths::new(&workspace.layout, testcase);
+        let output = fs::read_to_string(&paths.output_file).expect("output.txt");
+        let header = output.lines().next().expect("the header").to_owned();
+        let seed = header
+            .strip_prefix(&format!("Seed for {testcase}: "))
+            .expect("the seed header")
+            .to_owned();
+        let random = run_options(&workspace.layout, testcase)["seed"].clone();
+        (seed, random)
+    };
+
+    let first = workspace.simulate(&[("*fail*", false)], &results).await;
+    assert_eq!(first.outcomes(), [(failing, TestOutcome::Failed)]);
+    let (seed, random) = seeds_of_the_run(failing);
+    assert_eq!(random, json!(runner::random_seed(&seed)));
+    assert_eq!(results.seed_of(failing).as_deref(), Some(seed.as_str()));
+
+    let again = workspace
+        .simulate_requests(vec![request("*fail*", Some(SeedChoice::Last))], &results)
+        .await;
+    assert_eq!(again.outcomes(), [(failing, TestOutcome::Failed)]);
+    assert_eq!(again.report.diagnostics, []);
+    assert_eq!(seeds_of_the_run(failing), (seed.clone(), random));
+
+    let chosen = "00000000deadbeef";
+    workspace
+        .simulate_requests(
+            vec![request(
+                "*fail*",
+                Some(SeedChoice::Value(chosen.to_owned())),
+            )],
+            &results,
+        )
+        .await;
+    assert_eq!(
+        seeds_of_the_run(failing),
+        (chosen.to_owned(), json!(runner::random_seed(chosen)))
+    );
+    assert_eq!(results.seed_of(failing).as_deref(), Some(chosen));
+
+    // `last` on a testcase without a result runs with a new seed, and says so.
+    let fresh = workspace
+        .simulate_requests(vec![request("*.pass", Some(SeedChoice::Last))], &results)
+        .await;
+    assert_eq!(
+        fresh.outcomes(),
+        [("lib.tb_tests.pass", TestOutcome::Passed)]
+    );
+    assert_eq!(
+        fresh
+            .report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.severity, diagnostic.message.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            Severity::Note,
+            "lib.tb_tests.pass: the last result has no seed; it runs with a new one"
+        )]
+    );
+    let (new_seed, _) = seeds_of_the_run("lib.tb_tests.pass");
+    assert_eq!(new_seed.len(), 16);
+    assert_ne!(new_seed, seed);
+    assert!(fresh.events.iter().any(|event| matches!(
+        event,
+        SimulationEvent::Diagnostic { testcase: Some(name), diagnostic }
+            if name == "lib.tb_tests.pass" && diagnostic.severity == Severity::Note
+    )));
+}
+
+/// A failed test's result and event carry the digest of its `output.txt`, with VUnit's log
+/// entry behind the stop; a passed test has none.
+async fn a_failed_test_records_its_digest() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let failing = "lib.tb_tests.fail, really";
+    workspace.sim_directive(
+        failing,
+        "print   1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2.",
+    );
+    workspace.sim_directive(
+        failing,
+        "print core_pkg.vhd:85:7:@1000000 fs:(report failure): Stop simulation on log level \
+         error (core_pkg)",
+    );
+    workspace.sim_directive(failing, "fail");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let run = workspace
+        .simulate(&[("*fail*", false), ("*.pass", false)], &results)
+        .await;
+    assert_eq!(
+        run.outcomes(),
+        [
+            (failing, TestOutcome::Failed),
+            ("lib.tb_tests.pass", TestOutcome::Passed),
+        ]
+    );
+    let digest_of = |testcase: &str| {
+        run.events
+            .iter()
+            .find_map(|event| match event {
+                SimulationEvent::TestFinished { name, digest, .. } if name == testcase => {
+                    Some(digest.clone())
+                },
+                _ => None,
+            })
+            .expect("the testcase finished")
+    };
+    let digest = digest_of(failing).expect("a digest");
+    let stop = digest.stop.as_ref().expect("a stop");
+    assert_eq!(stop.kind, ReportKind::Report);
+    assert_eq!(stop.severity, ReportSeverity::Failure);
+    assert_eq!(stop.message, "Stop simulation on log level error");
+    let entry = digest.log_entry.as_ref().expect("a log entry");
+    assert_eq!(entry.level, "ERROR");
+    assert_eq!(entry.message, "Equality check failed - Got 1. Expected 2.");
+    assert_eq!(digest.counts.failure, 1);
+    assert_eq!(digest.end_time_fs, Some(1_000_000));
+    assert!(digest.output_lines >= 3, "{digest:?}");
+    assert_eq!(digest_of("lib.tb_tests.pass"), None);
+
+    let snapshot = results.snapshot();
+    assert_eq!(snapshot[failing].digest.as_ref(), Some(&digest));
+    assert_eq!(snapshot["lib.tb_tests.pass"].digest, None);
+    assert_eq!(
+        TestResults::load(&workspace.layout).results[failing].digest,
+        Some(digest)
+    );
+}
+
+/// A run whose options have `wave` writes `wave.<format>` into its output directory, which the
+/// result and the event of a passed or failed test name, if the file exists; a run without
+/// `wave` names none.
+async fn a_run_with_wave_records_its_wave_file() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let failing = "lib.tb_tests.fail, really";
+    let passing = "lib.tb_tests.pass";
+    let without = "lib.tb_implicit.all";
+    workspace.sim_directive(failing, "fail");
+    workspace.sim_directive(without, "no-wave");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let wave = RunOptions::from_iter([("wave".to_owned(), json!("vcd"))]);
+    let requests = ["*fail*", "*.pass", "*.all"]
+        .map(|pattern| SimulationRequest {
+            pattern: pattern.to_owned(),
+            options: wave.clone(),
+            ..SimulationRequest::default()
+        })
+        .to_vec();
+    let run = workspace.simulate_requests(requests, &results).await;
+    assert_eq!(
+        run.outcomes(),
+        [
+            (without, TestOutcome::Passed),
+            (failing, TestOutcome::Failed),
+            (passing, TestOutcome::Passed),
+        ]
+    );
+    let wave_of = |simulated: &SimRun, testcase: &str| {
+        simulated
+            .events
+            .iter()
+            .find_map(|event| match event {
+                SimulationEvent::TestFinished {
+                    name, wave_path, ..
+                } if name == testcase => Some(wave_path.clone()),
+                _ => None,
+            })
+            .expect("the testcase finished")
+    };
+    for testcase in [failing, passing] {
+        let expected = TestOutputPaths::new(&workspace.layout, testcase)
+            .dir
+            .join("wave.vcd");
+        assert_eq!(
+            run_options(&workspace.layout, testcase)["wave-path"],
+            json!(expected)
+        );
+        assert_eq!(wave_of(&run, testcase).as_ref(), Some(&expected));
+        assert_eq!(
+            results.snapshot()[testcase].wave_path.as_ref(),
+            Some(&expected)
+        );
+    }
+    // The simulator didn't write its file.
+    assert_eq!(wave_of(&run, without), None);
+    assert_eq!(results.snapshot()[without].wave_path, None);
+
+    // Without `wave`, no `wave-path` and no file.
+    let again = workspace.simulate(&[("*.pass", false)], &results).await;
+    assert_eq!(again.outcomes(), [(passing, TestOutcome::Passed)]);
+    assert_eq!(
+        run_options(&workspace.layout, passing).get("wave-path"),
+        None
+    );
+    assert_eq!(wave_of(&again, passing), None);
+    assert_eq!(results.snapshot()[passing].wave_path, None);
 }
 
 async fn non_zero_exit_code_fails_a_passed_test() {
@@ -2261,6 +2586,10 @@ async fn cancel_terminates_and_skips_simulations() {
         run.event_names()
             .contains(&("test_finished", "lib.tb_tests.slow".to_owned()))
     );
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        SimulationEvent::TestFinished { name, seed: None, .. } if name == "lib.tb_tests.slow"
+    )));
     let saved = TestResults::load(&workspace.layout).results;
     assert_eq!(saved["lib.tb_tests.slow"], previous);
     assert_eq!(
@@ -2297,8 +2626,9 @@ async fn simulation_spawn_failure_fails_the_test() {
     let paths = TestOutputPaths::new(&workspace.layout, "lib.tb_tests.pass");
     let output = fs::read_to_string(&paths.output_file).expect("output.txt");
     assert!(output.contains(&failed_to_run), "{output}");
-    // A simulator that didn't run doesn't measure the duration.
+    // A simulator that didn't run doesn't measure the duration and has no seed.
     assert_eq!(results.snapshot()["lib.tb_tests.pass"].duration_ms, None);
+    assert_eq!(results.snapshot()["lib.tb_tests.pass"].seed, None);
     assert!(
         run.events
             .iter()
@@ -2323,6 +2653,7 @@ async fn run_options_that_set_a_simulation_key_fail_the_test() {
     let output = fs::read_to_string(&paths.output_file).expect("output.txt");
     assert!(output.contains(expected), "{output}");
     assert!(workspace.take_log().is_empty());
+    assert_eq!(results.snapshot()["lib.tb_tests.pass"].seed, None);
 }
 
 /// Compiles the UART example of VUnit (`tests/operations/uart`) with the real analyzer and

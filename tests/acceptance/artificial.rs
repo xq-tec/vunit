@@ -11,6 +11,8 @@
 use risim_vunit_frontend::DiagnosticSource;
 use risim_vunit_frontend::TestOutcome;
 use risim_vunit_frontend::diagnostics::Severity;
+use risim_vunit_frontend::digest::ReportKind;
+use risim_vunit_frontend::digest::ReportSeverity;
 use risim_vunit_frontend::spec::AssertLevel;
 use risim_vunit_frontend::spec::ConfigurationSpec;
 use risim_vunit_frontend::spec::Define;
@@ -35,6 +37,40 @@ pub async fn artificial() {
         &harness::outcomes(ARTIFICIAL_EXPECTED),
         RisimDeviations::None,
     );
+
+    // The digests of failed tests: VUnit's stops carry their log entry, an assertion doesn't.
+    let digest = |name: &str| {
+        outcome
+            .digests
+            .get(name)
+            .expect("a failed testcase has a digest")
+    };
+    let failing_check = digest("lib.tb_with_checks.Test failing check");
+    assert_eq!(
+        failing_check
+            .log_entry
+            .as_ref()
+            .map(|entry| entry.level.as_str()),
+        Some("ERROR"),
+        "{failing_check:?}"
+    );
+    let assertion = digest("lib.tb_with_vhdl_runner.fail");
+    let stop = assertion.stop.as_ref().expect("the assertion stops");
+    assert_eq!(
+        (stop.kind, stop.severity),
+        (ReportKind::Assertion, ReportSeverity::Error),
+        "{assertion:?}"
+    );
+    assert_eq!(assertion.log_entry, None);
+    let timeout = digest("lib.tb_with_vhdl_runner.Test that timeouts");
+    assert!(
+        timeout
+            .log_entry
+            .as_ref()
+            .is_some_and(|entry| entry.message.starts_with("Test runner timeout after")),
+        "{timeout:?}"
+    );
+    assert!(!outcome.digests.contains_key("lib.tb_pass.all"));
 }
 
 /// Compiles `tests/acceptance/artificial/verilog` as its `run.py` adds it: the testbenches

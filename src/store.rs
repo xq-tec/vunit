@@ -16,8 +16,10 @@
 //! ├── builtins/<hash>/…         extracted VUnit/OSVVM sources
 //! ├── libraries/<lib>/          library archives (`<lib>.hlib`)
 //! ├── compile_output/<lib>/<file-stem>_<hash>.txt
-//! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results}
-//! └── results.json              last result per testcase
+//! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results, run_summary.json,
+//! │                                   wave.vcd|wave.fst}
+//! └── results.json              last result per testcase, with the digest of a failed test's
+//!                               output and the wave file of a run that wrote one
 //! ```
 //!
 //! AI NOTICE: Generated, minimally reviewed.
@@ -51,6 +53,7 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::diagnostics::Diagnostic;
+use crate::digest::TestDigest;
 use crate::simulator::SimulatorIdentity;
 pub use crate::sources::OUTPUT_DIR;
 use crate::sync::lock_unpoisoned;
@@ -232,6 +235,8 @@ pub struct TestOutputPaths {
     pub output_file: Utf8PathBuf,
     /// The file the VUnit runner writes its progress to.
     pub results_file: Utf8PathBuf,
+    /// The run summary that the simulator writes at its end (the run option `summary-path`).
+    pub summary_file: Utf8PathBuf,
 }
 
 impl TestOutputPaths {
@@ -240,10 +245,12 @@ impl TestOutputPaths {
         let dir = layout.test_output_dir(testcase);
         let output_file = dir.join("output.txt");
         let results_file = dir.join("vunit_results");
+        let summary_file = dir.join("run_summary.json");
         Self {
             dir,
             output_file,
             results_file,
+            summary_file,
         }
     }
 
@@ -734,6 +741,10 @@ pub struct CompileState {
     pub compiling: bool,
 }
 
+/// The version of `state.json`; a change discards every compiled library.
+///
+/// Optional fields, such as those that diagnostics gained, load from older files through their
+/// serde defaults and need no bump.
 const STATE_VERSION: u32 = 1;
 
 impl CompileState {
@@ -866,6 +877,25 @@ pub struct TestResult {
     /// value can predict the duration of the next run. `None` if no run has completed yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// The seed of the run, 16 hex digits, which the first line of its `output.txt` names; `None`
+    /// if the simulator didn't start.
+    ///
+    /// Unlike [`duration_ms`](Self::duration_ms), a result without a seed doesn't keep the
+    /// previous one, so the seed always belongs to the result's `output.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    /// The digest of the run's `output.txt`, for a failed test; `None` otherwise, or if the file
+    /// couldn't be read.
+    ///
+    /// Like [`seed`](Self::seed), it always belongs to the result's `output.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<TestDigest>,
+    /// The wave file that the run wrote into its output directory (the run option `wave`), for
+    /// a passed or failed test whose file exists; `None` otherwise.
+    ///
+    /// Like [`seed`](Self::seed), it always belongs to the result's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_path: Option<Utf8PathBuf>,
 }
 
 /// The last result of every testcase (`results.json`).
@@ -925,9 +955,18 @@ impl ResultStore {
         self.lock().results.clone()
     }
 
+    /// The seed of the last result of `testcase`, if it has one.
+    pub fn seed_of(&self, testcase: &str) -> Option<String> {
+        self.lock()
+            .results
+            .get(testcase)
+            .and_then(|result| result.seed.clone())
+    }
+
     /// Records the result of `testcase` and saves the results.
     ///
-    /// A result without [`TestResult::duration_ms`] keeps the duration of the previous result.
+    /// A result without [`TestResult::duration_ms`] keeps the duration of the previous result;
+    /// one without [`TestResult::seed`] doesn't keep its seed.
     ///
     /// # Errors
     ///
@@ -1057,6 +1096,7 @@ mod tests {
         let paths = TestOutputPaths::new(&layout, "lib.tb.t");
         assert_eq!(paths.output_file, dir.join("output.txt"));
         assert_eq!(paths.results_file, dir.join("vunit_results"));
+        assert_eq!(paths.summary_file, dir.join("run_summary.json"));
     }
 
     #[test]
@@ -1079,6 +1119,9 @@ mod tests {
             finished_at: Timestamp(2_500),
             output_path: "/ws/risim-out/test_output/x/output.txt".into(),
             duration_ms: (outcome != TestOutcome::Cancelled).then_some(1_400),
+            seed: None,
+            digest: None,
+            wave_path: None,
         }
     }
 
@@ -1156,6 +1199,107 @@ mod tests {
         let results = ResultStore::load(&layout).snapshot();
         assert_eq!(results["lib.tb.a"].outcome, TestOutcome::Passed);
         assert_eq!(results["lib.tb.a"].duration_ms, None);
+        assert_eq!(results["lib.tb.a"].seed, None);
+        assert_eq!(results["lib.tb.a"].digest, None);
+        assert_eq!(results["lib.tb.a"].wave_path, None);
+    }
+
+    /// A result keeps its wave file in `results.json`; a later one without a file doesn't
+    /// inherit it.
+    #[test]
+    fn results_keep_their_wave_file() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let waved = TestResult {
+            wave_path: Some("/ws/risim-out/test_output/x/wave.vcd".into()),
+            ..result(TestOutcome::Failed)
+        };
+        store.record("lib.tb.a", waved).unwrap();
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(
+            text.contains(r#""wave_path":"/ws/risim-out/test_output/x/wave.vcd""#),
+            "{text}"
+        );
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"].wave_path,
+            Some("/ws/risim-out/test_output/x/wave.vcd".into())
+        );
+        store
+            .record("lib.tb.a", result(TestOutcome::Passed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].wave_path, None);
+        let saved = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(!saved.contains("wave_path"), "{saved}");
+    }
+
+    #[test]
+    fn results_keep_their_seed() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let seeded = TestResult {
+            seed: Some("0123456789abcdef".to_owned()),
+            ..result(TestOutcome::Failed)
+        };
+        store.record("lib.tb.a", seeded).unwrap();
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(text.contains(r#""seed":"0123456789abcdef""#), "{text}");
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"]
+                .seed
+                .as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            store.seed_of("lib.tb.a").as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(store.seed_of("lib.tb.b"), None);
+
+        // A later run without a seed, such as a spawn failure, doesn't inherit it.
+        store
+            .record("lib.tb.a", result(TestOutcome::Failed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].seed, None);
+        assert_eq!(store.seed_of("lib.tb.a"), None);
+        assert_eq!(ResultStore::load(&layout).snapshot()["lib.tb.a"].seed, None);
+    }
+
+    #[test]
+    fn results_keep_their_digest() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let digest = TestDigest {
+            counts: crate::digest::ReportCounts {
+                error: 2,
+                ..Default::default()
+            },
+            end_time_fs: Some(1_000),
+            output_lines: 7,
+            ..TestDigest::default()
+        };
+        let failed = TestResult {
+            digest: Some(digest.clone()),
+            ..result(TestOutcome::Failed)
+        };
+        store.record("lib.tb.a", failed).unwrap();
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(text.contains(r#""output_lines":7"#), "{text}");
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"].digest,
+            Some(digest)
+        );
+
+        // A later result without a digest doesn't inherit it.
+        store
+            .record("lib.tb.a", result(TestOutcome::Passed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].digest, None);
     }
 
     /// The owner record of the tests' locks.
@@ -1258,6 +1402,9 @@ mod tests {
             finished_at: Timestamp(2),
             output_path: "output.txt".into(),
             duration_ms: Some(1),
+            seed: None,
+            digest: None,
+            wave_path: None,
         };
 
         // `risim-out/` is missing: nothing creates it.
@@ -1351,6 +1498,52 @@ mod tests {
         assert_eq!(CompileState::load(&layout), state);
         let text = fs::read_to_string(layout.state_file()).unwrap();
         assert!(text.contains(r#""lib:/a.vhd""#), "{text}");
+    }
+
+    #[test]
+    fn diagnostics_without_codes_load_and_codes_round_trip() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        // A `state.json` of a version that didn't know codes, relaxability, and notes.
+        let key = "07".repeat(32);
+        fs::write(
+            layout.state_file(),
+            format!(
+                r#"{{"version":{STATE_VERSION},"simulator":null,"files":{{"lib:/a.vhd":{{"compile_key":"{key}","diagnostics":[{{"severity":"warning","message":"w","file":"/a.vhd"}}]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let loaded = CompileState::load(&layout);
+        let file = &loaded.files[&FileKey::new("lib", Utf8Path::new("/a.vhd"))];
+        assert_eq!(
+            file.diagnostics,
+            [Diagnostic::warning("w").in_file("/a.vhd")]
+        );
+
+        let range = Some(crate::diagnostics::Range {
+            start: crate::diagnostics::Position::new(1, 2),
+            end: crate::diagnostics::Position::new(1, 3),
+        });
+        let mut state = loaded;
+        state
+            .files
+            .get_mut(&FileKey::new("lib", Utf8Path::new("/a.vhd")))
+            .unwrap()
+            .diagnostics = vec![
+            Diagnostic::warning("w")
+                .in_file("/a.vhd")
+                .at(range)
+                .with_code("c")
+                .with_relaxable(true)
+                .with_related(vec![crate::DiagnosticNote {
+                    message: "here".to_owned(),
+                    file: "/b.vhd".into(),
+                    range,
+                }]),
+        ];
+        state.save(&layout).unwrap();
+        assert_eq!(CompileState::load(&layout), state);
     }
 
     #[test]

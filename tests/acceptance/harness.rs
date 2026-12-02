@@ -26,6 +26,7 @@ use risim_vunit_frontend::RequestTag;
 use risim_vunit_frontend::Runtime;
 use risim_vunit_frontend::RuntimeOptions;
 use risim_vunit_frontend::SimulationRequest;
+use risim_vunit_frontend::TestDigest;
 use risim_vunit_frontend::TestOutcome;
 use risim_vunit_frontend::Workspace;
 use risim_vunit_frontend::WorkspaceEvent;
@@ -228,6 +229,8 @@ pub struct Outcome {
     pub outcomes: BTreeMap<String, TestOutcome>,
     /// The simulator output file of every testcase that ran.
     pub output_paths: BTreeMap<String, Utf8PathBuf>,
+    /// The digest of every testcase that ran and has one.
+    pub digests: BTreeMap<String, TestDigest>,
     /// Errors of all sources, and warnings of the configuration and simulation sets.
     pub problems: Vec<String>,
 }
@@ -249,6 +252,7 @@ pub async fn simulate_all(runtime: &Runtime, root: &Utf8Path, spec: &ProjectSpec
     let mut outcome = Outcome {
         outcomes: BTreeMap::new(),
         output_paths: BTreeMap::new(),
+        digests: BTreeMap::new(),
         problems: Vec::new(),
     };
     let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
@@ -276,9 +280,13 @@ pub async fn simulate_all(runtime: &Runtime, root: &Utf8Path, spec: &ProjectSpec
                 name,
                 outcome: test_outcome,
                 output_path,
+                digest,
                 ..
             } => {
                 running.remove(&name);
+                if let Some(digest) = digest {
+                    outcome.digests.insert(name.clone(), digest);
+                }
                 outcome.output_paths.insert(name.clone(), output_path);
                 outcome.outcomes.insert(name, test_outcome);
             },

@@ -74,7 +74,9 @@ pub fn overlay_run_options(options: &mut RunOptions, layer: &RunOptions) {
 
 /// The keys of the run options that [`Simulator::simulate_command`] sets for every simulation, so
 /// that the run options of a configuration can't set them.
-pub const SIMULATION_KEYS: [&str; 10] = [
+///
+/// `wave-path` is set only for a simulation whose run options have `wave` ([`wave_file`]).
+pub const SIMULATION_KEYS: [&str; 13] = [
     "format",
     "work",
     "workdir",
@@ -85,7 +87,25 @@ pub const SIMULATION_KEYS: [&str; 10] = [
     "ieee-asserts",
     "paused",
     "name",
+    "seed",
+    "summary-path",
+    "wave-path",
 ];
+
+/// The stem of the wave file in a test's output directory, as risim-run-options'
+/// `DEFAULT_WAVE_STEM`.
+const WAVE_STEM: &str = "wave";
+
+/// The wave file of a simulation with the run options `options` whose output directory is `dir`:
+/// `dir/wave.<format>` if `options` has the run option `wave`, such as `"vcd"`.
+///
+/// The format names its file extension; a value that can't be an extension gives no file, and the
+/// runner then refuses `wave` without `wave-path`.
+pub fn wave_file(options: &RunOptions, dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    let format = options.get("wave")?.as_str()?;
+    let extension = !format.is_empty() && format.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    extension.then(|| dir.join(format!("{WAVE_STEM}.{format}")))
+}
 
 /// What identifies a riSim installation: the runner, the analyzer, and the runner's `--version`.
 ///
@@ -334,6 +354,8 @@ impl Simulator {
     /// The object has the keys [`SIMULATION_KEYS`], the run options of the simulation's lease,
     /// and the run options of the configuration over the defaults of the runtime
     /// ([`overlay_run_options`]).
+    /// `wave-path` is the [`wave_file`] in the output directory, and only set if those run
+    /// options have `wave`.
     ///
     /// # Errors
     ///
@@ -381,9 +403,14 @@ impl Simulator {
                 ("ieee-asserts", json!(ieee_asserts)),
                 ("paused", json!(args.wait)),
                 ("name", json!(args.name)),
+                ("seed", json!(args.random_seed)),
+                ("summary-path", json!(args.summary_path)),
             ]
             .map(|(key, value)| (key.to_owned(), value)),
         );
+        if let Some(wave) = wave_file(&options, args.output_dir) {
+            options.insert("wave-path".to_owned(), json!(wave));
+        }
         Ok(vec![
             self.path().to_string(),
             "run".to_owned(),
@@ -456,9 +483,17 @@ pub struct SimulateArgs<'a> {
     pub wait: bool,
     /// The testcase name, which links the simulation to the testcase.
     pub name: &'a str,
+    /// The seed of the implicit `$random`, which follows from the run's seed
+    /// ([`random_seed`](crate::runner::random_seed)).
+    pub random_seed: u32,
     /// The run options of the simulation's lease ([`crate::threads::Lease`]), which go over the
     /// run options of the configuration and the defaults.
     pub lease_options: &'a RunOptions,
+    /// The file into which the simulator writes its run summary (the run option
+    /// `summary-path`), which the runner reads ([`crate::runner`]).
+    pub summary_path: &'a Utf8Path,
+    /// The test's output directory, which gets the wave file ([`wave_file`]).
+    pub output_dir: &'a Utf8Path,
 }
 
 #[cfg(test)]
@@ -646,6 +681,26 @@ mod tests {
         );
     }
 
+    /// The wave file is `wave.<format>` in the directory, only with `wave`, and only for a format
+    /// that can be an extension.
+    #[test]
+    fn wave_file_names_the_format() {
+        let dir = Utf8Path::new("/out/t");
+        let with = |wave: Value| RunOptions::from_iter([("wave".to_owned(), wave)]);
+        assert_eq!(
+            wave_file(&with(json!("vcd")), dir),
+            Some(Utf8PathBuf::from("/out/t/wave.vcd"))
+        );
+        assert_eq!(
+            wave_file(&with(json!("fst")), dir),
+            Some(Utf8PathBuf::from("/out/t/wave.fst"))
+        );
+        assert_eq!(wave_file(&RunOptions::new(), dir), None);
+        for wave in [json!("../x"), json!(""), json!(true)] {
+            assert_eq!(wave_file(&with(wave), dir), None);
+        }
+    }
+
     /// The run options of a simulation's lease go over the configuration's and the defaults, but
     /// not over the simulation's own keys.
     #[test]
@@ -670,7 +725,10 @@ mod tests {
             disable_ieee_asserts: false,
             wait: false,
             name: "lib.tb.test",
+            random_seed: 7,
             lease_options: &lease_options,
+            summary_path: Utf8Path::new("/out/test_output/t/run_summary.json"),
+            output_dir: Utf8Path::new("/out/test_output/t"),
         };
         let command = simulator().simulate_command(&args).unwrap();
         let options: Value = serde_json::from_str(&command[2]).unwrap();
@@ -682,6 +740,7 @@ mod tests {
     /// The options of a simulation are one JSON object: the runtime's defaults, the
     /// configuration's run options over them, and the simulation's own keys.
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one command with many checks")]
     fn simulate_command() {
         let library_dirs = vec![
             Utf8PathBuf::from("/out/libraries/vunit_lib"),
@@ -718,9 +777,12 @@ mod tests {
             disable_ieee_asserts: true,
             wait: true,
             name: "lib.tb.test",
+            random_seed: 7,
             lease_options: &RunOptions::new(),
+            summary_path: Utf8Path::new("/out/test_output/t/run_summary.json"),
+            output_dir: Utf8Path::new("/out/test_output/t"),
         };
-        let options = |command: Vec<String>| {
+        let parse = |command: Vec<String>| {
             let [runner, run, options] = command.as_slice() else {
                 panic!("not a runner, `run` and the options: {command:?}");
             };
@@ -731,7 +793,7 @@ mod tests {
             serde_json::from_str::<Value>(options).unwrap()
         };
         assert_eq!(
-            options(simulator.simulate_command(&args).unwrap()),
+            parse(simulator.simulate_command(&args).unwrap()),
             json!({
                 "format": RUN_OPTIONS_FORMAT,
                 "work": "lib",
@@ -743,6 +805,8 @@ mod tests {
                 "ieee-asserts": "disable",
                 "paused": true,
                 "name": "lib.tb.test",
+                "seed": 7,
+                "summary-path": "/out/test_output/t/run_summary.json",
                 "relaxed": true,
                 "finish-after": "1 ms",
                 "opt-level": "off",
@@ -758,12 +822,34 @@ mod tests {
         args.run_options = &no_options;
         args.run_defaults = &no_options;
         args.wait = false;
-        let options = options(simulator.simulate_command(&args).unwrap());
+        let options_of =
+            |changed: SimulateArgs<'_>| parse(simulator.simulate_command(&changed).unwrap());
+        let options = options_of(args.clone());
         assert_eq!(options["tops"], json!(["vhdl:cfg"]));
         assert_eq!(options["assert-level"], "failure");
         assert_eq!(options["ieee-asserts"], "enable");
         assert_eq!(options["paused"], false);
-        assert_eq!(options.as_object().unwrap().len(), SIMULATION_KEYS.len());
+        // `wave-path` only with `wave`.
+        assert_eq!(
+            options.as_object().unwrap().len(),
+            SIMULATION_KEYS.len() - 1
+        );
+        let wave = RunOptions::from_iter([("wave".to_owned(), json!("vcd"))]);
+        let with_wave = options_of(SimulateArgs {
+            run_options: &wave,
+            ..args.clone()
+        });
+        assert_eq!(with_wave["wave-path"], "/out/test_output/t/wave.vcd");
+        assert_eq!(
+            with_wave.as_object().unwrap().len(),
+            SIMULATION_KEYS.len() + 1
+        );
+        // Also from the defaults.
+        let from_defaults = options_of(SimulateArgs {
+            run_defaults: &wave,
+            ..args.clone()
+        });
+        assert_eq!(from_defaults["wave-path"], "/out/test_output/t/wave.vcd");
 
         for key in SIMULATION_KEYS {
             let setting_key = RunOptions::from_iter([(key.to_owned(), json!(true))]);

@@ -17,6 +17,7 @@
 //! - project model with dependency analysis: [`project`], [`dependency_graph`]
 //! - test discovery with configurations and testcase patterns: [`discovery`], [`configuration`], [`pattern`]
 //! - diagnostics: [`diagnostics`]
+//! - the digest of a failed test's output: [`digest`]
 //! - `risim-out/` directory: [`store`]
 //! - the simulator (the analyzer `risim` and risim-runner): [`simulator`], [`process`]
 //! - incremental parallel compilation: [`compile`]
@@ -35,6 +36,7 @@ pub mod config;
 pub mod configuration;
 pub mod dependency_graph;
 pub mod diagnostics;
+pub mod digest;
 pub mod discovery;
 pub mod pattern;
 pub mod process;
@@ -56,8 +58,10 @@ pub mod watch;
 pub mod workspace;
 
 pub use crate::diagnostics::Diagnostic;
+pub use crate::diagnostics::DiagnosticNote;
 pub use crate::diagnostics::DiagnosticSource;
 pub use crate::diagnostics::error_chain;
+pub use crate::digest::TestDigest;
 pub use crate::discovery::Testcase;
 pub use crate::runtime::Runtime;
 pub use crate::runtime::RuntimeError;
@@ -74,6 +78,7 @@ pub use crate::workspace::DiagnosticSets;
 pub use crate::workspace::OpenError;
 pub use crate::workspace::ProjectSource;
 pub use crate::workspace::RequestTag;
+pub use crate::workspace::SeedChoice;
 pub use crate::workspace::SimulationRequest;
 pub use crate::workspace::Snapshot;
 pub use crate::workspace::Workspace;
