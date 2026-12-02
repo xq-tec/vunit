@@ -44,9 +44,9 @@
 //! anywhere above the tables.
 //! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
 //! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
-//! `skipped-constructs`, and `opt.<name>` of every simulation ([`SimOptions::run_options`]); the
-//! run options of a
-//! configuration go over them ([`SimOptions::overridden_by`]).
+//! `skipped-constructs`, `sv-evaluation-limits` (a table of limits, which a later layer replaces
+//! as a whole), and `opt.<name>` of every simulation ([`SimOptions::run_options`]); the run
+//! options of a configuration go over them ([`SimOptions::overridden_by`]).
 //! `relaxed = false` and `unbuffered-reads = false` are the same as no key.
 //!
 //! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, and `encoding`
@@ -140,8 +140,9 @@ pub struct ReadError {
 /// Reads and parses the configuration file at `path`.
 ///
 /// `check_run_options` checks the run options of its `[options]` table (`relaxed`,
-/// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, and `skipped-constructs`), one key
-/// at a time; a key that it rejects is an error and isn't applied.
+/// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, and
+/// `sv-evaluation-limits`), one key at a time; a key that it rejects is an error and isn't
+/// applied.
 ///
 /// # Errors
 ///
@@ -188,7 +189,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 }
 
 /// The keys of `[options]` that are project level only: the run options.
-const PROJECT_KEYS: [&str; 9] = [
+const PROJECT_KEYS: [&str; 10] = [
     "relaxed",
     "opt-level",
     "opt",
@@ -198,11 +199,19 @@ const PROJECT_KEYS: [&str; 9] = [
     "snapshot-memory",
     "unbuffered-reads",
     SKIPPED_CONSTRUCTS,
+    SV_EVALUATION_LIMITS,
 ];
 
 /// The run option of what riSim does with the SystemVerilog verification constructs that it
 /// skips, `"warn"` or `"error"`.
 const SKIPPED_CONSTRUCTS: &str = "skipped-constructs";
+
+/// The run option of the limits of riSim's constant evaluation of SystemVerilog elaboration, a
+/// table of [`SV_EVALUATION_LIMIT_NAMES`].
+const SV_EVALUATION_LIMITS: &str = "sv-evaluation-limits";
+
+/// The limits of [`SV_EVALUATION_LIMITS`].
+const SV_EVALUATION_LIMIT_NAMES: [&str; 4] = ["statements", "calls", "elements", "iterations"];
 
 /// The keys of `[options]` that a library can set too.
 const SHARED_KEYS: [&str; 6] = [
@@ -551,6 +560,9 @@ impl Parser<'_> {
                 SKIPPED_CONSTRUCTS => {
                     self.skipped_constructs_option(key, entry, value_span, run_options);
                 },
+                SV_EVALUATION_LIMITS => {
+                    self.sv_evaluation_limits_option(key, entry, value_span, table, run_options);
+                },
                 "opt" => match entry {
                     toml::Value::Table(modes) => self.opt_modes(modes, table, run_options),
                     _ => self.diagnostic(
@@ -650,6 +662,71 @@ impl Parser<'_> {
                 self.diagnostic(Severity::Error, message, span);
             },
         }
+    }
+
+    /// Adds the key `key`, `sv-evaluation-limits`, of `[options]` with the value `entry` at
+    /// `span` to `run_options` as the run option of the same name, a table of the limits of
+    /// [`SV_EVALUATION_LIMIT_NAMES`] whose values are integers from 1 to `u32::MAX`, if the check
+    /// accepts it.
+    ///
+    /// An unknown limit or a value out of range is an error, and is left out of the table.
+    fn sv_evaluation_limits_option(
+        &mut self,
+        key: String,
+        entry: toml::Value,
+        span: Option<ops::Range<usize>>,
+        table: &DeTable<'_>,
+        run_options: &mut RunOptions,
+    ) {
+        let toml::Value::Table(entries) = entry else {
+            self.diagnostic(
+                Severity::Error,
+                format!(
+                    "'{SV_EVALUATION_LIMITS}' in [options] is a table of limits, such as \
+                     {SV_EVALUATION_LIMITS} = {{ statements = 4000000 }}"
+                ),
+                span,
+            );
+            return;
+        };
+        let path = |name: &str| -> Vec<PathSegment> {
+            ["options", SV_EVALUATION_LIMITS, name]
+                .iter()
+                .map(|segment| PathSegment::Key((*segment).to_owned()))
+                .collect()
+        };
+        let mut limits = serde_json::Map::new();
+        for (name, value) in in_file_order(table, entries, path) {
+            if !SV_EVALUATION_LIMIT_NAMES.contains(&name.as_str()) {
+                let message = format!(
+                    "unknown limit '{name}' in [options.{SV_EVALUATION_LIMITS}]; expected one \
+                     of: {}",
+                    SV_EVALUATION_LIMIT_NAMES.join(", ")
+                );
+                self.diagnostic(Severity::Error, message, key_span(table, &path(&name)));
+                continue;
+            }
+            match value {
+                toml::Value::Integer(limit) if (1..=i64::from(u32::MAX)).contains(&limit) => {
+                    limits.insert(name, limit.into());
+                },
+                other => {
+                    let message = format!(
+                        "'{SV_EVALUATION_LIMITS}.{name}' in [options] is an integer from 1 to {}, \
+                         not {other}",
+                        u32::MAX
+                    );
+                    self.diagnostic(Severity::Error, message, value_span(table, &path(&name)));
+                },
+            }
+        }
+        self.run_option(
+            key,
+            limits.into(),
+            "'sv-evaluation-limits' in [options]",
+            span,
+            run_options,
+        );
     }
 
     /// Adds the run options `opt.<name>` of the modes `modes` of `[options.opt]` to
@@ -1418,16 +1495,16 @@ files = []
                     Severity::Error,
                     "unknown option 'colour' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     unbuffered-reads, skipped-constructs, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding",
+                     unbuffered-reads, skipped-constructs, sv-evaluation-limits, include-dirs, \
+                     defines, compilation-unit, keywords, default-timescale, encoding",
                     Some(Position::new(2, 1))
                 ),
                 (
                     Severity::Error,
                     "unknown option 'top' in [options]; expected one of: relaxed, opt-level, \
                      opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     unbuffered-reads, skipped-constructs, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding",
+                     unbuffered-reads, skipped-constructs, sv-evaluation-limits, include-dirs, \
+                     defines, compilation-unit, keywords, default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1523,9 +1600,10 @@ files = []
                 Severity::Error,
                 "unknown option 'libraries' in [options]; expected one of: relaxed, opt-level, \
                  opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                 unbuffered-reads, skipped-constructs, include-dirs, defines, compilation-unit, \
-                 keywords, default-timescale, encoding; keys after the [options] header belong to \
-                 it, so put them above the header, or write options = { … }",
+                 unbuffered-reads, skipped-constructs, sv-evaluation-limits, include-dirs, \
+                 defines, compilation-unit, keywords, default-timescale, encoding; keys after the \
+                 [options] header belong to it, so put them above the header, or write options = \
+                 { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -2524,6 +2602,118 @@ wake-guards = "off"
         );
     }
 
+    /// `sv-evaluation-limits` is a table of limits, inline or as `[options.sv-evaluation-limits]`,
+    /// which becomes the run option of the same name; a value that isn't a table, an unknown
+    /// limit, and a value that isn't an integer from 1 to 4294967295 are errors and are left out.
+    #[test]
+    fn options_table_takes_sv_evaluation_limits() {
+        let limits = |config: Config| {
+            serde_json::Value::Object(config.spec.unwrap().sim_options.run_options.unwrap())
+        };
+        let inline = parse_str("[options]\nsv-evaluation-limits = { statements = 4000000 }\n");
+        assert_eq!(messages(&inline), []);
+        assert_eq!(
+            limits(inline),
+            serde_json::json!({"sv-evaluation-limits": {"statements": 4_000_000}})
+        );
+        let table = parse_str(
+            "[options.sv-evaluation-limits]\ncalls = 128\nelements = 2000000\niterations = 1\n",
+        );
+        assert_eq!(messages(&table), []);
+        assert_eq!(
+            limits(table),
+            serde_json::json!({"sv-evaluation-limits": {
+                "calls": 128,
+                "elements": 2_000_000,
+                "iterations": 1,
+            }})
+        );
+
+        let scalar = parse_str("[options]\nsv-evaluation-limits = 4000000\n");
+        assert_eq!(
+            messages(&scalar),
+            [(
+                Severity::Error,
+                "'sv-evaluation-limits' in [options] is a table of limits, such as \
+                 sv-evaluation-limits = { statements = 4000000 }",
+                Some(Position::new(2, 24))
+            )]
+        );
+        assert_eq!(limits(scalar), serde_json::json!({}));
+
+        let wrong = parse_str(
+            "[options.sv-evaluation-limits]\nx = 3\ncalls = 0\nelements = 4294967296\n\
+             iterations = \"8\"\nstatements = 4000000\n",
+        );
+        assert_eq!(
+            messages(&wrong),
+            [
+                (
+                    Severity::Error,
+                    "unknown limit 'x' in [options.sv-evaluation-limits]; expected one of: \
+                     statements, calls, elements, iterations",
+                    Some(Position::new(2, 1))
+                ),
+                (
+                    Severity::Error,
+                    "'sv-evaluation-limits.calls' in [options] is an integer from 1 to \
+                     4294967295, not 0",
+                    Some(Position::new(3, 9))
+                ),
+                (
+                    Severity::Error,
+                    "'sv-evaluation-limits.elements' in [options] is an integer from 1 to \
+                     4294967295, not 4294967296",
+                    Some(Position::new(4, 12))
+                ),
+                (
+                    Severity::Error,
+                    "'sv-evaluation-limits.iterations' in [options] is an integer from 1 to \
+                     4294967295, not \"8\"",
+                    Some(Position::new(5, 14))
+                ),
+            ]
+        );
+        assert_eq!(
+            limits(wrong),
+            serde_json::json!({"sv-evaluation-limits": {"statements": 4_000_000}})
+        );
+
+        // A project-level key, as the other run options.
+        let library = parse_str(
+            "[libraries.lib]\nfiles = []\noptions = { sv-evaluation-limits = { calls = 8 } }\n",
+        );
+        assert_eq!(
+            messages(&library),
+            [(
+                Severity::Error,
+                "'sv-evaluation-limits' is a project option; set it in [options]",
+                Some(Position::new(3, 13))
+            )]
+        );
+    }
+
+    /// A later layer of run options, such as those of a configuration, replaces the table of
+    /// `sv-evaluation-limits` of `[options]` as a whole, as any other key.
+    #[test]
+    fn later_layer_replaces_sv_evaluation_limits() {
+        let config = parse_str(
+            "[options.sv-evaluation-limits]\nstatements = 4000000\niterations = 100000\n",
+        );
+        let project = config.spec.unwrap().sim_options;
+        let layer = SimOptions {
+            run_options: Some(RunOptions::from_iter([(
+                "sv-evaluation-limits".to_owned(),
+                serde_json::json!({"calls": 8}),
+            )])),
+            ..SimOptions::default()
+        };
+        assert_eq!(
+            serde_json::Value::Object(project.overridden_by(&layer).run_options.unwrap()),
+            serde_json::json!({"sv-evaluation-limits": {"calls": 8}})
+        );
+    }
+
     /// A table in `[options.opt]` is an error that names the quoted form, also an empty one, and
     /// a mode that isn't a string is an error at the mode; other keys of `[options]` are unknown,
     /// also those of other run options.
@@ -2548,8 +2738,9 @@ loops = "on"
                     Severity::Error,
                     "unknown option 'finish-after' in [options]; expected one of: relaxed, \
                      opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
-                     snapshot-memory, unbuffered-reads, skipped-constructs, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding",
+                     snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
+                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
+                     encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
