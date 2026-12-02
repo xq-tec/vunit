@@ -37,10 +37,10 @@
 //!   predict the next run.
 //!   A result keeps the seed of its run, which the first line of its `output.txt` names; a run
 //!   whose simulator didn't start has none.
-//!   A failed test records a digest ([`read_digest_with`]) of the run summary that the simulator
-//!   writes at its end into `run_summary.json` (the run option `summary-path`, [`summary`]) and
-//!   of its `output.txt`, or of `output.txt` alone without a summary, with the stop level of its
-//!   `vhdl_assert_stop_level`.
+//!   A failed test records a digest (`read_digest_with`) of the run summary that the simulator
+//!   writes at its end into `run_summary.json` (the run option `summary-path`,
+//!   `runner::summary`) and of its `output.txt`, or of `output.txt` alone without a summary,
+//!   with the stop level of its `vhdl_assert_stop_level`.
 //!   A test whose run options have `wave` writes `wave.<format>` into its output directory
 //!   ([`wave_file`]), which a passed or failed result names if the file exists.
 //!

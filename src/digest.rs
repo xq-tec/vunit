@@ -6,7 +6,7 @@
 //! caused the stop, what ended the run, the report counts, and the size of the output.
 //!
 //! The digest comes from the simulator's run summary (`run_summary.json`,
-//! [`crate::runner`]) where there is one ([`read_digest_with`]):
+//! [`crate::runner`]) where there is one (`read_digest_with`):
 //!
 //! - **From the summary:** the end, the stop with its whole message, its instance path, the
 //!   text that its process wrote before it, and its delta cycle, the end time with its delta
