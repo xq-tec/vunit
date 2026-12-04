@@ -3,8 +3,8 @@
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
 //! `tests/acceptance/artificial/vhdl`, ported from `test_artificial.py`, and
-//! `tests/acceptance/artificial/verilog`, compiled only, since riSim doesn't simulate
-//! SystemVerilog yet.
+//! `tests/acceptance/artificial/verilog`, compiled only, since riSim doesn't run VUnit's
+//! SystemVerilog testbenches yet.
 //!
 //! AI NOTICE: Generated, minimally reviewed.
 

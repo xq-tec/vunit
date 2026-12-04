@@ -17,8 +17,8 @@ This is a fork of VUnit. The VHDL libraries under `vunit/vhdl` (the testbench ru
 The scope of this crate is intentionally limited:
 
 - riSim has two executables: the riSim CLI `risim` analyses all libraries with `risim analyze`, and the runner `risim-runner` simulates with `risim-runner run`.
-  `risim-runner` simulates VHDL-2008 only.
-- VHDL first. SystemVerilog and Verilog files (`.sv`, `.v`, `.vo`) compile, but don't simulate: they are scanned for their design elements, imports, and includes, and compiled with VUnit's SystemVerilog package and include directory, which projects with such files get; their testbenches aren't run, and get a warning. Include files (`.svh`, `.vh`) are read only where a file includes them, and encrypted and Verilog-AMS files are skipped with a warning.
+  `risim-runner` simulates VHDL-2008, SystemVerilog, and Verilog.
+- VHDL testbenches first. SystemVerilog and Verilog files (`.sv`, `.v`, `.vo`) are scanned for their design elements, imports, and includes, and compiled with VUnit's SystemVerilog package and include directory, which projects with such files get; VHDL testbenches simulate the modules they instantiate, but VUnit's SystemVerilog testbenches aren't run yet, and each gets a warning that points to a VHDL testbench or to a self-checking SystemVerilog top run with `risim run sv:TOP`. Include files (`.svh`, `.vh`) are read only where a file includes them, and encrypted and Verilog-AMS files are skipped with a warning.
 - There is no command-line interface. Callers open a `Runtime` and drive workspaces through the library API.
 
 The crate provides:
@@ -178,7 +178,7 @@ The runner names the format of the object in `--version` (`run options format N`
 
 `Runtime::simulation_limit` returns the shared budget of threads as a `SimulationLimit`, so that a simulation that the application runs outside of a workspace, such as a standalone run of riSim's hub, waits for it like a testcase; `Runtime::leases` grants it its lease, and `process::run_to_file_held` runs a simulator that its lease may hold.
 
-The compile set is what the testbenches need, and every SystemVerilog and Verilog file, since their testbenches don't run yet.
+The compile set is what the testbenches need, and every SystemVerilog and Verilog file, since VUnit's SystemVerilog testbenches don't run yet.
 The consecutive files of one library that need compiling are analysed by one `risim analyze`, with the library's arguments, which prints its reports as JSON lines (`--message-format=json`); a library's batches wait for the libraries of its `--sv-library` arguments, which leave out a library with neither files to compile nor a precompiled archive, since it has nothing for SystemVerilog to find, and for the libraries of the project that the library clauses of its VHDL files name, since analysis needs their archives even when no reference makes a file depend on theirs, as for a component bound to a SystemVerilog module.
 Each report goes to the file of its location, or, for one in an include file, to the file of the batch that includes it, while keeping its location; a file whose design units the call made obsolete is compiled again.
 A file is compiled again when its compile key changes, a hash of its contents, the contents of the files its includes found (or that they found none), its library's arguments, the simulator, and the keys of its dependencies.

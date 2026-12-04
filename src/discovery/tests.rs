@@ -916,8 +916,9 @@ fn sv_testbenches_get_a_warning() {
     assert_eq!(
         discovery.project_diagnostics,
         [Diagnostic::warning(
-            "SystemVerilog testbench 'tb_x' isn't run: riSim doesn't run SystemVerilog \
-             testbenches yet"
+            "SystemVerilog testbench 'tb_x' isn't run: riSim doesn't run VUnit's SystemVerilog \
+             testbenches yet; use a VHDL testbench, or run a self-checking SystemVerilog top \
+             with risim run sv:TOP"
         )
         .in_file(&test.project.file(tb).path)
         .at(Some(Range {

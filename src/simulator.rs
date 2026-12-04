@@ -6,7 +6,7 @@
 //!
 //! riSim has two executables: the analyzer, the riSim CLI `risim`, analyses every library with
 //! `risim analyze`, into the archive `<library dir>/<library>.hlib`, and the runner simulates with
-//! `risim-runner run`, which reads the same archives. They support VHDL-2008 only.
+//! `risim-runner run`, which reads the same archives. Of VHDL, they support VHDL-2008 only.
 //!
 //! The runner takes the options of a simulation as one JSON object ([`RunOptions`]), whose
 //! format the runner names in `--version` (`run options format N`); [`Simulator::detect`] rejects
@@ -178,7 +178,7 @@ pub enum DetectError {
 /// A command line can't be built.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CommandError {
-    /// risim-runner supports VHDL-2008 only.
+    /// Of VHDL, risim-runner supports VHDL-2008 only.
     #[error("risim supports only VHDL-2008, not VHDL-{standard}")]
     UnsupportedStandard {
         /// The standard.
