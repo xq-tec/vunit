@@ -11,7 +11,7 @@
 //! [`Options`] are the options of analysis, of the project and of each library: a library's key
 //! replaces the project's, except `defines`, which merge by name ([`Options::for_library`]).
 //! The builtin libraries take `relaxed` only ([`Options::for_builtins`]), and a library without
-//! SystemVerilog or Verilog files takes `relaxed` and `encoding` only
+//! SystemVerilog or Verilog files takes `relaxed`, `max_nesting_depth`, and `encoding` only
 //! ([`Options::without_sv_keys`]).
 //!
 //! AI NOTICE: Generated, minimally reviewed.
@@ -205,8 +205,8 @@ pub struct PatternLocation {
 ///
 /// They hold what analysis needs; the run options of the same table, such as `opt-level`, are
 /// in [`SimOptions::run_options`].
-/// Apart from `relaxed` and `encoding`, they are options of SystemVerilog and Verilog files
-/// only, which reach `risim analyze` only for libraries with such files
+/// Apart from `relaxed`, `max_nesting_depth`, and `encoding`, they are options of SystemVerilog
+/// and Verilog files only, which reach `risim analyze` only for libraries with such files
 /// ([`Options::without_sv_keys`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
@@ -215,6 +215,10 @@ pub struct Options {
     /// Elaboration takes the run option `relaxed` instead: a [`ProjectSpec`] built in code sets
     /// that too for relaxed elaboration, as reading `relaxed = true` from `[options]` does.
     pub relaxed: bool,
+    /// The deepest nesting of VHDL constructs that analysis accepts (`max-nesting-depth`,
+    /// `--max-nesting-depth`), from 64 to 10000, or the default of `risim analyze`, 64; project
+    /// level only.
+    pub max_nesting_depth: Option<u32>,
     /// The directories that a quoted `` `include `` searches (`include-dirs`), in order; a
     /// library's replace the project's.
     pub include_dirs: Option<Vec<IncludeDir>>,
@@ -242,12 +246,13 @@ impl Options {
     /// without those of the defaults.
     ///
     /// The order is fixed, so that equal options give equal arguments: `--relaxed`,
-    /// `--encoding`, `--keywords`, `--compilation-unit`, `--default-timescale`, each include
-    /// directory, each define by name (without the removed ones), and each SystemVerilog
-    /// library.
+    /// `--max-nesting-depth`, `--encoding`, `--keywords`, `--compilation-unit`,
+    /// `--default-timescale`, each include directory, each define by name (without the removed
+    /// ones), and each SystemVerilog library.
     pub fn analyze_args(&self) -> Vec<String> {
         let Self {
             relaxed,
+            max_nesting_depth,
             include_dirs,
             defines,
             compilation_unit,
@@ -259,6 +264,9 @@ impl Options {
         let mut args = Vec::new();
         if *relaxed {
             args.push("--relaxed".to_owned());
+        }
+        if let Some(depth) = max_nesting_depth {
+            args.push(format!("--max-nesting-depth={depth}"));
         }
         if let Some(encoding) = encoding {
             args.push(format!("--encoding={}", encoding.name()));
@@ -298,12 +306,13 @@ impl Options {
     ///
     /// A key of the library replaces the project's, except `defines`, which go over the
     /// project's by name, where [`Define::Removed`] drops the project's define of that name.
-    /// `relaxed` is the project's, and `sv_libraries` the library's, since each is set at one
-    /// level only.
+    /// `relaxed` and `max_nesting_depth` are the project's, and `sv_libraries` the library's, since
+    /// each is set at one level only.
     #[must_use]
     pub fn for_library(&self, library: &Self) -> Self {
         let Self {
             relaxed: _,
+            max_nesting_depth: _,
             include_dirs,
             defines,
             compilation_unit,
@@ -325,6 +334,7 @@ impl Options {
         }
         Self {
             relaxed: self.relaxed,
+            max_nesting_depth: self.max_nesting_depth,
             include_dirs: include_dirs.clone().or_else(|| self.include_dirs.clone()),
             defines: merged,
             compilation_unit: compilation_unit.or(self.compilation_unit),
@@ -346,7 +356,7 @@ impl Options {
     }
 
     /// These options without the keys of SystemVerilog and Verilog files, such as `keywords`
-    /// and `default-timescale`: `relaxed` and `encoding` only.
+    /// and `default-timescale`: `relaxed`, `max_nesting_depth`, and `encoding` only.
     ///
     /// A library without such files is analyzed with these, so that its arguments, and with
     /// them its compile keys, don't depend on the other keys.
@@ -354,6 +364,7 @@ impl Options {
     pub fn without_sv_keys(&self) -> Self {
         Self {
             relaxed: self.relaxed,
+            max_nesting_depth: self.max_nesting_depth,
             encoding: self.encoding,
             ..Self::default()
         }
@@ -810,6 +821,7 @@ mod tests {
     fn every_key() -> Options {
         Options {
             relaxed: true,
+            max_nesting_depth: Some(1000),
             include_dirs: Some(vec![IncludeDir::new("/inc/b"), IncludeDir::new("/inc/a")]),
             defines: BTreeMap::from([
                 ("WIDTH".to_owned(), Define::text("8")),
@@ -839,6 +851,7 @@ mod tests {
             every_key().analyze_args(),
             [
                 "--relaxed",
+                "--max-nesting-depth=1000",
                 "--encoding=latin-1",
                 "--keywords=1800-2017",
                 "--compilation-unit=library",
@@ -865,6 +878,7 @@ mod tests {
     #[test]
     fn libraries_and_builtins_keep_relaxed() {
         assert_eq!(relaxed().for_builtins(), relaxed());
+        // The builtins drop the nesting limit.
         assert_eq!(every_key().for_builtins(), relaxed());
         assert_eq!(relaxed().for_library(&Options::default()), relaxed());
         assert_eq!(
@@ -877,6 +891,7 @@ mod tests {
     fn library_keys_go_over_the_project() {
         let project = Options {
             relaxed: true,
+            max_nesting_depth: Some(200),
             include_dirs: Some(vec![IncludeDir::new("project")]),
             defines: BTreeMap::from([
                 ("WIDTH".to_owned(), Define::text("8")),
@@ -910,6 +925,7 @@ mod tests {
             project.for_library(&library),
             Options {
                 relaxed: true,
+                max_nesting_depth: Some(200),
                 include_dirs: Some(vec![IncludeDir::new("library")]),
                 defines: BTreeMap::from([
                     ("WIDTH".to_owned(), Define::text("16")),
@@ -924,8 +940,14 @@ mod tests {
             }
         );
 
-        // `relaxed` stays the project's.
+        // `relaxed` and `max_nesting_depth` stay the project's.
         assert!(!Options::default().for_library(&relaxed()).relaxed);
+        assert_eq!(
+            Options::default()
+                .for_library(&every_key())
+                .max_nesting_depth,
+            None
+        );
     }
 
     #[test]
@@ -934,13 +956,18 @@ mod tests {
             every_key().without_sv_keys(),
             Options {
                 relaxed: true,
+                max_nesting_depth: Some(1000),
                 encoding: Some(Encoding::Latin1),
                 ..Options::default()
             }
         );
         assert_eq!(
             every_key().without_sv_keys().analyze_args(),
-            ["--relaxed", "--encoding=latin-1"]
+            [
+                "--relaxed",
+                "--max-nesting-depth=1000",
+                "--encoding=latin-1"
+            ]
         );
     }
 

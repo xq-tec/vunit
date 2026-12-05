@@ -64,6 +64,8 @@
 //! `wave-path` is no key: every simulation with `wave` writes `wave.<format>` into its output
 //! directory ([`crate::simulator::wave_file`]).
 //! `relaxed = false` and `unbuffered-reads = false` are the same as no key.
+//! `max-nesting-depth`, an integer from 64 to 10000, is the nesting limit of VHDL analysis
+//! ([`Options::max_nesting_depth`]), and no run option.
 //!
 //! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, and `encoding`
 //! can be set in `[libraries.NAME.options]` too, where they go over the project's
@@ -204,9 +206,11 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
     }
 }
 
-/// The keys of `[options]` that are project level only: the run options.
-const PROJECT_KEYS: [&str; 17] = [
+/// The keys of `[options]` that are project level only: the run options, and `max-nesting-depth`,
+/// which only analysis takes.
+const PROJECT_KEYS: [&str; 18] = [
     "relaxed",
+    MAX_NESTING_DEPTH,
     "opt-level",
     "opt",
     "snapshots",
@@ -224,6 +228,15 @@ const PROJECT_KEYS: [&str; 17] = [
     WAVE_SIGNALS,
     "wave-depth",
 ];
+
+/// The analysis option of the deepest nesting of VHDL constructs, an integer from 64 to 10000.
+const MAX_NESTING_DEPTH: &str = "max-nesting-depth";
+
+/// The lowest value of [`MAX_NESTING_DEPTH`], that of hydrolyze's `AnalysisOptions`.
+const LOWEST_MAX_NESTING_DEPTH: i64 = 64;
+
+/// The highest value of [`MAX_NESTING_DEPTH`], that of hydrolyze's `AnalysisOptions`.
+const HIGHEST_MAX_NESTING_DEPTH: i64 = 10_000;
 
 /// The run option of the globs of the signals in the wave file, a string of comma-separated
 /// globs.
@@ -534,6 +547,7 @@ impl Parser<'_> {
 
     /// Reads `[options]` from `value`: its analysis options, and its run options into
     /// `run_options`, those that the check accepts.
+    #[expect(clippy::too_many_lines, reason = "one arm per key of `[options]`")]
     fn options(
         &mut self,
         value: Spanned<toml::Value>,
@@ -569,6 +583,9 @@ impl Parser<'_> {
             match key.as_str() {
                 "relaxed" => {
                     options.relaxed = self.flag_option(key, &entry, value_span, run_options);
+                },
+                MAX_NESTING_DEPTH => {
+                    options.max_nesting_depth = self.nesting_depth_option(&entry, value_span);
                 },
                 "unbuffered-reads" => {
                     self.flag_option(key, &entry, value_span, run_options);
@@ -667,6 +684,31 @@ impl Parser<'_> {
                 false
             },
         }
+    }
+
+    /// Returns the value `entry` of `max-nesting-depth` in `[options]` at `span` if it is an
+    /// integer in its range, or reports it.
+    fn nesting_depth_option(
+        &mut self,
+        entry: &toml::Value,
+        span: Option<ops::Range<usize>>,
+    ) -> Option<u32> {
+        let depth = match *entry {
+            toml::Value::Integer(depth)
+                if (LOWEST_MAX_NESTING_DEPTH..=HIGHEST_MAX_NESTING_DEPTH).contains(&depth) =>
+            {
+                u32::try_from(depth).ok()
+            },
+            _ => None,
+        };
+        if depth.is_none() {
+            let message = format!(
+                "'{MAX_NESTING_DEPTH}' in [options] is an integer from \
+                 {LOWEST_MAX_NESTING_DEPTH} to {HIGHEST_MAX_NESTING_DEPTH}, not {entry}"
+            );
+            self.diagnostic(Severity::Error, message, span);
+        }
+        depth
     }
 
     /// Adds the snapshot, budget, `max-stack-size`, or wave key `key` of `[options]` with the
@@ -1578,22 +1620,22 @@ files = []
             [
                 (
                     Severity::Error,
-                    "unknown option 'colour' in [options]; expected one of: relaxed, opt-level, \
-                     opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     unbuffered-reads, skipped-constructs, sv-evaluation-limits, timeout, \
-                     max-time, max-deltas, max-stack-size, wave, wave-signals, wave-depth, \
-                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding",
+                    "unknown option 'colour' in [options]; expected one of: relaxed, \
+                     max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
+                     snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
+                     sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, wave, \
+                     wave-signals, wave-depth, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding",
                     Some(Position::new(2, 1))
                 ),
                 (
                     Severity::Error,
-                    "unknown option 'top' in [options]; expected one of: relaxed, opt-level, \
-                     opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                     unbuffered-reads, skipped-constructs, sv-evaluation-limits, timeout, \
-                     max-time, max-deltas, max-stack-size, wave, wave-signals, wave-depth, \
-                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding",
+                    "unknown option 'top' in [options]; expected one of: relaxed, \
+                     max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
+                     snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
+                     sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, wave, \
+                     wave-signals, wave-depth, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1687,13 +1729,13 @@ files = []
             messages(&after_header),
             [(
                 Severity::Error,
-                "unknown option 'libraries' in [options]; expected one of: relaxed, opt-level, \
-                 opt, snapshots, snapshot-interval, snapshot-keep, snapshot-memory, \
-                 unbuffered-reads, skipped-constructs, sv-evaluation-limits, timeout, max-time, \
-                 max-deltas, max-stack-size, wave, wave-signals, wave-depth, include-dirs, \
-                 defines, compilation-unit, keywords, default-timescale, encoding; \
-                 keys after the [options] header belong to it, so put them above the header, \
-                 or write options = { … }",
+                "unknown option 'libraries' in [options]; expected one of: relaxed, \
+                 max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
+                 snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
+                 timeout, max-time, max-deltas, max-stack-size, wave, wave-signals, wave-depth, \
+                 include-dirs, defines, compilation-unit, keywords, default-timescale, encoding; \
+                 keys after the [options] header belong to it, so put them above the header, or \
+                 write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -1839,6 +1881,7 @@ sv-libraries = ["A", "vunit_lib"]
             spec.options,
             Options {
                 relaxed: false,
+                max_nesting_depth: None,
                 include_dirs: Some(vec![
                     IncludeDir {
                         path: "inc".into(),
@@ -1873,6 +1916,7 @@ sv-libraries = ["A", "vunit_lib"]
             *own_options(&spec, "b"),
             Options {
                 relaxed: false,
+                max_nesting_depth: None,
                 include_dirs: Some(Vec::new()),
                 defines: BTreeMap::from([
                     ("WIDTH".to_owned(), Define::text("16")),
@@ -2752,6 +2796,46 @@ wake-guards = "off"
         );
     }
 
+    /// `max-nesting-depth` of `[options]` becomes the analysis option, an integer from 64 to
+    /// 10000, and no run option; another value is an error at the value, and in a library's
+    /// options, the key is a project option.
+    #[test]
+    fn options_table_takes_the_nesting_depth() {
+        let config = parse_str("[options]\nmax-nesting-depth = 1000\n");
+        assert_eq!(messages(&config), []);
+        let spec = config.spec.unwrap();
+        assert_eq!(spec.options.max_nesting_depth, Some(1000));
+        assert_eq!(spec.options.analyze_args(), ["--max-nesting-depth=1000"]);
+        assert_eq!(spec.sim_options.run_options, Some(RunOptions::new()));
+        for (value, column) in [("\"1000\"", 21), ("63", 21), ("10001", 21), ("64.0", 21)] {
+            let invalid = parse_str(&format!("[options]\nmax-nesting-depth = {value}\n"));
+            assert_eq!(
+                messages(&invalid),
+                [(
+                    Severity::Error,
+                    format!(
+                        "'max-nesting-depth' in [options] is an integer from 64 to 10000, not \
+                         {value}"
+                    )
+                    .as_str(),
+                    Some(Position::new(2, column))
+                )],
+                "{value}"
+            );
+            assert_eq!(invalid.spec.unwrap().options.max_nesting_depth, None);
+        }
+        let library =
+            parse_str("[libraries.lib]\nfiles = []\noptions = { max-nesting-depth = 100 }\n");
+        assert_eq!(
+            messages(&library),
+            [(
+                Severity::Error,
+                "'max-nesting-depth' is a project option; set it in [options]",
+                Some(Position::new(3, 13))
+            )]
+        );
+    }
+
     /// The wave keys of `[options]` become the run options of the same name: `wave` a string,
     /// `wave-depth` an integer, and `wave-signals` a string, also from a list of strings.
     #[test]
@@ -3035,10 +3119,10 @@ loops = "on"
                 (
                     Severity::Error,
                     "unknown option 'finish-after' in [options]; expected one of: relaxed, \
-                     opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
-                     snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
-                     timeout, max-time, max-deltas, max-stack-size, wave, wave-signals, \
-                     wave-depth, include-dirs, defines, compilation-unit, keywords, \
+                     max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
+                     snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
+                     sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, wave, \
+                     wave-signals, wave-depth, include-dirs, defines, compilation-unit, keywords, \
                      default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),

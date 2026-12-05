@@ -74,6 +74,7 @@ version = "1.4"
 `[options]` holds the options of the project, which the `config` module turns into `ProjectSpec::options` for analysis and into run options of every simulation (riSim's `risim-run-options`):
 
 - `relaxed = true` is `--relaxed` for analysis (`Options::analyze_args`) and the run option `relaxed` for elaboration; `relaxed = false` is the same as no key.
+- `max-nesting-depth` is `--max-nesting-depth` for analysis, an integer from 64 to 10000, and no run option.
 - `opt-level` is the run option `opt-level`, a preset name or its number.
 - `snapshots`, `snapshot-interval`, `snapshot-keep`, and `snapshot-memory` are the run options of the same name: `snapshots` is a string, `snapshot-interval` a number of seconds, and `snapshot-keep` and `snapshot-memory` integers.
 - `unbuffered-reads = true` is the run option `unbuffered-reads`, which turns off the buffer of file reads; `unbuffered-reads = false` is the same as no key.
@@ -99,15 +100,15 @@ version = "1.4"
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
-`relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, and the wave keys are project level only.
+`relaxed`, `max-nesting-depth`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.
 An instantiated name adds a library only if that library is the only other one that defines the name, the library itself defines it neither as a SystemVerilog definition nor as an entity, and the other library's VHDL files don't name the library in a library clause, which would form a cycle; precompiled libraries, whose units aren't scanned, are named in `sv-libraries`.
 Libraries that depend on each other in a cycle are a project error, which names the uses that formed it, and nothing is compiled; an explicit list breaks it.
 Instead of upstream's `include_dirs` and `defines` per file (`add_source_file`), these options are per library, as `risim analyze` takes them per call.
-The builtin libraries take the project's `relaxed` only (`Options::for_builtins`), and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
-`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed` and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
+The builtin libraries take the project's `relaxed` only (`Options::for_builtins`), and keep the default nesting limit, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
+`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
 
 Unknown keys and wrong types in the options tables are configuration errors at their keys or values; the rest of the file still loads.
 The former list `options = ["-frelaxed"]` and the former `[run]` table are errors that give the new spelling, and nothing of them is applied.
