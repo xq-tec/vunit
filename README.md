@@ -82,6 +82,7 @@ version = "1.4"
   An unknown limit or a value out of range is an error and is left out; a later layer of run options, such as those of a configuration, replaces the table as a whole.
 - `timeout`, `max-time`, and `max-deltas` are the budgets of every run, the run options of the same name: `timeout` is a number of seconds of running time, `max-time` a simulation time as a string (`"10 ms"`), and `max-deltas` an integer, the most delta cycles of one time step.
   A run that exceeds one fails, and its digest's `end` names the budget.
+- `max-stack-size` is the run option of the same name, an integer: the most memory of the call stack of each process in MiB, beyond which a subprogram call is an error, such as a recursion without end.
 - `wave`, `wave-signals`, and `wave-depth` are the run options of the same name: `wave` is the format of a wave file of every run, such as `"vcd"`, `wave-signals` a string of comma-separated globs of signal paths or a list of globs, which becomes that string, and `wave-depth` an integer.
   Each run with `wave` writes `wave.<format>` into its test output directory (`simulator::wave_file`, the run option `wave-path`, which `[options]` can't set).
 - Each key `NAME` of `[options.opt]` (or `opt = { … }`) is the run option `opt.NAME`, with a string mode.
@@ -98,7 +99,7 @@ version = "1.4"
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
-`relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, and the wave keys are project level only.
+`relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.
