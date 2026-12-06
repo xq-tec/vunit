@@ -99,6 +99,7 @@ use crate::simulator::Top;
 use crate::simulator::overlay_run_options;
 use crate::simulator::wave_file;
 use crate::spec::AssertLevel;
+use crate::spec::IeeeAsserts;
 use crate::spec::SimOptions;
 use crate::store::OutputLayout;
 use crate::store::ResultStore;
@@ -312,7 +313,7 @@ pub struct PlannedTest {
     tb_path: Utf8PathBuf,
     run_options: RunOptions,
     assert_level: AssertLevel,
-    disable_ieee_asserts: bool,
+    ieee_asserts: IeeeAsserts,
     /// The configuration's `seed` simulation option.
     seed: Option<String>,
     /// The seed choice of the request that the test runs for.
@@ -413,7 +414,7 @@ impl PlannedTest {
             run_defaults,
             generics: &generics,
             assert_level: self.assert_level,
-            disable_ieee_asserts: self.disable_ieee_asserts,
+            ieee_asserts: self.ieee_asserts,
             wait: self.gui,
             name: &self.name,
             random_seed: random_seed(seed),
@@ -525,7 +526,7 @@ impl SimulationPlan {
                     assert_level: sim_options
                         .vhdl_assert_stop_level
                         .unwrap_or(AssertLevel::Error),
-                    disable_ieee_asserts: sim_options.disable_ieee_warnings.unwrap_or(false),
+                    ieee_asserts: sim_options.ieee_asserts.unwrap_or(IeeeAsserts::Enable),
                     seed: sim_options.seed,
                     seed_choice: request.and_then(|request| request.seed.clone()),
                 })

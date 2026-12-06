@@ -36,12 +36,13 @@ The crate provides:
 A workspace is opened from a `risim-config.toml`:
 
 ```toml
-# The options of the project: relaxed analysis and elaboration, the optimization preset, and rows
-# or groups of optimizations over it, the snapshots, the budgets of every run, and its wave
-# file; then the options of SystemVerilog and Verilog files, and the encoding of all files. Only
-# tables follow the header.
+# The options of the project: relaxed analysis and elaboration, the IEEE assertions that
+# simulations report, the optimization preset, and rows or groups of optimizations over it, the
+# snapshots, the budgets of every run, and its wave file; then the options of SystemVerilog and
+# Verilog files, and the encoding of all files. Only tables follow the header.
 [options]
 relaxed = true
+ieee-asserts = "warnings-off"
 opt-level = "full"
 snapshots = "on"
 snapshot-interval = 0.5
@@ -75,6 +76,8 @@ version = "1.4"
 
 - `relaxed = true` is `--relaxed` for analysis (`Options::analyze_args`) and the run option `relaxed` for elaboration; `relaxed = false` is the same as no key.
 - `max-nesting-depth` is `--max-nesting-depth` for analysis, an integer from 64 to 10000, and no run option.
+- `ieee-asserts` is `"enable"`, `"warnings-off"`, or `"disable"`: which failed assertions of library `ieee` every simulation reports, all, errors and failures only, or none.
+  It sets `SimOptions::ieee_asserts`, which a configuration's simulation options override, and is no run option of `[options]`, since every simulation sets the run option `ieee-asserts`; upstream's `disable_ieee_warnings = true` is `"warnings-off"`.
 - `opt-level` is the run option `opt-level`, a preset name or its number.
 - `snapshots`, `snapshot-interval`, `snapshot-keep`, and `snapshot-memory` are the run options of the same name: `snapshots` is a string, `snapshot-interval` a number of seconds, and `snapshot-keep` and `snapshot-memory` integers.
 - `unbuffered-reads = true` is the run option `unbuffered-reads`, which turns off the buffer of file reads; `unbuffered-reads = false` is the same as no key.
@@ -105,7 +108,7 @@ Two names that differ only in case are an error, also two extended ones such as 
 The library's directory under `risim-out/libraries/` and its archive have the file name that `risim analyze` gives the archive, such as `%E4lib` for `ÄLib` and `%5C%4Dy%20%4Cib%5C` for `\My Lib\`, and `risim analyze` and `risim-runner` get the name as configured.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
-`relaxed`, `max-nesting-depth`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, and the wave keys are project level only.
+`relaxed`, `max-nesting-depth`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.
@@ -175,7 +178,7 @@ The test then finishes with the exit status that the simulation reported, with i
 Before a test of the same testcase recreates its output directory, the provider ends that simulator (`LeaseProvider::release_held`), and `ThreadBudget::waiters` tells it when tests wait for threads, which held simulators may keep.
 
 A simulation runs `risim-runner run <options>`, with its options as one JSON object, whose keys are the long option names of `risim run` (riSim's `risim-run-options`).
-The object has the keys that every simulation sets (`simulator::SIMULATION_KEYS`: the libraries, the top-level unit as the one element of `tops`, tagged `vhdl:` since the testbenches are VHDL, the generics, the assertion and GUI options, the testcase name, `seed`, the seed of SystemVerilog's implicit `$random`, which follows from the run's seed as `get_seed(runner_cfg, "$random")` does, `summary-path`, the test's `run_summary.json`, and, if the run options have `wave`, `wave-path`, the test's `wave.<format>`), the run options of the configuration (`SimOptions::run_options`, such as the run keys `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, and the wave keys of the `[options]` of `risim-config.toml`), and the defaults of the runtime that these don't set (`RuntimeOptions::run_defaults`, such as those that riSim's hub takes from its environment).
+The object has the keys that every simulation sets (`simulator::SIMULATION_KEYS`: the libraries, the top-level unit as the one element of `tops`, tagged `vhdl:` since the testbenches are VHDL, the generics, the assertion options `assert-level` and `ieee-asserts` (`SimOptions::ieee_asserts`, `enable` by default), the GUI option, the testcase name, `seed`, the seed of SystemVerilog's implicit `$random`, which follows from the run's seed as `get_seed(runner_cfg, "$random")` does, `summary-path`, the test's `run_summary.json`, and, if the run options have `wave`, `wave-path`, the test's `wave.<format>`), the run options of the configuration (`SimOptions::run_options`, such as the run keys `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, and the wave keys of the `[options]` of `risim-config.toml`), and the defaults of the runtime that these don't set (`RuntimeOptions::run_defaults`, such as those that riSim's hub takes from its environment).
 The run options go over the defaults by the layer rule of riSim's `risim-run-options` (`simulator::overlay_run_options`), and those of a test configuration over the project's by the same rule: a later layer's `opt-level` drops the `opt.*` keys of the earlier ones, and its `opt.<name>` the keys `opt.<name>.*`.
 The run options of a `SimulationRequest` (`options`, such as the optimizations that riSim's GUI chooses) go over those of the configuration by the same rule.
 A `SimulationRequest` also chooses the seed of its runs (`seed`, a `SeedChoice`): a given seed, or `Last`, the seed of the testcase's last result; without a choice, or for `Last` without a stored seed, a run takes the configuration's `seed` simulation option, else a new seed, and `Last` without a stored seed adds a note to the test's diagnostics.

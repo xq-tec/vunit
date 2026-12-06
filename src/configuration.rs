@@ -285,6 +285,7 @@ impl ConfigurationSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec::IeeeAsserts;
 
     fn generics(names: &[&str]) -> Vec<String> {
         names.iter().map(|&name| name.to_owned()).collect()
@@ -466,7 +467,7 @@ mod tests {
         let testbench = info(&names, "/tb/file.vhd");
         let mut set = ConfigurationSet::new(Configuration::default_for(&testbench));
         set.set_sim_options(&SimOptions {
-            disable_ieee_warnings: Some(true),
+            ieee_asserts: Some(IeeeAsserts::WarningsOff),
             ..SimOptions::default()
         });
         set.add(
@@ -474,7 +475,7 @@ mod tests {
             &ConfigurationSpec {
                 name: "c1".to_owned(),
                 sim_options: SimOptions {
-                    disable_ieee_warnings: Some(false),
+                    ieee_asserts: Some(IeeeAsserts::Enable),
                     ..SimOptions::default()
                 },
                 attributes: map(&[(FAIL_ON_WARNING, ""), (RUN_ALL_IN_SAME_SIM, "")]),
@@ -502,10 +503,10 @@ mod tests {
         let [c1, c2, c3] = set.to_run() else {
             panic!("expected three configurations");
         };
-        assert_eq!(c1.sim_options.disable_ieee_warnings, Some(false));
+        assert_eq!(c1.sim_options.ieee_asserts, Some(IeeeAsserts::Enable));
         assert_eq!(c1.vhdl_assert_stop_level(), Some(AssertLevel::Warning));
         assert!(c1.attributes.is_empty());
-        assert_eq!(c2.sim_options.disable_ieee_warnings, Some(true));
+        assert_eq!(c2.sim_options.ieee_asserts, Some(IeeeAsserts::WarningsOff));
         assert_eq!(c2.vhdl_assert_stop_level(), None);
         assert_eq!(c3.vhdl_assert_stop_level(), Some(AssertLevel::Error));
     }

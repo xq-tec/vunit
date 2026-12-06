@@ -16,6 +16,7 @@ use risim_vunit_frontend::digest::ReportSeverity;
 use risim_vunit_frontend::spec::AssertLevel;
 use risim_vunit_frontend::spec::ConfigurationSpec;
 use risim_vunit_frontend::spec::Define;
+use risim_vunit_frontend::spec::IeeeAsserts;
 use risim_vunit_frontend::spec::ProjectSpec;
 use risim_vunit_frontend::spec::SimOptions;
 use risim_vunit_frontend::spec::TestConfigSpec;
@@ -276,7 +277,7 @@ fn artificial_spec(spec: &mut ProjectSpec) {
     });
     configs.push(TestConfigSpec {
         sim_options: SimOptions {
-            disable_ieee_warnings: Some(true),
+            ieee_asserts: Some(IeeeAsserts::WarningsOff),
             ..SimOptions::default()
         },
         ..target("lib.tb_ieee_warning.pass")

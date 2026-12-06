@@ -33,6 +33,7 @@ use thiserror::Error;
 
 use crate::process;
 use crate::spec::AssertLevel;
+use crate::spec::IeeeAsserts;
 use crate::vhdl_standard::VhdlStandard;
 
 /// The format of the run options that [`Simulator::simulate_command`] writes, their key `format`.
@@ -387,11 +388,6 @@ impl Simulator {
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect();
-        let ieee_asserts = if args.disable_ieee_asserts {
-            "disable"
-        } else {
-            "enable"
-        };
         let mut options = args.run_defaults.clone();
         overlay_run_options(&mut options, args.run_options);
         options.extend(args.lease_options.clone());
@@ -404,7 +400,7 @@ impl Simulator {
                 ("tops", json!([top])),
                 ("generics", json!(generics)),
                 ("assert-level", json!(args.assert_level.name())),
-                ("ieee-asserts", json!(ieee_asserts)),
+                ("ieee-asserts", json!(args.ieee_asserts.name())),
                 ("paused", json!(args.wait)),
                 ("name", json!(args.name)),
                 ("seed", json!(args.random_seed)),
@@ -481,8 +477,8 @@ pub struct SimulateArgs<'a> {
     pub generics: &'a BTreeMap<String, String>,
     /// The assertion severity that stops the simulation.
     pub assert_level: AssertLevel,
-    /// Whether to disable assertions in the IEEE libraries.
-    pub disable_ieee_asserts: bool,
+    /// Which failed assertions of library `ieee` are reported.
+    pub ieee_asserts: IeeeAsserts,
     /// Whether to start paused (GUI mode).
     pub wait: bool,
     /// The testcase name, which links the simulation to the testcase.
@@ -726,7 +722,7 @@ mod tests {
             run_defaults: &RunOptions::new(),
             generics: &generics,
             assert_level: AssertLevel::Error,
-            disable_ieee_asserts: false,
+            ieee_asserts: IeeeAsserts::Enable,
             wait: false,
             name: "lib.tb.test",
             random_seed: 7,
@@ -778,7 +774,7 @@ mod tests {
             run_defaults: &run_defaults,
             generics: &generics,
             assert_level: AssertLevel::Error,
-            disable_ieee_asserts: true,
+            ieee_asserts: IeeeAsserts::WarningsOff,
             wait: true,
             name: "lib.tb.test",
             random_seed: 7,
@@ -806,7 +802,7 @@ mod tests {
                 "tops": ["vhdl:tb(a)"],
                 "generics": ["a=1", "runner_cfg=x : y,z \"q\""],
                 "assert-level": "error",
-                "ieee-asserts": "disable",
+                "ieee-asserts": "warnings-off",
                 "paused": true,
                 "name": "lib.tb.test",
                 "seed": 7,
@@ -822,7 +818,7 @@ mod tests {
         let no_options = RunOptions::new();
         args.top = &configuration;
         args.assert_level = AssertLevel::Failure;
-        args.disable_ieee_asserts = false;
+        args.ieee_asserts = IeeeAsserts::Enable;
         args.run_options = &no_options;
         args.run_defaults = &no_options;
         args.wait = false;

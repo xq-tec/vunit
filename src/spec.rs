@@ -637,7 +637,7 @@ impl FromStr for TimeScale {
 /// Options for elaboration and simulation (`risim-runner run`).
 ///
 /// A test configuration overrides the project, and still-unset fields take their defaults when
-/// the command line is built: no run options, assert stop level `error`, IEEE assertions left
+/// the command line is built: no run options, assert stop level `error`, IEEE assertions
 /// enabled, and a new seed per run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SimOptions {
@@ -650,8 +650,11 @@ pub struct SimOptions {
     pub run_options: Option<RunOptions>,
     /// The lowest assertion severity that stops the simulation; default `error`.
     pub vhdl_assert_stop_level: Option<AssertLevel>,
-    /// Whether to disable assertions from the IEEE libraries; default `false`.
-    pub disable_ieee_warnings: Option<bool>,
+    /// Which failed assertions of library `ieee` are reported, the run option `ieee-asserts`;
+    /// default [`IeeeAsserts::Enable`].
+    ///
+    /// VUnit's `disable_ieee_warnings = true` is `Some(WarningsOff)`.
+    pub ieee_asserts: Option<IeeeAsserts>,
     /// The seed; default is a new random seed for every run.
     pub seed: Option<String>,
 }
@@ -674,10 +677,32 @@ impl SimOptions {
             vhdl_assert_stop_level: overrides
                 .vhdl_assert_stop_level
                 .or(self.vhdl_assert_stop_level),
-            disable_ieee_warnings: overrides
-                .disable_ieee_warnings
-                .or(self.disable_ieee_warnings),
+            ieee_asserts: overrides.ieee_asserts.or(self.ieee_asserts),
             seed: overrides.seed.clone().or_else(|| self.seed.clone()),
+        }
+    }
+}
+
+/// Which failed assertions of library `ieee` a simulation reports, the run option
+/// `ieee-asserts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IeeeAsserts {
+    /// All of them.
+    Enable,
+    /// Errors and failures; notes and warnings are dropped.
+    WarningsOff,
+    /// None.
+    Disable,
+}
+
+impl IeeeAsserts {
+    /// The name used in configuration files and by the run option `ieee-asserts`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Enable => "enable",
+            Self::WarningsOff => "warnings-off",
+            Self::Disable => "disable",
         }
     }
 }
@@ -768,14 +793,14 @@ mod tests {
             ..SimOptions::default()
         };
         let overrides = SimOptions {
-            disable_ieee_warnings: Some(true),
+            ieee_asserts: Some(IeeeAsserts::WarningsOff),
             seed: Some("2".to_owned()),
             ..SimOptions::default()
         };
         let merged = base.overridden_by(&overrides);
         assert_eq!(merged.run_options, base.run_options);
         assert_eq!(merged.seed.as_deref(), Some("2"));
-        assert_eq!(merged.disable_ieee_warnings, Some(true));
+        assert_eq!(merged.ieee_asserts, Some(IeeeAsserts::WarningsOff));
         assert_eq!(merged.vhdl_assert_stop_level, None);
 
         // A configuration's run options go over the project's by the layer rule: its

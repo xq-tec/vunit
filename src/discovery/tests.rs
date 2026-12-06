@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::spec::ConfigurationSpec;
+use crate::spec::IeeeAsserts;
 use crate::test_support::add_sv;
 use crate::test_support::add_vhdl;
 
@@ -369,7 +370,7 @@ fn test_configurations() {
                     name: "c2".to_owned(),
                     generics: map(&[("value", "2")]),
                     sim_options: SimOptions {
-                        disable_ieee_warnings: Some(false),
+                        ieee_asserts: Some(IeeeAsserts::Enable),
                         ..SimOptions::default()
                     },
                     attributes: map(&[(".foo", "bar")]),
@@ -407,8 +408,8 @@ fn test_configurations() {
     );
     assert_eq!(c2_test2.testcase.attributes, [".foo", ".slow"]);
     assert_eq!(
-        c2_test2.configuration.sim_options.disable_ieee_warnings,
-        Some(false)
+        c2_test2.configuration.sim_options.ieee_asserts,
+        Some(IeeeAsserts::Enable)
     );
     assert_eq!(c2_test2.test.as_deref(), Some("test 2"));
     assert_eq!(c2_test2.configuration.name.as_deref(), Some("c2"));

@@ -14,6 +14,7 @@ use super::*;
 use crate::discovery;
 use crate::simulator::RUN_OPTIONS_FORMAT;
 use crate::spec::ConfigurationSpec;
+use crate::spec::IeeeAsserts;
 use crate::spec::TestConfigSpec;
 use crate::test_support::TempRoot;
 use crate::test_support::add_vhdl;
@@ -368,7 +369,7 @@ fn configurations_set_options_seed_and_vhdl_configuration() {
             "finish-after".to_owned(),
             "1 ms".into(),
         )])),
-        disable_ieee_warnings: Some(true),
+        ieee_asserts: Some(IeeeAsserts::WarningsOff),
         seed: Some("project-seed".to_owned()),
         ..SimOptions::default()
     };
@@ -405,7 +406,7 @@ fn configurations_set_options_seed_and_vhdl_configuration() {
     assert_eq!(vhdl_cfg_options["tops"], json!(["vhdl:cfg1"]));
     assert_eq!(vhdl_cfg_options["finish-after"], "1 ms");
     assert_eq!(vhdl_cfg_options["assert-level"], "error");
-    assert_eq!(vhdl_cfg_options["ieee-asserts"], "disable");
+    assert_eq!(vhdl_cfg_options["ieee-asserts"], "warnings-off");
 
     let warn = &plan.tests[1];
     assert_eq!(warn.seed(|| None).value, "config-seed");

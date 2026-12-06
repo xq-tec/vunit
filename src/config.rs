@@ -5,13 +5,14 @@
 //! Reading `risim-config.toml` into a [`ProjectSpec`].
 //!
 //! ```toml
-//! # The options of the project: relaxed analysis and elaboration, the optimization preset, and
-//! # rows or groups of optimizations over it, where dotted names are quoted, the snapshots, the
-//! # budgets of every run, and its wave file; then the options of SystemVerilog and Verilog
-//! # files, and the encoding of all files.
+//! # The options of the project: relaxed analysis and elaboration, the IEEE assertions that
+//! # simulations report, the optimization preset, and rows or groups of optimizations over it,
+//! # where dotted names are quoted, the snapshots, the budgets of every run, and its wave file;
+//! # then the options of SystemVerilog and Verilog files, and the encoding of all files.
 //! # Only tables follow, since bare keys after the header would belong to `[options]`.
 //! [options]
 //! relaxed = true
+//! ieee-asserts = "warnings-off"
 //! opt-level = "full"
 //! snapshots = "on"
 //! snapshot-interval = 0.5
@@ -66,6 +67,9 @@
 //! `relaxed = false` and `unbuffered-reads = false` are the same as no key.
 //! `max-nesting-depth`, an integer from 64 to 10000, is the nesting limit of VHDL analysis
 //! ([`Options::max_nesting_depth`]), and no run option.
+//! `ieee-asserts`, `"enable"`, `"warnings-off"`, or `"disable"`, sets which IEEE assertions every
+//! simulation reports ([`SimOptions::ieee_asserts`]), and is no run option either, since every
+//! simulation sets the run option of that name.
 //!
 //! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, and `encoding`
 //! can be set in `[libraries.NAME.options]` too, where they go over the project's
@@ -126,6 +130,7 @@ use crate::spec::Define;
 use crate::spec::Encoding;
 use crate::spec::Feature;
 use crate::spec::FilePattern;
+use crate::spec::IeeeAsserts;
 use crate::spec::IncludeDir;
 use crate::spec::KEYWORD_VERSIONS;
 use crate::spec::LibrarySpec;
@@ -207,9 +212,9 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
     }
 }
 
-/// The keys of `[options]` that are project level only: the run options, and `max-nesting-depth`,
-/// which only analysis takes.
-const PROJECT_KEYS: [&str; 18] = [
+/// The keys of `[options]` that are project level only: the run options, `max-nesting-depth`,
+/// which only analysis takes, and `ieee-asserts`, which every simulation sets.
+const PROJECT_KEYS: [&str; 19] = [
     "relaxed",
     MAX_NESTING_DEPTH,
     "opt-level",
@@ -228,7 +233,12 @@ const PROJECT_KEYS: [&str; 18] = [
     "wave",
     WAVE_SIGNALS,
     "wave-depth",
+    IEEE_ASSERTS,
 ];
+
+/// The simulation option of the IEEE assertions that a simulation reports
+/// ([`SimOptions::ieee_asserts`]): `"enable"`, `"warnings-off"`, or `"disable"`.
+const IEEE_ASSERTS: &str = "ieee-asserts";
 
 /// The analysis option of the deepest nesting of VHDL constructs, an integer from 64 to 10000.
 const MAX_NESTING_DEPTH: &str = "max-nesting-depth";
@@ -527,8 +537,9 @@ impl Parser<'_> {
         }
 
         let mut run_options = RunOptions::new();
+        let mut ieee_asserts = None;
         if let Some(options) = raw.options {
-            spec.options = self.options(options, table, &mut run_options);
+            spec.options = self.options(options, table, &mut run_options, &mut ieee_asserts);
         }
         if raw.run.is_some() {
             self.diagnostic(
@@ -541,19 +552,21 @@ impl Parser<'_> {
         }
         spec.sim_options = SimOptions {
             run_options: Some(run_options),
+            ieee_asserts,
             ..SimOptions::default()
         };
         spec
     }
 
-    /// Reads `[options]` from `value`: its analysis options, and its run options into
-    /// `run_options`, those that the check accepts.
+    /// Reads `[options]` from `value`: its analysis options, its run options into `run_options`,
+    /// those that the check accepts, and `ieee-asserts` into `ieee_asserts`.
     #[expect(clippy::too_many_lines, reason = "one arm per key of `[options]`")]
     fn options(
         &mut self,
         value: Spanned<toml::Value>,
         table: &DeTable<'_>,
         run_options: &mut RunOptions,
+        ieee_asserts: &mut Option<IeeeAsserts>,
     ) -> Options {
         let mut options = Options::default();
         let span = value.span();
@@ -588,6 +601,7 @@ impl Parser<'_> {
                 MAX_NESTING_DEPTH => {
                     options.max_nesting_depth = self.nesting_depth_option(&entry, value_span);
                 },
+                IEEE_ASSERTS => *ieee_asserts = self.ieee_asserts_option(&entry, value_span),
                 "unbuffered-reads" => {
                     self.flag_option(key, &entry, value_span, run_options);
                 },
@@ -685,6 +699,32 @@ impl Parser<'_> {
                 false
             },
         }
+    }
+
+    /// Returns the value `entry` of `ieee-asserts` in `[options]` at `span` if it is one of its
+    /// modes, or reports it.
+    fn ieee_asserts_option(
+        &mut self,
+        entry: &toml::Value,
+        span: Option<ops::Range<usize>>,
+    ) -> Option<IeeeAsserts> {
+        let mode = entry.as_str().and_then(|mode| {
+            [
+                IeeeAsserts::Enable,
+                IeeeAsserts::WarningsOff,
+                IeeeAsserts::Disable,
+            ]
+            .into_iter()
+            .find(|candidate| candidate.name() == mode)
+        });
+        if mode.is_none() {
+            let message = format!(
+                "'{IEEE_ASSERTS}' in [options] is \"enable\", \"warnings-off\", or \"disable\", \
+                 not {entry}"
+            );
+            self.diagnostic(Severity::Error, message, span);
+        }
+        mode
     }
 
     /// Returns the value `entry` of `max-nesting-depth` in `[options]` at `span` if it is an
@@ -1631,8 +1671,8 @@ files = []
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, wave, \
-                     wave-signals, wave-depth, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding",
+                     wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
+                     compilation-unit, keywords, default-timescale, encoding",
                     Some(Position::new(2, 1))
                 ),
                 (
@@ -1641,8 +1681,8 @@ files = []
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, wave, \
-                     wave-signals, wave-depth, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding",
+                     wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
+                     compilation-unit, keywords, default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1740,9 +1780,9 @@ files = []
                  max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
                  snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
                  timeout, max-time, max-deltas, max-stack-size, wave, wave-signals, wave-depth, \
-                 include-dirs, defines, compilation-unit, keywords, default-timescale, encoding; \
-                 keys after the [options] header belong to it, so put them above the header, or \
-                 write options = { … }",
+                 ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
+                 default-timescale, encoding; keys after the [options] header belong to it, so \
+                 put them above the header, or write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -2863,6 +2903,53 @@ wake-guards = "off"
         );
     }
 
+    /// `ieee-asserts` of `[options]` sets the simulation option of every simulation, and no run
+    /// option; another value is an error at the value, and in a library's options, the key is a
+    /// project option.
+    #[test]
+    fn options_table_takes_ieee_asserts() {
+        for (mode, expected) in [
+            ("enable", IeeeAsserts::Enable),
+            ("warnings-off", IeeeAsserts::WarningsOff),
+            ("disable", IeeeAsserts::Disable),
+        ] {
+            let config = parse_str(&format!("[options]\nieee-asserts = \"{mode}\"\n"));
+            assert_eq!(messages(&config), [], "{mode}");
+            let spec = config.spec.unwrap();
+            assert_eq!(spec.sim_options.ieee_asserts, Some(expected));
+            assert_eq!(spec.sim_options.run_options, Some(RunOptions::new()));
+        }
+        assert_eq!(parse_str("").spec.unwrap().sim_options.ieee_asserts, None);
+        for value in ["\"off\"", "true"] {
+            let invalid = parse_str(&format!("[options]\nieee-asserts = {value}\n"));
+            assert_eq!(
+                messages(&invalid),
+                [(
+                    Severity::Error,
+                    format!(
+                        "'ieee-asserts' in [options] is \"enable\", \"warnings-off\", or \
+                         \"disable\", not {value}"
+                    )
+                    .as_str(),
+                    Some(Position::new(2, 16))
+                )],
+                "{value}"
+            );
+            assert_eq!(invalid.spec.unwrap().sim_options.ieee_asserts, None);
+        }
+        let library = parse_str(
+            "[libraries.lib]\nfiles = []\noptions = { ieee-asserts = \"warnings-off\" }\n",
+        );
+        assert_eq!(
+            messages(&library),
+            [(
+                Severity::Error,
+                "'ieee-asserts' is a project option; set it in [options]",
+                Some(Position::new(3, 13))
+            )]
+        );
+    }
+
     /// The wave keys of `[options]` become the run options of the same name: `wave` a string,
     /// `wave-depth` an integer, and `wave-signals` a string, also from a list of strings.
     #[test]
@@ -3149,8 +3236,8 @@ loops = "on"
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, wave, \
-                     wave-signals, wave-depth, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding",
+                     wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
+                     compilation-unit, keywords, default-timescale, encoding",
                     Some(Position::new(3, 1))
                 ),
                 (
