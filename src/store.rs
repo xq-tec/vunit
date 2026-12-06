@@ -22,6 +22,12 @@
 //!                               output and the wave file of a run that wrote one
 //! ```
 //!
+//! `<lib>` is the [file stem](crate::library_name::LibraryName::file_stem) of the library name,
+//! the name that `risim analyze` gives the archive: the lowercase name of a basic identifier, or
+//! the extended identifier as written, with every character other than an ASCII lowercase letter,
+//! a digit, or `_` written as `%XX`, such as `%E4lib` for `ÄLib`, and `%5C%4Dy%20%4Cib%5C` for
+//! `\My Lib\`.
+//!
 //! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
@@ -54,6 +60,7 @@ use thiserror::Error;
 
 use crate::diagnostics::Diagnostic;
 use crate::digest::TestDigest;
+use crate::library_name;
 use crate::simulator::SimulatorIdentity;
 pub use crate::sources::OUTPUT_DIR;
 use crate::sync::lock_unpoisoned;
@@ -151,18 +158,21 @@ impl OutputLayout {
         self.root.join("libraries")
     }
 
-    /// The work directory of `library`.
-    ///
-    /// Library names are case-insensitive, so the directory name is lowercase.
+    /// The work directory of `library`, named by the
+    /// [file stem](crate::library_name::LibraryName::file_stem) of the library name, which is
+    /// equal for equal names.
     pub fn library_dir(&self, library: &str) -> Utf8PathBuf {
-        self.libraries_dir().join(library.to_ascii_lowercase())
+        self.libraries_dir().join(library_stem(library))
     }
 
     /// The archive of `library` in its [directory](Self::library_dir), which `risim analyze`
-    /// writes: `<library>.hlib`, in lowercase.
+    /// writes: `<stem>.hlib`, with the [file stem](crate::library_name::LibraryName::file_stem)
+    /// of the library name.
     pub fn library_archive(&self, library: &str) -> Utf8PathBuf {
-        let name = library.to_ascii_lowercase();
-        self.library_dir(&name).join(format!("{name}.hlib"))
+        let stem = library_stem(library);
+        self.libraries_dir()
+            .join(&stem)
+            .join(format!("{stem}.hlib"))
     }
 
     /// The file receiving the output of compiling `source` into `library`.
@@ -170,7 +180,7 @@ impl OutputLayout {
         let stem = source.file_stem().unwrap_or("file");
         self.root
             .join("compile_output")
-            .join(library.to_ascii_lowercase())
+            .join(library_stem(library))
             .join(format!("{stem}_{}.txt", short_hash(source.as_str())))
     }
 
@@ -696,7 +706,18 @@ pub(crate) mod hex32 {
     }
 }
 
-/// Identifies a source file in a library: `<library>:<path>`, with the library in lowercase.
+/// Returns the [file stem](crate::library_name::LibraryName::file_stem) of the library name
+/// `library`.
+///
+/// The libraries of a project have valid names; another text keeps its ASCII lowercase form.
+fn library_stem(library: &str) -> String {
+    library_name::parse(library)
+        .map_or_else(|_| library.to_ascii_lowercase(), |name| name.file_stem())
+}
+
+/// Identifies a source file in a library: `<library>:<path>`, with the
+/// [key](crate::library_name::LibraryName::key) of the library name, which is equal for equal
+/// names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct FileKey(String);
@@ -704,7 +725,11 @@ pub struct FileKey(String);
 impl FileKey {
     /// The key of `path` in `library`.
     pub fn new(library: &str, path: &Utf8Path) -> Self {
-        Self(format!("{}:{path}", library.to_ascii_lowercase()))
+        let library = library_name::parse(library).map_or_else(
+            |_| library.to_ascii_lowercase(),
+            |name| name.key().to_owned(),
+        );
+        Self(format!("{library}:{path}"))
     }
 
     /// The key as a string.
@@ -1068,6 +1093,23 @@ mod tests {
         assert_ne!(
             output,
             layout.compile_output_file("Lib", Utf8Path::new("/ws/tb/a.vhd"))
+        );
+        // the file stem of `risim analyze`
+        assert_eq!(
+            layout.library_archive("\u{c4}Lib"),
+            "/ws/risim-out/libraries/%E4lib/%E4lib.hlib"
+        );
+        assert_eq!(
+            layout.library_archive(r"\My Lib\"),
+            "/ws/risim-out/libraries/%5C%4Dy%20%4Cib%5C/%5C%4Dy%20%4Cib%5C.hlib"
+        );
+        assert_eq!(
+            FileKey::new(r"\My Lib\", Utf8Path::new("/a.vhd")).as_str(),
+            r"\My Lib\:/a.vhd"
+        );
+        assert_eq!(
+            FileKey::new("\u{c4}Lib", Utf8Path::new("/a.vhd")).as_str(),
+            "\u{e4}lib:/a.vhd"
         );
     }
 

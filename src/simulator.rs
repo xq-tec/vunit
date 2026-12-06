@@ -5,8 +5,12 @@
 //! The simulator and its command lines.
 //!
 //! riSim has two executables: the analyzer, the riSim CLI `risim`, analyses every library with
-//! `risim analyze`, into the archive `<library dir>/<library>.hlib`, and the runner simulates with
-//! `risim-runner run`, which reads the same archives. Of VHDL, they support VHDL-2008 only.
+//! `risim analyze`, into the archive `<library dir>/<stem>.hlib`, with the
+//! [file stem](crate::library_name::LibraryName::file_stem) of the library name, and the runner
+//! simulates with `risim-runner run`, which reads the same archives. Of VHDL, they support
+//! VHDL-2008 only.
+//! Both take the library name as configured, a basic or an extended identifier, such as
+//! `--work=\My Lib\` and `"work": "\\My Lib\\"`.
 //!
 //! The runner takes the options of a simulation as one JSON object ([`RunOptions`]), whose
 //! format the runner names in `--version` (`run options format N`); [`Simulator::detect`] rejects

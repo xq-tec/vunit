@@ -761,6 +761,32 @@ fn bench_state(
     Some(bench)
 }
 
+/// Splits the configuration target `target`, `library.testbench[.test]`, into its parts.
+///
+/// The library is a basic or an extended identifier, so a `.` inside `\a.b\` belongs to it; the
+/// test name, which is any text, takes the rest after the testbench.
+fn split_target(target: &str) -> Option<(&str, &str, Option<&str>)> {
+    let library_end = if target.starts_with('\\') {
+        // up to the first undoubled backslash after the opening one
+        let bytes = target.as_bytes();
+        let mut index = 1;
+        loop {
+            match bytes.get(index)? {
+                b'\\' if bytes.get(index + 1) == Some(&b'\\') => index += 2,
+                b'\\' => break index + 1,
+                _ => index += 1,
+            }
+        }
+    } else {
+        target.find('.')?
+    };
+    let (library, rest) = target.split_at(library_end);
+    let rest = rest.strip_prefix('.')?;
+    let mut parts = rest.splitn(2, '.');
+    let entity = parts.next()?;
+    Some((library, entity, parts.next()))
+}
+
 /// Applies one [`TestConfigSpec`]: first its generics, simulation options and VHDL configuration
 /// to all configurations of the target, then its configurations, each starting as a copy of the
 /// target's default configuration.
@@ -778,14 +804,12 @@ fn apply_test_config(
     let target_error = |message: &str| {
         Diagnostic::warning(format!("configuration target '{}': {message}", spec.target))
     };
-    let mut parts = spec.target.splitn(3, '.');
-    let (Some(library_name), Some(entity_name)) = (parts.next(), parts.next()) else {
+    let Some((library_name, entity_name, test_name)) = split_target(&spec.target) else {
         diagnostics.push(target_error(
             "expected 'library.testbench' or 'library.testbench.test'",
         ));
         return;
     };
-    let test_name = parts.next();
     let Some(library) = project.find_library(library_name) else {
         diagnostics.push(target_error("no such library"));
         return;

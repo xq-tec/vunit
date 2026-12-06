@@ -99,6 +99,11 @@ version = "1.4"
 
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
+A library name, the `NAME` of `[libraries.NAME]` and a name of `sv-libraries`, is a VHDL identifier (`library_name` module): a basic one, which compares case-insensitively, also in its Latin-1 letters, or an extended one, which keeps its case and is quoted, such as `[libraries.'\My Lib\']`.
+Another name is an error at its key.
+Two names that differ only in case are an error, also two extended ones such as `\Lib\` and `\lib\`, which VHDL tells apart: the dependency scan reads VHDL in lowercase.
+The library's directory under `risim-out/libraries/` and its archive have the file name that `risim analyze` gives the archive, such as `%E4lib` for `ÄLib` and `%5C%4Dy%20%4Cib%5C` for `\My Lib\`, and `risim analyze` and `risim-runner` get the name as configured.
+
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
 `relaxed`, `max-nesting-depth`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.

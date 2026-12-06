@@ -72,6 +72,7 @@ use crate::diagnostics::Diagnostic;
 use crate::diagnostics::ReportLine;
 use crate::diagnostics::Severity;
 use crate::discovery::Discovery;
+use crate::library_name;
 use crate::process;
 use crate::project::FileId;
 use crate::project::LibraryId;
@@ -484,7 +485,7 @@ impl CompilePlan {
             for name in project.file(file.id).library_clauses() {
                 if name != "work"
                     && let Some(&dependency) = project
-                        .find_library(name)
+                        .find_library_reference(name)
                         .and_then(|id| library_index.get(&id))
                     && dependency != library
                     && !library_dependencies[library].contains(&dependency)
@@ -713,7 +714,12 @@ fn compile_key(input: &CompileKeyInput<'_>) -> CompileKey {
             }
         }
     }
-    update_str(&mut hasher, &input.library.to_ascii_lowercase());
+    // the key of the library name, which is equal for equal names
+    let library = library_name::parse(input.library).map_or_else(
+        |_| input.library.to_ascii_lowercase(),
+        |name| name.key().to_owned(),
+    );
+    update_str(&mut hasher, &library);
     update_str(&mut hasher, input.vhdl_standard.vunit_name());
     hasher.update(&(input.args.len() as u64).to_le_bytes());
     for arg in input.args {

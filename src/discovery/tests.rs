@@ -516,6 +516,52 @@ fn invalid_configuration_targets() {
     );
 }
 
+/// The library of a target is an identifier, so the `.` of an extended library name doesn't
+/// end it.
+#[test]
+fn configuration_targets_of_extended_libraries() {
+    assert_eq!(split_target("lib.tb"), Some(("lib", "tb", None)));
+    assert_eq!(
+        split_target("lib.tb.a.b test"),
+        Some(("lib", "tb", Some("a.b test")))
+    );
+    assert_eq!(split_target(r"\a.b\.tb"), Some((r"\a.b\", "tb", None)));
+    assert_eq!(
+        split_target(r"\a\\.b\.tb.t"),
+        Some((r"\a\\.b\", "tb", Some("t")))
+    );
+    assert_eq!(split_target(r"\a.b"), None);
+    assert_eq!(split_target(r"\a.b\"), None);
+    assert_eq!(split_target("lib"), None);
+
+    let mut project = Project::new();
+    project
+        .add_library(r"\a.b\", VhdlStandard::Vhdl2008, None)
+        .unwrap();
+    add_vhdl(
+        &mut project,
+        r"\a.b\",
+        Utf8Path::new("/src/explicit.vhd"),
+        &testbench("tb_explicit", "if run(\"Test 1\")"),
+    );
+    let target = |target: &str| TestConfigSpec {
+        target: target.to_owned(),
+        generics: map(&[("unknown", "1")]),
+        ..TestConfigSpec::default()
+    };
+    let discovery = discover(
+        &project,
+        &[target(r"\a.b\.tb_explicit"), target(r"\a.b\.tb_missing")],
+    );
+    assert_eq!(
+        messages(&discovery.config_diagnostics),
+        [
+            r"warning: generic 'unknown' set to value '1' not found in entity '\a.b\.tb_explicit'; possible values are [runner_cfg]",
+            r"warning: configuration target '\a.b\.tb_missing': no such testbench",
+        ]
+    );
+}
+
 #[test]
 fn sim_options_and_vhdl_configuration_of_a_target_apply_to_its_configurations() {
     let mut test = TestProject::new();

@@ -45,6 +45,9 @@ use crate::dependency_graph::CircularDependency;
 use crate::dependency_graph::DependencyGraph;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::Range;
+use crate::library_name;
+use crate::library_name::LibraryName;
+use crate::library_name::LibraryNameError;
 use crate::sources::ContentHash;
 use crate::sources::FileKind;
 use crate::spec::Options;
@@ -200,8 +203,11 @@ pub struct PrimaryUnit {
 /// A library of a [`Project`].
 #[derive(Debug, Clone)]
 pub struct Library {
-    /// The name, in the case it was defined with.
+    /// The name, in the case it was defined with, which is a valid library name
+    /// ([`library_name::parse`]).
     pub name: String,
+    /// The [scan key](LibraryName::scan_key) of the name.
+    scan_key: String,
     /// The default standard of the library's files.
     pub vhdl_standard: VhdlStandard,
     /// For a precompiled library, its directory.
@@ -351,10 +357,13 @@ impl Library {
 /// A library can't be added.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LibraryError {
+    /// The name is no library name.
+    #[error(transparent)]
+    Invalid(#[from] LibraryNameError),
     /// `work` refers to the current library.
     #[error("a library can't be named 'work', which refers to the current library")]
     Work,
-    /// Library names are case-insensitive.
+    /// Basic library names are case-insensitive.
     #[error(
         "library name '{name}' isn't unique: library names are case-insensitive, and '{existing}' \
          is already defined"
@@ -365,33 +374,55 @@ pub enum LibraryError {
         /// The name of the existing library.
         existing: String,
     },
+    /// Extended library names that differ only in case, which VHDL tells apart but VUnit's
+    /// dependency scan doesn't.
+    #[error(
+        "library name '{name}' differs from '{existing}' only in case, which VUnit can't tell \
+         apart: its dependency scan reads VHDL in lowercase"
+    )]
+    CaseOnly {
+        /// The rejected name.
+        name: String,
+        /// The name of the existing library.
+        existing: String,
+    },
 }
 
-/// Checks `name` as the name of a new library and returns it in lowercase.
+/// Checks `name` as the name of a new library and returns it parsed.
 ///
-/// `existing` returns the name of the library with the given lowercase name, if there is one.
+/// `existing` returns the name of the library with the given [key](LibraryName::key), and
+/// `existing_scan` the one with the given [scan key](LibraryName::scan_key), if there is one.
 fn check_library_name(
     name: &str,
     existing: impl FnOnce(&str) -> Option<String>,
-) -> Result<String, LibraryError> {
-    let lowercase = name.to_ascii_lowercase();
-    if lowercase == "work" {
+    existing_scan: impl FnOnce(&str) -> Option<String>,
+) -> Result<LibraryName, LibraryError> {
+    let parsed = library_name::parse(name)?;
+    if parsed.key() == "work" {
         return Err(LibraryError::Work);
     }
-    if let Some(existing) = existing(&lowercase) {
+    if let Some(existing) = existing(parsed.key()) {
         return Err(LibraryError::Duplicate {
             name: name.to_owned(),
             existing,
         });
     }
-    Ok(lowercase)
+    if let Some(other) = existing_scan(parsed.scan_key()) {
+        return Err(LibraryError::CaseOnly {
+            name: name.to_owned(),
+            existing: other,
+        });
+    }
+    Ok(parsed)
 }
 
 /// The names of the libraries defined so far, for checking the names of new ones.
 #[derive(Debug, Clone, Default)]
 pub struct LibraryNames {
-    /// The names by their lowercase form.
-    by_lowercase: FxHashMap<String, String>,
+    /// The names by their [key](LibraryName::key).
+    by_key: FxHashMap<String, String>,
+    /// The names by their [scan key](LibraryName::scan_key).
+    by_scan_key: FxHashMap<String, String>,
 }
 
 impl LibraryNames {
@@ -406,15 +437,20 @@ impl LibraryNames {
     ///
     /// Fails like [`Project::add_library`]; the name isn't added then.
     pub fn insert(&mut self, name: &str) -> Result<(), LibraryError> {
-        let lowercase =
-            check_library_name(name, |lowercase| self.by_lowercase.get(lowercase).cloned())?;
-        self.by_lowercase.insert(lowercase, name.to_owned());
+        let parsed = check_library_name(
+            name,
+            |key| self.by_key.get(key).cloned(),
+            |scan_key| self.by_scan_key.get(scan_key).cloned(),
+        )?;
+        self.by_key.insert(parsed.key().to_owned(), name.to_owned());
+        self.by_scan_key
+            .insert(parsed.scan_key().to_owned(), name.to_owned());
         Ok(())
     }
 
-    /// Returns `true` if `name` is one of the names, compared case-insensitively.
+    /// Returns `true` if `name` is one of the names, compared as library names.
     pub fn contains(&self, name: &str) -> bool {
-        self.by_lowercase.contains_key(&name.to_ascii_lowercase())
+        library_name::parse(name).is_ok_and(|name| self.by_key.contains_key(name.key()))
     }
 }
 
@@ -422,7 +458,11 @@ impl LibraryNames {
 #[derive(Debug, Clone, Default)]
 pub struct Project {
     libraries: Vec<Library>,
-    libraries_by_lowercase_name: FxHashMap<String, LibraryId>,
+    /// The libraries by the [key](LibraryName::key) of their names.
+    libraries_by_key: FxHashMap<String, LibraryId>,
+    /// The libraries by the [scan key](LibraryName::scan_key) of their names, which library
+    /// clauses and references of the dependency scan name.
+    libraries_by_scan_key: FxHashMap<String, LibraryId>,
     files: Vec<SourceFile>,
     diagnostics: Vec<Diagnostic>,
     /// The errors for cycles between SystemVerilog dependencies, among `diagnostics`.
@@ -460,21 +500,26 @@ impl Project {
     ///
     /// # Errors
     ///
-    /// Fails if the name is `work` or matches an existing library case-insensitively.
+    /// Fails if the name is no library name ([`library_name::parse`]), is `work`, equals an
+    /// existing library's, or differs from an existing library's only in case.
     pub fn add_library(
         &mut self,
         name: &str,
         vhdl_standard: VhdlStandard,
         external_path: Option<Utf8PathBuf>,
     ) -> Result<LibraryId, LibraryError> {
-        let lowercase = check_library_name(name, |lowercase| {
-            self.libraries_by_lowercase_name
-                .get(lowercase)
-                .map(|existing| self.libraries[existing.index()].name.clone())
-        })?;
+        let existing_name = |id: Option<&LibraryId>| {
+            id.map(|existing| self.libraries[existing.index()].name.clone())
+        };
+        let parsed = check_library_name(
+            name,
+            |key| existing_name(self.libraries_by_key.get(key)),
+            |scan_key| existing_name(self.libraries_by_scan_key.get(scan_key)),
+        )?;
         let id = LibraryId(id_from_index(self.libraries.len()));
         self.libraries.push(Library {
             name: name.to_owned(),
+            scan_key: parsed.scan_key().to_owned(),
             vhdl_standard,
             external_path,
             options: Options::default(),
@@ -488,7 +533,9 @@ impl Project {
             sv_packages: FxHashMap::default(),
             sv_dependencies: Vec::new(),
         });
-        self.libraries_by_lowercase_name.insert(lowercase, id);
+        self.libraries_by_key.insert(parsed.key().to_owned(), id);
+        self.libraries_by_scan_key
+            .insert(parsed.scan_key().to_owned(), id);
         Ok(id)
     }
 
@@ -513,7 +560,8 @@ impl Project {
             return existing;
         }
         let id = FileId(id_from_index(self.files.len()));
-        let library_name = self.libraries[library.index()].name.clone();
+        // `work` becomes the scan key of the library, which references name
+        let library_name = self.libraries[library.index()].scan_key.clone();
         let design_units = design_file
             .as_deref()
             .map(design_units_of)
@@ -780,9 +828,9 @@ impl Project {
 
     /// The libraries other than `library` whose VHDL files name it in a library clause.
     fn libraries_naming(&self, library: LibraryId) -> FxHashSet<LibraryId> {
-        let name = self.library(library).name.to_ascii_lowercase();
+        let name = &self.library(library).scan_key;
         self.files()
-            .filter(|(_, file)| file.library != library && file.library_clauses().contains(&name))
+            .filter(|(_, file)| file.library != library && file.library_clauses().contains(name))
             .map(|(_, file)| file.library)
             .collect()
     }
@@ -1036,11 +1084,17 @@ impl Project {
         &self.libraries[id.index()]
     }
 
-    /// The library named `name`, compared case-insensitively.
+    /// The library named `name`, as a configuration names it, compared as library names are:
+    /// basic ones case-insensitively, extended ones exactly.
     pub fn find_library(&self, name: &str) -> Option<LibraryId> {
-        self.libraries_by_lowercase_name
-            .get(&name.to_ascii_lowercase())
-            .copied()
+        let name = library_name::parse(name).ok()?;
+        self.libraries_by_key.get(name.key()).copied()
+    }
+
+    /// The library that the name `name` of a library clause or reference of the dependency scan
+    /// names, which is in lowercase ([scan key](LibraryName::scan_key)).
+    pub fn find_library_reference(&self, name: &str) -> Option<LibraryId> {
+        self.libraries_by_scan_key.get(name).copied()
     }
 
     /// The source files, in the order they were added.
@@ -1139,7 +1193,7 @@ impl Project {
         // Each ambiguous entity is reported once per file, however often it is instantiated.
         let mut ambiguous: FxHashSet<(&str, &str)> = FxHashSet::default();
         for reference in &file.dependencies {
-            let Some(library_id) = self.find_library(&reference.library) else {
+            let Some(library_id) = self.find_library_reference(&reference.library) else {
                 if !BUILTIN_LIBRARIES.contains(&reference.library.as_str()) {
                     tracing::warn!(file = %file.path, library = %reference.library, "failed to find library");
                 }
@@ -1423,7 +1477,7 @@ impl Project {
                 ) {
                     continue;
                 }
-                let Some(library_id) = self.find_library(&reference.library) else {
+                let Some(library_id) = self.find_library_reference(&reference.library) else {
                     continue;
                 };
                 let library = self.library(library_id);
@@ -1537,8 +1591,9 @@ fn design_units_of(design_file: &VhdlDesignFile) -> Vec<DesignUnit> {
     units
 }
 
-/// `VHDLSourceFile._find_dependencies`: `work` becomes the file's library, and configurations
-/// reference all architectures of their entity.
+/// `VHDLSourceFile._find_dependencies`: `work` becomes the file's library, `library_name`, its
+/// [scan key](LibraryName::scan_key) like the other references, and configurations reference
+/// all architectures of their entity.
 fn dependencies_of(design_file: &VhdlDesignFile, library_name: &str) -> Vec<VhdlReference> {
     let mut references: Vec<VhdlReference> = design_file
         .references

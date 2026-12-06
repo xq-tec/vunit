@@ -402,6 +402,68 @@ fn error_on_case_insensitive_library_name_conflict() {
     );
 }
 
+/// Extended library names that differ only in case are distinct in VHDL, but VUnit's dependency
+/// scan, which lowercases the VHDL text, can't tell their library clauses apart.
+#[test]
+fn error_on_extended_library_names_that_differ_in_case() {
+    let mut test = TestProject::new();
+    test.add_library(r"\Lib\");
+    let error = test
+        .project
+        .add_library(r"\lib\", VhdlStandard::Vhdl2008, None)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        LibraryError::CaseOnly {
+            name: r"\lib\".to_owned(),
+            existing: r"\Lib\".to_owned(),
+        }
+    );
+    // the basic `Lib` is another library
+    test.add_library("Lib");
+    assert_ne!(
+        test.project.find_library("lib"),
+        test.project.find_library(r"\Lib\")
+    );
+    assert_eq!(test.project.find_library(r"\lib\"), None);
+    for invalid in ["a-b", r"\lib", "work"] {
+        assert!(
+            test.project
+                .add_library(invalid, VhdlStandard::Vhdl2008, None)
+                .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+/// A library clause and a use clause, which the dependency scan reads in lowercase, find an
+/// extended library and one with a Latin-1 letter.
+#[test]
+fn finds_extended_and_latin1_libraries() {
+    for library in [r"\My Lib\", "\u{c4}Lib"] {
+        let mut test = TestProject::new();
+        test.add_library(library);
+        let package = test.add(library, "package.vhd", "package pkg is\nend package;\n");
+        test.add_library("user");
+        // the file is Latin-1, as VHDL files are
+        let code =
+            format!("library {library};\nuse {library}.PKG.all;\nentity e is\nend entity;\n");
+        let code: Vec<u8> = code
+            .chars()
+            .map(|character| u8::try_from(u32::from(character)).unwrap())
+            .collect();
+        let user = test.project.find_library("user").unwrap();
+        let module = test.project.add_source_file(
+            user,
+            Utf8Path::new("module.vhd"),
+            None,
+            ContentHash::of(&code),
+            VhdlDesignFile::parse(&code).ok().map(Arc::new),
+        );
+        test.assert_compiles(package, module);
+    }
+}
+
 #[test]
 fn error_on_adding_duplicate_library() {
     let mut test = TestProject::new();
@@ -664,7 +726,8 @@ end architecture;
 ",
     );
     test.assert_compiles(ent_a1, top1);
-    assert_eq!(test.project.file(top1).dependencies[0].library, "UPPER");
+    // references name libraries in lowercase, as the dependency scan reads them
+    assert_eq!(test.project.file(top1).dependencies[0].library, "upper");
 }
 
 #[test]

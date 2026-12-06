@@ -14,7 +14,8 @@
 //! - collecting and parsing sources: [`sources`], [`vhdl_parser`], [`vhdl_standard`],
 //!   [`verilog_parser`]
 //! - builtin libraries: [`builtins`]
-//! - project model with dependency analysis: [`project`], [`dependency_graph`]
+//! - project model with dependency analysis: [`project`], [`dependency_graph`], and the library
+//!   names: [`library_name`]
 //! - test discovery with configurations and testcase patterns: [`discovery`], [`configuration`], [`pattern`]
 //! - diagnostics: [`diagnostics`]
 //! - the digest of a failed test's output: [`digest`]
@@ -38,6 +39,7 @@ pub mod dependency_graph;
 pub mod diagnostics;
 pub mod digest;
 pub mod discovery;
+pub mod library_name;
 pub mod pattern;
 pub mod process;
 pub mod project;

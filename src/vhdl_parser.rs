@@ -234,7 +234,7 @@ pub struct ParseError(String);
 ///
 /// Persistent parse caches with another version are discarded, so increment it whenever the
 /// parser's results change.
-pub const PARSER_VERSION: u32 = 3;
+pub const PARSER_VERSION: u32 = 4;
 
 impl VhdlDesignFile {
     /// Parses the raw (Latin-1) contents of a VHDL file.
@@ -350,8 +350,9 @@ const WORD_CLASS: &str = r"0-9A-Za-z_\xAA\xB2\xB3\xB5\xB9\xBA\xBC-\xBE\xC0-\xD6\
 /// Python's `\s` for Latin-1 text, as the body of a character class.
 const SPACE_CLASS: &str = r"\t\n\x0B\x0C\r \x1C-\x1F\x85\xA0";
 
-/// A VHDL identifier: a basic identifier or an extended identifier.
-const ID_PATTERN: &str = r"[A-Za-z]\w*|\\[^\n\r\\]+\\";
+/// A VHDL identifier: a basic identifier, which starts with a Latin-1 letter, or an extended
+/// identifier, whose inner backslashes are doubled.
+const ID_PATTERN: &str = r"[A-Za-z\xC0-\xD6\xD8-\xF6\xF8-\xFF]\w*|\\(?:[^\n\r\\]|\\\\)+\\";
 
 const PACKAGE_INSTANCE_PATTERN: &str =
     r"\bpackage\s+(?P<new_name><ID>)\s+is\s+new\s+(?P<lib><ID>)\.(?P<name><ID>)";

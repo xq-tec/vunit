@@ -269,6 +269,24 @@ use lib4.pkg.all;
     );
 }
 
+/// Library names that start with a Latin-1 letter other than ASCII, and extended ones with
+/// doubled backslashes, are found, in lowercase.
+#[test]
+fn library_clauses_of_latin1_and_extended_names() {
+    let design_file =
+        VhdlDesignFile::parse(b"library \xC4Lib, \\a\\\\b\\;\nuse \\My Lib\\.pkg.all;\n").unwrap();
+    assert_eq!(design_file.library_clauses, ["\u{e4}lib", r"\a\\b\"]);
+    assert_eq!(
+        design_file.references,
+        [VhdlReference::new(
+            ReferenceType::Package,
+            r"\my lib\",
+            "pkg",
+            Some("all")
+        )]
+    );
+}
+
 #[test]
 fn references_are_lowercase() {
     let design_file = parse("use Lib.Pkg.All;");

@@ -117,6 +117,7 @@ use crate::builtins;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::LineIndex;
 use crate::diagnostics::Severity;
+use crate::library_name;
 use crate::project::LibraryNames;
 use crate::simulator::CheckRunOptions;
 use crate::simulator::RunOptions;
@@ -1181,12 +1182,18 @@ impl Parser<'_> {
         let had_names = !listed.is_empty();
         let what = format!("'{SV_LIBRARIES}' in [libraries.{library}.options]");
         let mut valid: Vec<String> = Vec::new();
+        // library names compare by their keys
+        let key = |name: &str| {
+            library_name::parse(name)
+                .ok()
+                .map(|name| name.key().to_owned())
+        };
         for (name, span) in listed {
-            let message = if name.eq_ignore_ascii_case(library) {
+            let message = if key(&name).is_some() && key(&name) == key(library) {
                 format!("library '{library}' itself in {what}, which it searches first anyway")
             } else if !(names.contains(&name) || name.eq_ignore_ascii_case(builtins::VUNIT_LIB)) {
                 format!("unknown library '{name}' in {what}")
-            } else if valid.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+            } else if valid.iter().any(|known| key(known) == key(&name)) {
                 format!("library '{name}' is listed twice in {what}")
             } else {
                 valid.push(name);
@@ -2421,10 +2428,16 @@ files = []
 files = []
 [libraries.lib]
 files = []
+[libraries.a-b]
+files = []
+[libraries.'\My Lib\']
+files = []
+[libraries.'\my lib\']
+files = []
 ",
         );
         let spec = config.spec.unwrap();
-        assert_eq!(library_names(&spec), ["Lib"]);
+        assert_eq!(library_names(&spec), ["Lib", r"\My Lib\"]);
         let errors: Vec<_> = config
             .diagnostics
             .iter()
@@ -2434,10 +2447,24 @@ files = []
             errors,
             [
                 (Severity::Error, Position::new(2, 12)),
-                (Severity::Error, Position::new(6, 12))
+                (Severity::Error, Position::new(6, 12)),
+                (Severity::Error, Position::new(8, 12)),
+                (Severity::Error, Position::new(12, 12)),
             ]
         );
         assert!(config.diagnostics[1].message.contains("'Lib'"));
+        assert!(
+            config.diagnostics[2]
+                .message
+                .contains("neither a basic nor an extended identifier"),
+            "{}",
+            config.diagnostics[2].message
+        );
+        assert!(
+            config.diagnostics[3].message.contains("only in case"),
+            "{}",
+            config.diagnostics[3].message
+        );
     }
 
     #[test]
