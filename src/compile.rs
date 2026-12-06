@@ -17,12 +17,17 @@
 //!   simulator identity and the keys of its direct dependencies. A file is compiled if its
 //!   stored key differs, its library archive is missing, or one of its dependencies is compiled.
 //!   A change anywhere upstream changes the keys of all dependents. Compiling a file removes the
-//!   stored keys of dependents outside the compile set: risim analyses a dependent in another
-//!   file again when it loads the archive, and drops it if that fails (it is obsolete, LRM 13.5),
-//!   or at the next load of its library if it is in another one. A file whose design unit
-//!   `risim analyze` reports as obsolete loses its stored key too, unless a later batch compiles
-//!   it, also when the dependency graph doesn't know the dependency; the report itself is
-//!   dropped, because it is about another file.
+//!   stored keys of dependents outside the compile set: `risim analyze` makes the design units of
+//!   a dependent in another file of the library obsolete (LRM 13.5) and reports them, and those
+//!   of a dependent in another library are dropped at the next load of the library. A file whose
+//!   design unit `risim analyze` reports as obsolete loses its stored key too, unless a later
+//!   batch compiles it, also when the dependency graph doesn't know the dependency; the report
+//!   itself is dropped, because it is about another file.
+//! - **Pruning:** every compile passes `--prune`, so a file removes the design units that it no
+//!   longer defines. `risim analyze` keeps the design units of a file that no call names, also of
+//!   a deleted one, so a compile first prunes the compiled files that were deleted and left the
+//!   project, in one `--prune` call per library ([`prune_deleted_files`]); a file that left the
+//!   project but still exists keeps its design units.
 //! - **Groups:** the SystemVerilog and Verilog files of a library with
 //!   `compilation-unit = "library"` are one compilation unit, which `risim analyze` needs whole
 //!   in every call. They are one compile item ([`PlannedFile::group`]): one node in the compile
@@ -866,6 +871,7 @@ pub async fn compile(
             "failed to delete the libraries of the previous simulator: {error}"
         )));
     }
+    let prune_diagnostics = prune_deleted_files(input, state, context).await;
     let plan = CompilePlan::new(input, state);
     if plan.compile_count() > 0 {
         // Marks the libraries as changing, so that a crash before the end discards them.
@@ -884,7 +890,146 @@ pub async fn compile(
         report.status = CompileStatus::Failed;
         report.project_diagnostics.extend(setup_errors);
     }
+    report.project_diagnostics.extend(prune_diagnostics);
     report
+}
+
+/// Removes the design units of the deleted files that left the project from their library
+/// archives, and returns the errors of doing so, which are project diagnostics.
+///
+/// `risim analyze` keeps the design units of a file that no call names, also of a deleted one,
+/// until `--prune` names it. So the state keys that [`prune_state`] would drop and whose path no
+/// longer exists are pruned: per library, by the prefix of the key, longest first, one
+/// `risim analyze --prune` with the library's options and the deleted paths, without
+/// `FileStarted` events. A file that left the project but still exists keeps its design units.
+/// Libraries with an external path or without an archive are skipped, and so are the
+/// SystemVerilog and Verilog files of `compilation-unit = "library"` libraries, whose group
+/// compiles again anyway. A file that an `obsolete-design-unit` report locates loses its state
+/// key, so that the plan compiles it again.
+async fn prune_deleted_files(
+    input: &PlanInput<'_>,
+    state: &mut CompileState,
+    context: &CompileContext,
+) -> Vec<Diagnostic> {
+    let project = input.project;
+    let layout = input.layout;
+    let keys: FxHashSet<FileKey> = project
+        .files()
+        .map(|(id, file)| file_key(project, id, &file.path))
+        .collect();
+    // the key prefix of each library, longest first
+    let mut prefixes: Vec<(String, LibraryId)> = project
+        .libraries()
+        .map(|(id, library)| {
+            let prefix = FileKey::new(&library.name, Utf8Path::new(""));
+            (prefix.as_str().to_owned(), id)
+        })
+        .collect();
+    prefixes.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+    let mut deleted: BTreeMap<LibraryId, Vec<Utf8PathBuf>> = BTreeMap::new();
+    for key in state.files.keys().filter(|key| !keys.contains(key)) {
+        let Some((path, library)) = prefixes.iter().find_map(|(prefix, library)| {
+            Some((Utf8Path::new(key.as_str().strip_prefix(prefix)?), *library))
+        }) else {
+            continue;
+        };
+        let entry = project.library(library);
+        let library_mode = entry.options.compilation_unit == Some(CompilationUnit::Library);
+        let grouped = library_mode && FileKind::from_path(path).is_some_and(FileKind::is_sv);
+        if path.exists()
+            || grouped
+            || entry.is_external()
+            || !layout.library_archive(&entry.name).is_file()
+        {
+            continue;
+        }
+        deleted.entry(library).or_default().push(path.to_owned());
+    }
+    let mut diagnostics = Vec::new();
+    for (library, paths) in deleted {
+        diagnostics.extend(prune_library(input, state, context, library, &paths).await);
+    }
+    diagnostics
+}
+
+/// Runs `risim analyze --prune` with the deleted files `paths` of `library`, removes the state
+/// keys of the files that its `obsolete-design-unit` reports locate, and returns its errors,
+/// except the `io` error of a deleted file that the archive doesn't know, which has nothing to
+/// prune.
+async fn prune_library(
+    input: &PlanInput<'_>,
+    state: &mut CompileState,
+    context: &CompileContext,
+    library: LibraryId,
+    paths: &[Utf8PathBuf],
+) -> Vec<Diagnostic> {
+    let project = input.project;
+    let layout = input.layout;
+    let name = &project.library(library).name;
+    // a library of `--sv-library` without an archive would be an error
+    let analyze_args = project.analyze_args_searching(library, |dependency| {
+        let dependency = project.library(dependency);
+        dependency.is_external() || layout.library_archive(&dependency.name).is_file()
+    });
+    let library_dirs = library_dirs(project, layout);
+    let files: Vec<&Utf8Path> = paths.iter().map(Utf8PathBuf::as_path).collect();
+    let command = match input.simulator.compile_command(&CompileArgs {
+        library: name,
+        library_dir: &layout.library_dir(name),
+        vhdl_standard: None,
+        library_dirs: &library_dirs,
+        analyze_args: &analyze_args,
+        files: &files,
+    }) {
+        Ok(command) => command,
+        Err(error) => return vec![Diagnostic::error(error.to_string())],
+    };
+    if context.cancel.is_cancelled() {
+        return Vec::new();
+    }
+    let _permit = tokio::select! {
+        permit = context.limit.acquire() => match permit {
+            Ok(permit) => permit,
+            Err(_closed) => return Vec::new(),
+        },
+        () = context.cancel.cancelled() => return Vec::new(),
+    };
+    let root = &context.workspace_root;
+    let mut obsolete = Vec::new();
+    let mut diagnostics = Vec::new();
+    let output_file = layout.compile_output_file(name, &paths[0]);
+    let result = process::run_piped(&command, root, &output_file, &context.cancel, |line| {
+        let ReportLine::Diagnostic(report) = ReportLine::parse(line) else {
+            return;
+        };
+        let path = report
+            .location
+            .as_ref()
+            .and_then(|location| location.path(root));
+        if report.code.as_deref() == Some(OBSOLETE_DESIGN_UNIT)
+            && let Some(path) = path
+        {
+            obsolete.push(FileKey::new(name, &path));
+        } else if report.code.as_deref() == Some(IO) {
+            // a deleted file that the archive doesn't know, such as one without design units,
+            // has nothing to prune
+        } else if report.severity == Severity::Error {
+            diagnostics.push(Diagnostic::error(format!(
+                "pruning the deleted files of library {name}: {}",
+                report.message
+            )));
+        }
+    })
+    .await;
+    if let Err(error) = result {
+        diagnostics.push(Diagnostic::error(format!(
+            "failed to run risim analyze to prune the deleted files of library {name}: {error}"
+        )));
+    }
+    for key in obsolete {
+        state.files.remove(&key);
+    }
+    diagnostics
 }
 
 /// Removes the state of files that aren't part of the project anymore.
@@ -1170,8 +1315,12 @@ async fn run_unit(shared: &Shared, unit: usize, mut bad: FxHashSet<usize>) -> Un
 /// call made obsolete.
 const OBSOLETE_DESIGN_UNIT: &str = "obsolete-design-unit";
 
+/// The code of the error of `risim analyze` about a named file that it can't read; with
+/// `--prune`, a deleted file that the library doesn't know.
+const IO: &str = "io";
+
 /// The code of the warning of `risim analyze` that a call changed the SystemVerilog options of
-/// a library with SystemVerilog sources of other files, which it analyzes again.
+/// a library with SystemVerilog sources of other files, whose design units become obsolete.
 ///
 /// A compile always passes the library's full options, and its compile keys recompile the
 /// files whose options changed, so the warning tells the user nothing.

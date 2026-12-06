@@ -188,6 +188,7 @@ fn compile_trials() -> Vec<Trial> {
             "obsolete_reports_recompile_their_files",
             obsolete_reports_recompile_their_files,
         ),
+        trial("deleted_files_are_pruned", deleted_files_are_pruned),
         trial(
             "crash_fails_the_files_without_errors",
             crash_fails_the_files_without_errors,
@@ -903,6 +904,45 @@ package pkg is end package;
     );
     assert!(!state.files.contains_key(&unused));
     assert_eq!(state.files.len(), 3);
+}
+
+/// A compiled file that was deleted is pruned from its library archive before the plan, with
+/// `--prune` and its path, while a file that left the project but still exists isn't; the state
+/// keeps neither.
+async fn deleted_files_are_pruned() {
+    let mut workspace = Workspace::new().await;
+    workspace.standard_project();
+    workspace.write("other/kept.vhd", "package kept is end package;\n");
+    let mut state = CompileState::default();
+    workspace.compile(&mut state).await;
+    let stored = state.files.values().next().expect("a stored file").clone();
+    // `unused.vhd` and `kept.vhd` were compiled by an earlier compile set, or project
+    let unused_path = workspace.root.join("src/unused.vhd");
+    let kept_path = workspace.root.join("other/kept.vhd");
+    let unused = FileKey::new("lib", &unused_path);
+    let kept = FileKey::new("lib", &kept_path);
+    state.files.insert(unused.clone(), stored.clone());
+    state.files.insert(kept.clone(), stored);
+    fs::remove_file(&unused_path).expect("a removable file");
+    workspace.take_args();
+
+    let compiled = workspace.compile(&mut state).await;
+    assert_eq!(compiled.report.status, CompileStatus::Succeeded);
+    let args = workspace.take_args();
+    assert_eq!(args.len(), 1, "{args:?}");
+    let (work, args) = &args[0];
+    assert_eq!(work, "lib");
+    assert!(args.iter().any(|arg| arg == "--prune"), "{args:?}");
+    assert!(
+        args.iter().any(|arg| *arg == unused_path.as_str()),
+        "{args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| *arg == kept_path.as_str()),
+        "{args:?}"
+    );
+    assert!(!state.files.contains_key(&unused));
+    assert!(!state.files.contains_key(&kept));
 }
 
 /// A batch whose process ends with another status than that of reported errors, such as a crash,
@@ -2753,4 +2793,22 @@ async fn real_risim_compiles_uart() {
         restored.with_status(FileStatus::Compiled),
         ["uart_tx.vhd", "tb_uart_tx.vhd"]
     );
+
+    // a deleted file that the archive doesn't know, such as one whose design units another file
+    // replaced, is pruned without an error
+    let unknown = workspace.root.join("uart/unknown.vhd");
+    let unknown_key = FileKey::new("uart_lib", &unknown);
+    let stored = state.files.values().next().expect("a stored file").clone();
+    state.files.insert(unknown_key.clone(), stored);
+    let pruned = workspace.compile(&mut state).await;
+    assert_eq!(pruned.report.status, CompileStatus::Succeeded);
+    let project: Vec<String> = pruned
+        .report
+        .project_diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(project, Vec::<String>::new());
+    assert_eq!(pruned.with_status(FileStatus::Compiled), Vec::<&str>::new());
+    assert!(!state.files.contains_key(&unknown_key));
 }

@@ -331,6 +331,11 @@ impl Simulator {
     /// The command line of the analyzer analysing files into one library, which prints the
     /// reports as JSON lines.
     ///
+    /// It passes `--prune`, so that a file removes the design units that it no longer defines,
+    /// and a file that doesn't exist all of them. `--prune` isn't one of
+    /// [`Project::analyze_args`](crate::project::Project::analyze_args), so compile keys and the
+    /// language server don't see it.
+    ///
     /// # Errors
     ///
     /// Fails if the standard of the VHDL files isn't supported.
@@ -348,6 +353,7 @@ impl Simulator {
             command.extend(["-L".to_owned(), dir.to_string()]);
         }
         command.push("--message-format=json".to_owned());
+        command.push("--prune".to_owned());
         command.extend(args.analyze_args.iter().cloned());
         command.extend(args.files.iter().map(ToString::to_string));
         Ok(command)
@@ -576,6 +582,7 @@ mod tests {
                 "-L",
                 "/out/libraries/lib",
                 "--message-format=json",
+                "--prune",
                 "--relaxed",
                 "/src/a.vhd",
                 "/src/b.vhd",
