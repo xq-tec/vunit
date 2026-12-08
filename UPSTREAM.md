@@ -17,11 +17,18 @@ The fork embeds OSVVM in its builtins (`build.rs`, `builtins.rs`), so it keeps t
 The selection of the OSVVM files in `builtins.rs` ports `_add_osvvm` of `vunit/builtins.py` as it was before `b8da9ecf`.
 
 The fork also fixes seven testcases of `vunit/vhdl/verification_components/test` (`tb_axi_read_slave.vhd`, `tb_axi_write_slave.vhd`, `tb_axi_stream_protocol_checker.vhd`). Each called `check_only_log` in the same delta cycle in which a process of the verification component logs the expected item to the mocked logger, so it passed only when the simulator resumed that process first (§ 14.7.5.3 leaves the order open). They now wait one delta cycle for the item first (`wait until mock_queue_length > 0 for 0 ns;`), like their sibling testcases, and still fail when nothing is logged. Keep these fixes on later syncs until upstream has them.
+It also declares the function `to_sl` of `tb_axi_stream.vhd` impure: it calls `check_failed`, which calls impure functions, so as a pure function it would be their parent (§ 4.3).
+Keep this fix on later syncs until upstream has it.
+
+The fork moves the display handler of `vunit/vhdl/logging/src/log_handler_pkg-body.vhd` (its comment, the constant `p_display_handler`, and the function `display_handler`) after the body of `set_format`.
+The constant's initial value calls `new_log_handler`, which calls `set_format`, whose body follows the constant upstream: a call of a subprogram before its body is elaborated (§ 14.4.2.1), which riSim rejects without `--relaxed`.
+`set_format` reads only constants declared before it, so the move changes no value.
+Keep the move on later syncs until upstream has it.
 
 ## Sync procedure
 
 1. Merge upstream `master` into the fork.
-2. Keep `vunit/vhdl/**` and `vunit/verilog/**` from upstream, including their unused `run.py` and `tools/*.py` files, except for the testbench fixes and the OSVVM submodule above.
+2. Keep `vunit/vhdl/**` and `vunit/verilog/**` from upstream, including their unused `run.py` and `tools/*.py` files, except for the testbench fixes, the order of `log_handler_pkg-body.vhd`, and the OSVVM submodule above.
 3. Resolve conflicts on deleted files (the Python package outside `vunit/vhdl` and `vunit/verilog`, the Python tests, `docs/`, `examples/`, `tools/`, `setup.py`, `pyproject.toml` and the Python workflows) by keeping the deletion. Keep this fork's `README.md`, `.gitignore` and `.github/workflows/ci.yml`.
    Files that upstream adds outside `vunit/vhdl` and `vunit/verilog` don't conflict, or are moved by git's directory rename detection (for example from `tests/unit/` to the root), so delete them too, wherever they land.
    Keep the OSVVM submodule, `.gitmodules`, and the OSVVM paragraph of `LICENSE.rst` (see above).

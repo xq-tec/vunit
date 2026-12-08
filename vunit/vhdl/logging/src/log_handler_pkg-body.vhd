@@ -83,20 +83,6 @@ package body log_handler_pkg is
     return new_log_handler(id_number, file_name, format, use_color, log_time_unit, n_log_time_decimals);
   end;
 
-  -- Display handler; Write to stdout
-  constant p_display_handler : log_handler_t := new_log_handler(display_handler_id_number,
-                                                                stdout_file_name,
-                                                                format => verbose,
-                                                                use_color => true,
-                                                                log_time_unit => native_time_unit,
-                                                                n_log_time_decimals => 0
-                                                              );
-
-  impure function display_handler return log_handler_t is
-  begin
-    return p_display_handler;
-  end function;
-
   impure function get_id_number(log_handler : log_handler_t) return natural is
   begin
     return get(log_handler.p_data, id_number_idx);
@@ -154,6 +140,20 @@ package body log_handler_pkg is
     end if;
     set(log_handler.p_data, n_log_time_decimals_idx, n_log_time_decimals);
   end;
+
+  -- Display handler; Write to stdout
+  constant p_display_handler : log_handler_t := new_log_handler(display_handler_id_number,
+                                                                stdout_file_name,
+                                                                format => verbose,
+                                                                use_color => true,
+                                                                log_time_unit => native_time_unit,
+                                                                n_log_time_decimals => 0
+                                                              );
+
+  impure function display_handler return log_handler_t is
+  begin
+    return p_display_handler;
+  end function;
 
   procedure get_format(constant log_handler : in log_handler_t;
                        variable format : out log_format_t;

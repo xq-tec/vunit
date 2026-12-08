@@ -156,7 +156,7 @@ begin
       check(is_already_handled(msg_type));
     end;
 
-    function to_sl(policy : inactive_bus_policy_t) return std_logic is
+    impure function to_sl(policy : inactive_bus_policy_t) return std_logic is
     begin
       if policy = '0' then
         return '0';
