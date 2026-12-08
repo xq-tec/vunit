@@ -26,7 +26,7 @@
 //! - **Pruning:** every compile passes `--prune`, so a file removes the design units that it no
 //!   longer defines. `risim analyze` keeps the design units of a file that no call names, also of
 //!   a deleted one, so a compile first prunes the compiled files that were deleted and left the
-//!   project, in one `--prune` call per library ([`prune_deleted_files`]); a file that left the
+//!   project, in one `--prune` call per library (`prune_deleted_files`); a file that left the
 //!   project but still exists keeps its design units.
 //! - **Groups:** the SystemVerilog and Verilog files of a library with
 //!   `compilation-unit = "library"` are one compilation unit, which `risim analyze` needs whole
