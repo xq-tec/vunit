@@ -183,7 +183,7 @@ impl ConfigurationSet {
     }
 
     /// The configurations to run: the default configuration is dropped if there are others.
-    pub fn to_run(&self) -> &[Configuration] {
+    pub const fn to_run(&self) -> &[Configuration] {
         match self.configurations.as_slice() {
             [default] => std::slice::from_ref(default),
             [_, named @ ..] => named,

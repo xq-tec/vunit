@@ -150,6 +150,7 @@ pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 
 # These lints don't always make the code clearer, and sometimes even make it worse
+assert_is_empty = "allow"
 bool_to_int_with_if = "allow"
 checked_conversions = "allow"
 enum_glob_use = "allow"

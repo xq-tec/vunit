@@ -863,7 +863,7 @@ fn parse_interface_element(
     })
 }
 
-fn is_mode(code: &[u8]) -> bool {
+const fn is_mode(code: &[u8]) -> bool {
     matches!(code, b"in" | b"out" | b"inout" | b"buffer" | b"linkage")
 }
 
