@@ -1936,3 +1936,302 @@ fn analyze_args_of_a_library_without_sv_files_have_no_sv_keys() {
     );
     assert_eq!(args("vunit_lib"), [] as [&str; 0]);
 }
+
+/// An entity aspect without an entity of its name names a module of its library through the
+/// module's view, an analysis dependency: of the exact spelling, else the only one that matches
+/// in case; an extended identifier only exactly (`doc/mixed_language.md` MX3.6).
+#[test]
+fn an_entity_aspect_of_a_module_is_an_analysis_dependency() {
+    let mut test = TestProject::new();
+    test.add_library("rtl");
+    test.add_library("top");
+    let exact = test.add_sv("rtl", "exact.sv", "module Counter;\nendmodule\n");
+    let exact_lower = test.add_sv("rtl", "exact_lower.sv", "module counter;\nendmodule\n");
+    let folded = test.add_sv("rtl", "folded.sv", "module FIFO;\nendmodule\n");
+    let extended = test.add_sv("rtl", "extended.sv", "module Mixed;\nendmodule\n");
+    let direct = test.add(
+        "top",
+        "direct.vhd",
+        "library rtl;\nentity direct is end;\narchitecture a of direct is\nbegin\n  u1 : entity \
+         rtl.Counter;\n  u2 : entity rtl.fifo port map (a => b);\n  u3 : entity rtl.\\Mixed\\;\n  \
+         u4 : entity rtl.\\mixed\\;\nend;",
+    );
+    let binding = test.add(
+        "top",
+        "binding.vhd",
+        "library rtl;\nentity binding is end;\narchitecture a of binding is\n  component c is end \
+         component;\n  for u : c use entity rtl.counter;\nbegin\n  u : c port map (a => b);\nend;",
+    );
+    test.project.finish();
+    test.assert_compiles(exact, direct);
+    test.assert_not_compiles(exact_lower, direct);
+    test.assert_compiles(folded, direct);
+    test.assert_compiles(extended, direct);
+    test.assert_compiles(exact_lower, binding);
+    test.assert_not_compiles(exact, binding);
+}
+
+/// An entity of the name wins over a module (`doc/mixed_language.md` MX3.3, MX3.6), and several
+/// modules that match only in case are all dependencies, of which analysis reports the
+/// ambiguity.
+#[test]
+fn an_entity_suppresses_the_module_and_ambiguous_modules_are_all_dependencies() {
+    let mut test = TestProject::new();
+    test.add_library("lib");
+    let entity = test.add("lib", "counter.vhd", "entity counter is end;");
+    let module = test.add_sv("lib", "counter.sv", "module Counter;\nendmodule\n");
+    let upper = test.add_sv("lib", "fifo_upper.sv", "module FIFO;\nendmodule\n");
+    let mixed = test.add_sv("lib", "fifo_mixed.sv", "module Fifo;\nendmodule\n");
+    let user = test.add(
+        "lib",
+        "user.vhd",
+        "entity user is end;\narchitecture a of user is\nbegin\n  u1 : entity work.Counter;\n  \
+         u2 : entity work.fifo;\nend;",
+    );
+    test.project.finish();
+    test.assert_compiles(entity, user);
+    test.assert_not_compiles(module, user);
+    test.assert_compiles(upper, user);
+    test.assert_compiles(mixed, user);
+}
+
+/// A use clause or a selected name without a VHDL design unit of its name names an SV package
+/// of its library through the package's view (`doc/mixed_language.md` MX10.1); a selected name
+/// that names nothing is no dependency.
+#[test]
+fn use_clauses_and_selected_names_of_sv_packages_are_analysis_dependencies() {
+    let mut test = TestProject::new();
+    test.add_library("pkgs");
+    test.add_library("top");
+    let types = test.add_sv("pkgs", "types.sv", "package Types_Pkg;\nendpackage\n");
+    let config = test.add_sv("pkgs", "config.sv", "package config_pkg;\nendpackage\n");
+    let vhdl = test.add("pkgs", "vhdl.vhd", "package util is end;");
+    let shadowed = test.add_sv("pkgs", "util.sv", "package util;\nendpackage\n");
+    let user = test.add(
+        "top",
+        "user.vhd",
+        "library pkgs;\nuse pkgs.types_pkg.all;\nuse pkgs.util.all;\nentity user is\n  generic \
+         (n : natural := pkgs.Config_Pkg.DEPTH + rec.field.x + pkgs.nothing.x);\nend;",
+    );
+    test.project.finish();
+    test.assert_compiles(types, user);
+    test.assert_compiles(config, user);
+    test.assert_compiles(vhdl, user);
+    test.assert_not_compiles(shadowed, user);
+    // A selected name doesn't make its library visible to a component.
+    let file = test.project.file(user);
+    let references = test.project.context_references(user, file);
+    assert_eq!(
+        test.project
+            .visible_libraries(file.library, &references)
+            .len(),
+        2
+    );
+}
+
+/// `import p::*` without an SV package `p` in the search names the VHDL package declared with
+/// exactly that spelling, as an analysis dependency, and its body as an implementation
+/// dependency; an SV package of the name in any library of the search wins
+/// (`doc/mixed_language.md` MX10.3).
+#[test]
+fn an_import_of_a_vhdl_package_by_its_declared_spelling() {
+    let mut test = TestProject::new();
+    test.add_library("vhd");
+    test.add_library("rtl");
+    let package = test.add("vhd", "cfg.vhd", "package Cfg_Pkg is end;");
+    let body = test.add("vhd", "cfg_body.vhd", "package body cfg_pkg is end;");
+    let extended = test.add("vhd", "ext.vhd", "package \\Ext Pkg\\ is end;");
+    let shadowed = test.add("vhd", "types.vhd", "package types is end;");
+    let types = test.add_sv("rtl", "types.sv", "package types;\nendpackage\n");
+    let user = test.add_sv(
+        "rtl",
+        "user.sv",
+        "module user;\n  import Cfg_Pkg::*;\n  import types::*;\nendmodule\n",
+    );
+    let folded = test.add_sv(
+        "rtl",
+        "folded.sv",
+        "module folded;\n  import cfg_pkg::*;\nendmodule\n",
+    );
+    test.project.finish();
+    assert_eq!(test.sv_dependencies("rtl"), ["vhd"]);
+    test.assert_compiles(package, user);
+    test.assert_not_compiles(body, user);
+    assert!(test.depends_on(user, body, true));
+    test.assert_compiles(types, user);
+    test.assert_not_compiles(shadowed, user);
+    test.assert_not_compiles(package, folded);
+    // An extended identifier is spelled without its backslashes.
+    let library = test.library("vhd");
+    let spelled = |name: &str| library.vhdl_package_by_spelling(name).map(|(_, file)| file);
+    assert_eq!(spelled("Ext Pkg"), Some(extended));
+    assert_eq!(spelled("ext pkg"), None);
+    assert_eq!(spelled("Cfg_Pkg"), Some(package));
+    assert_eq!(test.project.diagnostics(), []);
+}
+
+/// The VHDL packages of the library itself add no library to the derived SystemVerilog
+/// dependencies.
+#[test]
+fn an_import_of_an_own_vhdl_package_adds_no_library() {
+    let mut test = TestProject::new();
+    test.add_library("other");
+    test.add_library("rtl");
+    test.add("other", "p_other.vhd", "package p is end;");
+    let own = test.add("rtl", "p.vhd", "package p is end;");
+    let user = test.add_sv(
+        "rtl",
+        "user.sv",
+        "module user;\n  import p::*;\nendmodule\n",
+    );
+    test.project.finish();
+    assert_eq!(test.sv_dependencies("rtl"), [] as [&str; 0]);
+    test.assert_compiles(own, user);
+}
+
+/// A component matches the modules that its declaration's spelling matches (MX3.2) in the
+/// libraries of `use L.all`, in their order, and then in the library of the declaration:
+/// the exact spelling in any of them first, else the only fold of the first library that has
+/// any, else all folds of that library (`doc/mixed_language.md` MX3.1, MX3.2).
+#[test]
+fn components_match_modules_by_the_spelling_of_their_declaration() {
+    let mut test = TestProject::new();
+    test.add_library("ip");
+    test.add_library("top");
+    let ip_upper = test.add_sv("ip", "ip_upper.sv", "module COUNTER;\nendmodule\n");
+    let own_exact = test.add_sv("top", "own_exact.sv", "module Counter;\nendmodule\n");
+    let ip_fifo = test.add_sv("ip", "ip_fifo.sv", "module FIFO;\nendmodule\n");
+    let own_fifo = test.add_sv("top", "own_fifo.sv", "module Fifo;\nendmodule\n");
+    let own_leaf_a = test.add_sv("top", "leaf_a.sv", "module LEAF;\nendmodule\n");
+    let own_leaf_b = test.add_sv("top", "leaf_b.sv", "module Leaf;\nendmodule\n");
+    test.add(
+        "top",
+        "comps.vhd",
+        "package comps is\n  component Counter is end component;\nend package;",
+    );
+    let user = test.add(
+        "top",
+        "user.vhd",
+        "library ip;\nuse ip.all;\nuse work.comps.all;\nentity user is end;\narchitecture a \
+         of user is\n  component fifo is end component;\n  component leaf is end \
+         component;\nbegin\n  u1 : counter port map (a => b);\n  u2 : fifo port map (a => b);\n  \
+         u3 : leaf port map (a => b);\nend;",
+    );
+    test.project.finish();
+    // `Counter` exactly, in the library of its declaration after `ip`.
+    assert!(test.depends_on(user, own_exact, true));
+    assert!(!test.depends_on(user, ip_upper, true));
+    // `fifo` only in case: the only fold of `ip`, the first library.
+    assert!(test.depends_on(user, ip_fifo, true));
+    assert!(!test.depends_on(user, own_fifo, true));
+    // `leaf` only in case, twice in `top`.
+    assert!(test.depends_on(user, own_leaf_a, true));
+    assert!(test.depends_on(user, own_leaf_b, true));
+    assert!(!test.depends_on(user, own_exact, false));
+}
+
+/// A component that an entity binds to has no module dependency (MX3.3).
+#[test]
+fn a_component_bound_to_an_entity_has_no_module_dependency() {
+    let mut test = TestProject::new();
+    test.add_library("lib");
+    let entity = test.add("lib", "counter.vhd", "entity counter is end;");
+    let module = test.add_sv("lib", "counter.sv", "module counter;\nendmodule\n");
+    let user = test.add(
+        "lib",
+        "user.vhd",
+        "entity user is end;\narchitecture a of user is\n  component counter is end \
+         component;\nbegin\n  u : counter port map (a => b);\nend;",
+    );
+    test.project.finish();
+    assert!(test.depends_on(user, entity, true));
+    assert!(!test.depends_on(user, module, true));
+}
+
+/// A VHDL file that names an SV unit of another library through its view, and an SV import of
+/// a VHDL package of that file's library, form a cycle of libraries, an error that names the
+/// edges.
+#[test]
+fn a_cycle_through_a_view_is_an_error() {
+    let mut test = TestProject::new();
+    test.add_library("a");
+    test.add_library("b");
+    test.add("a", "cfg.vhd", "package cfg is end;");
+    test.add(
+        "a",
+        "user.vhd",
+        "library b;\nuse b.Types_Pkg.all;\nentity user is end;",
+    );
+    test.add_sv(
+        "b",
+        "types.sv",
+        "package Types_Pkg;\nendpackage\nmodule m;\n  import cfg::*;\nendmodule\n",
+    );
+    test.project.finish();
+    assert_eq!(test.sv_dependencies("b"), ["a"]);
+    assert_eq!(
+        test.project.sv_library_cycle_errors(),
+        [Diagnostic::error(
+            "Libraries depend on each other in a cycle, which can't be compiled: a -> b -> a; \
+             library 'a' depends on 'b': user.vhd uses package 'Types_Pkg' of 'b'; \
+             library 'b' depends on 'a': types.sv imports package 'cfg' of 'a'; an explicit \
+             'sv-libraries' list in [libraries.NAME.options] breaks the cycle"
+        )
+        .in_file("user.vhd")]
+    );
+}
+
+/// VHDL files of two libraries that name SystemVerilog packages of each other form a cycle,
+/// which an `sv-libraries` list can't break, so the error doesn't suggest one.
+#[test]
+fn a_cycle_of_vhdl_references_suggests_no_list() {
+    let mut test = TestProject::new();
+    test.add_library("a");
+    test.add_library("b");
+    test.add_sv("a", "pa.sv", "package pa;\nendpackage\n");
+    test.add_sv("b", "pb.sv", "package pb;\nendpackage\n");
+    test.add(
+        "a",
+        "ua.vhd",
+        "library b;\nuse b.pb.all;\nentity ua is end;",
+    );
+    test.add(
+        "b",
+        "ub.vhd",
+        "library a;\nuse a.pa.all;\nentity ub is end;",
+    );
+    test.project.finish();
+    assert_eq!(
+        test.project.sv_library_cycle_errors(),
+        [Diagnostic::error(
+            "Libraries depend on each other in a cycle, which can't be compiled: a -> b -> a; \
+             library 'a' depends on 'b': ua.vhd uses package 'pb' of 'b'; library 'b' depends on \
+             'a': ub.vhd uses package 'pa' of 'a'"
+        )
+        .in_file("ua.vhd")]
+    );
+}
+
+/// A selected name `lib.pkg.x` of a VHDL package outside a use clause is an analysis dependency
+/// on the package, and its body an implementation dependency, as for a use clause (IEEE
+/// 1076-2008 13.5 a).
+#[test]
+fn a_selected_name_of_a_vhdl_package_is_a_dependency() {
+    let mut test = TestProject::new();
+    test.add_library("lib");
+    let package = test.add(
+        "lib",
+        "p.vhd",
+        "package p is\n  constant w : natural := 8;\nend;",
+    );
+    let body = test.add("lib", "p_body.vhd", "package body p is end;");
+    let user = test.add(
+        "lib",
+        "user.vhd",
+        "entity user is\n  generic (n : natural := work.p.w);\nend;",
+    );
+    test.project.finish();
+    test.assert_compiles(package, user);
+    test.assert_not_compiles(body, user);
+    assert!(test.depends_on(user, body, true));
+}

@@ -17,6 +17,7 @@ mod artificial;
 mod component_binding;
 mod dependencies;
 mod harness;
+mod mixed_views;
 #[path = "../common/trial.rs"]
 mod trial;
 mod vhdl_libraries;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
         trials("artificial_vhdl", artificial::artificial),
         trials("artificial_verilog", artificial::artificial_verilog),
         trials("component_binding", component_binding::component_binding),
+        trials("mixed_views", mixed_views::mixed_views),
         trials(
             "package_body_dependencies",
             dependencies::package_body_dependencies,

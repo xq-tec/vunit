@@ -986,3 +986,132 @@ fn failure_output_is_capped() {
         Some("… (see /out/a.txt for the full output)")
     );
 }
+
+/// A VHDL file that names a module through its view depends on the module's file, so that a
+/// change of the module's body, which hydrolyze keeps the user analyzed for, still compiles the
+/// user again here.
+#[test]
+fn compile_keys_follow_a_module_through_its_view() {
+    let build = |fixture: &mut Fixture, body: &str| -> FileId {
+        fixture.library("lib");
+        let counter = fixture.temp.root.join("counter.sv");
+        add_sv(
+            &mut fixture.project,
+            "lib",
+            &counter,
+            &format!("module Counter;\n{body}endmodule\n"),
+        );
+        let tb = fixture.add(
+            "lib",
+            "tb.vhd",
+            "entity tb_x is generic (runner_cfg : string); end entity;\n\
+             architecture tb of tb_x is begin\n  dut: entity work.counter;\nend architecture;",
+        );
+        fixture.project.finish();
+        tb
+    };
+    let mut fixture = Fixture::new();
+    let tb = build(&mut fixture, "");
+    let plan = fixture.plan(&[tb], &CompileState::default());
+    assert_eq!(plan.errors, []);
+    assert_eq!(names(&plan), ["counter.sv", "tb.vhd"]);
+    assert_eq!(plan.files()[1].dependencies, [0]);
+    let state = compiled_state(&plan);
+    assert_eq!(fixture.plan(&[tb], &state).compile_count(), 0);
+
+    let mut changed = Fixture {
+        project: Project::new(),
+        ..fixture
+    };
+    let changed_tb = build(&mut changed, "  logic x;\n");
+    let changed_plan = changed.plan(&[changed_tb], &state);
+    assert!(changed_plan.files().iter().all(|file| file.needs_compile));
+}
+
+/// A library whose SystemVerilog files import a VHDL package of another library searches that
+/// library (`--sv-library`) and is scheduled after it.
+#[test]
+fn a_vhdl_library_of_an_import_is_scheduled_first() {
+    let mut fixture = Fixture::new();
+    fixture.library("rtl").library("vhd");
+    let module = fixture.temp.root.join("m.sv");
+    add_sv(
+        &mut fixture.project,
+        "rtl",
+        &module,
+        "module m;\n  import Cfg_Pkg::*;\nendmodule\n",
+    );
+    fixture.add("vhd", "cfg.vhd", "package Cfg_Pkg is end package;");
+    fixture.project.finish();
+    let discovery = crate::discovery::discover(&fixture.project, &[]);
+    let plan = fixture.plan(
+        &targets(&fixture.project, &discovery),
+        &CompileState::default(),
+    );
+    assert_eq!(plan.errors, []);
+    assert_eq!(names(&plan), ["cfg.vhd", "m.sv"]);
+    assert_eq!(plan.files()[1].dependencies, [0]);
+    assert_eq!(plan.units(), [vec![0], vec![1]]);
+    assert_eq!(plan.unit_dependencies, [vec![], vec![0]]);
+    let command = plan.compile_command(&[1]);
+    assert!(
+        command.contains(&"--sv-library=vhd".to_owned()),
+        "{command:?}"
+    );
+}
+
+/// A VHDL file of a `library`-mode library that uses an SV package of the library and whose
+/// package another SV file of the library imports joins the group, whose files then compile in
+/// one call in collection order; a VHDL file outside the cycle stays apart.
+#[test]
+fn a_vhdl_file_in_a_cycle_with_a_group_joins_it() {
+    let mut fixture = Fixture::new();
+    fixture.library("rtl");
+    let rtl = fixture.project.find_library("rtl").unwrap();
+    fixture.project.set_library_options(
+        rtl,
+        Options {
+            compilation_unit: Some(CompilationUnit::Library),
+            ..Options::default()
+        },
+    );
+    let sv = |into: &mut Fixture, name: &str, code: &str| {
+        let path = into.temp.root.join(name);
+        add_sv(&mut into.project, "rtl", &path, code)
+    };
+    let types = sv(&mut fixture, "types.sv", "package types_pkg;\nendpackage\n");
+    let vpkg = fixture.add(
+        "rtl",
+        "vpkg.vhd",
+        "use work.types_pkg.all;\npackage vpkg is end package;",
+    );
+    let user = sv(
+        &mut fixture,
+        "user.sv",
+        "module user;\n  import vpkg::*;\nendmodule\n",
+    );
+    let other = fixture.add(
+        "rtl",
+        "other.vhd",
+        "use work.vpkg.all;\nentity other is end entity;",
+    );
+    fixture.project.finish();
+    let plan = fixture.plan(&[types, vpkg, user, other], &CompileState::default());
+    assert_eq!(plan.errors, []);
+    assert_eq!(
+        names(&plan),
+        ["types.sv", "vpkg.vhd", "user.sv", "other.vhd"]
+    );
+    let groups: Vec<Option<usize>> = plan.files().iter().map(|file| file.group).collect();
+    assert_eq!(groups, [Some(0), Some(0), Some(0), None]);
+    assert_eq!(plan.files()[3].dependencies, [1]);
+    let command = plan.compile_command(&[0, 1, 2]);
+    assert_eq!(
+        command[command.len() - 3..],
+        [
+            plan.files()[0].path.as_str(),
+            plan.files()[1].path.as_str(),
+            plan.files()[2].path.as_str()
+        ]
+    );
+}

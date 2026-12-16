@@ -292,12 +292,10 @@ fn references_are_lowercase() {
     let design_file = parse("use Lib.Pkg.All;");
     assert_eq!(
         design_file.references,
-        [VhdlReference::new(
-            ReferenceType::Package,
-            "lib",
-            "pkg",
-            Some("all")
-        )]
+        [
+            VhdlReference::new(ReferenceType::Package, "lib", "pkg", Some("all"))
+                .with_spelling("Pkg".to_owned())
+        ]
     );
 }
 
@@ -767,5 +765,145 @@ fn translates_python_classes() {
     assert_eq!(
         translate_python_classes(r"a\s+[\s\w=]\."),
         format!(r"a[{SPACE_CLASS}]+[{SPACE_CLASS}{WORD_CLASS}=]\.")
+    );
+}
+
+/// References keep the spelling of their unit's name, which finds a SystemVerilog module or
+/// package by its case, and an extended identifier keeps its backslashes.
+#[test]
+fn references_keep_the_spelling_of_the_unit() {
+    let design_file = parse(
+        "\
+library Lib;
+use Lib.Types_Pkg.all, Lib.\\My Pkg\\.Item;
+context Lib.Ctx;
+architecture a of top is
+begin
+  u1 : entity Work.Counter(rtl);
+  u2 : entity work.\\Fifo\\;
+end;
+",
+    );
+    let spellings: Vec<(ReferenceType, &str, &str)> = design_file
+        .references
+        .iter()
+        .map(|reference| {
+            (
+                reference.reference_type,
+                reference.design_unit.as_str(),
+                reference.spelling.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spellings,
+        [
+            (ReferenceType::Package, "types_pkg", "Types_Pkg"),
+            (ReferenceType::Package, r"\my pkg\", r"\My Pkg\"),
+            (ReferenceType::Context, "ctx", "Ctx"),
+            (ReferenceType::Entity, "counter", "Counter"),
+            (ReferenceType::Entity, r"\fifo\", r"\Fifo\"),
+        ]
+    );
+}
+
+#[test]
+fn declared_names_of_packages_contexts_and_bodies() {
+    let design_file = parse(
+        "\
+package Cfg_Pkg is
+end package;
+package body Cfg_Pkg is
+end package body;
+context \\My Ctx\\ is
+end context;
+",
+    );
+    assert_eq!(design_file.packages[0].declared_name, "Cfg_Pkg");
+    assert_eq!(design_file.package_bodies[0].declared_name, "Cfg_Pkg");
+    assert_eq!(design_file.contexts[0].declared_name, r"\My Ctx\");
+}
+
+/// Component declarations are found with their spelling, but not the `component` keyword of
+/// an instantiation or of `end component`.
+#[test]
+fn component_declarations_are_found_with_their_spelling() {
+    let design_file = parse(
+        "\
+package comps is
+  component Counter is
+    port (q : out bit);
+  end component Counter;
+  component \\Fifo\\
+    generic (n : natural);
+  end component;
+end package;
+architecture a of top is
+  component Leaf end component;
+begin
+  u1 : component Counter port map (q => q);
+  u2 : component leaf;
+end;
+",
+    );
+    let declarations: Vec<(&str, &str)> = design_file
+        .component_declarations
+        .iter()
+        .map(|declaration| {
+            (
+                declaration.identifier.as_str(),
+                declaration.declared_name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        declarations,
+        [
+            ("counter", "Counter"),
+            (r"\fifo\", r"\Fifo\"),
+            ("leaf", "Leaf")
+        ]
+    );
+    assert_eq!(component_names(&design_file), ["counter", "leaf"]);
+}
+
+/// A selected name `lib.pkg.x` outside a use clause is a reference if `lib` is a library of a
+/// library clause or `work`, once per unit, unless a use clause names the unit; a name whose
+/// prefix continues another name, or of another library, isn't one.
+#[test]
+fn selected_names_of_libraries_are_references() {
+    let design_file = parse(
+        "\
+library Lib1;
+use lib1.used.all;
+architecture a of top is
+  constant w : natural := Work.Cfg_Pkg.Width + work.cfg_pkg.depth;
+  signal s : lib1.Types.word_t;
+  signal t : lib1.used.word_t;
+  signal u : other.pkg.word_t;
+  signal v : natural := r.lib1.x.y + rec.field.sub;
+begin
+end;
+",
+    );
+    let selected: Vec<(&str, &str, Option<&str>, &str)> = design_file
+        .references
+        .iter()
+        .filter(|reference| reference.reference_type == ReferenceType::SelectedName)
+        .map(|reference| {
+            (
+                reference.library.as_str(),
+                reference.design_unit.as_str(),
+                reference.name_within.as_deref(),
+                reference.spelling.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            ("work", "cfg_pkg", Some("width"), "Cfg_Pkg"),
+            ("lib1", "types", Some("word_t"), "Types"),
+        ]
     );
 }

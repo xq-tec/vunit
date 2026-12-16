@@ -32,7 +32,9 @@
 //!   `compilation-unit = "library"` are one compilation unit, which `risim analyze` needs whole
 //!   in every call. They are one compile item ([`PlannedFile::group`]): one node in the compile
 //!   order, expanded in the order of their collection, with one compile key, compiled or skipped
-//!   together.
+//!   together. The VHDL files of the library in a dependency cycle with them, through views of
+//!   SystemVerilog packages in VHDL and of VHDL packages in SystemVerilog, join the item, since
+//!   one `risim analyze` orders their design units.
 //! - **Scheduling:** libraries that depend on each other are merged into scheduling units. A
 //!   unit starts once the units it depends on have finished, among them those of the libraries
 //!   that its `--sv-library` arguments and the library clauses of its VHDL files name, and units
@@ -172,7 +174,8 @@ pub struct PlannedFile {
     /// The standard of a VHDL file; the library's for any other.
     pub vhdl_standard: VhdlStandard,
     /// The compile item that the file is a member of, if its library's SystemVerilog and Verilog
-    /// files form one compilation unit (`compilation-unit = "library"`).
+    /// files form one compilation unit (`compilation-unit = "library"`), or if it is a VHDL file
+    /// of the library in a dependency cycle with them.
     ///
     /// The members of a group follow each other in the compile order, in the order of their
     /// collection, which is the text order of the compilation unit. They share their compile
@@ -304,7 +307,7 @@ impl CompilePlan {
         if !plan.project_errors.is_empty() {
             return plan;
         }
-        let groups = groups(project, &selected);
+        let groups = groups(project, &plan.graph, &selected);
         let order = match compile_order(&plan.graph, &selected, &groups) {
             Ok(order) => order,
             Err(cycle) => {
@@ -585,9 +588,20 @@ fn file_key(project: &Project, id: FileId, path: &Utf8Path) -> FileKey {
 }
 
 /// The compile items of several files: per library whose SystemVerilog and Verilog files form
-/// one compilation unit (`compilation-unit = "library"`), those of `selected`, in the order of
+/// one compilation unit (`compilation-unit = "library"`), those of `selected`, together with the
+/// VHDL files of the library that are in a dependency cycle with them in `graph`, in the order of
 /// their collection.
-fn groups(project: &Project, selected: &FxHashSet<FileId>) -> Vec<Vec<FileId>> {
+///
+/// Such a cycle goes through two files of the compilation unit, such as a VHDL package that uses
+/// a SystemVerilog package of the library and that another SystemVerilog file imports: one
+/// `risim analyze` orders their design units.
+/// A cycle through a file of another library or through another kind of file stays, and is
+/// an error of the compile order.
+fn groups(
+    project: &Project,
+    graph: &DependencyGraph<FileId>,
+    selected: &FxHashSet<FileId>,
+) -> Vec<Vec<FileId>> {
     let mut groups: Vec<(LibraryId, Vec<FileId>)> = Vec::new();
     for (id, file) in project.files() {
         let library = project.library(file.library);
@@ -603,7 +617,27 @@ fn groups(project: &Project, selected: &FxHashSet<FileId>) -> Vec<Vec<FileId>> {
             None => groups.push((file.library, vec![id])),
         }
     }
-    groups.into_iter().map(|(_, members)| members).collect()
+    groups
+        .into_iter()
+        .map(|(library, mut members)| {
+            let dependencies = graph.dependencies(members.iter().copied());
+            let cycle: Vec<FileId> = graph
+                .dependents(members.iter().copied())
+                .into_iter()
+                .filter(|id| dependencies.contains(id) && !members.contains(id))
+                .collect();
+            let mergeable = cycle.iter().all(|&id| {
+                let file = project.file(id);
+                file.library == library && file.kind == FileKind::Vhdl && selected.contains(&id)
+            });
+            if mergeable && !cycle.is_empty() {
+                members.extend(cycle);
+                // Files are added in the order of their collection, so their IDs follow it.
+                members.sort_unstable();
+            }
+            members
+        })
+        .collect()
 }
 
 /// Sorts `selected` in compile order, considering only dependencies within `selected`.

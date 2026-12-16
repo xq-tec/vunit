@@ -23,6 +23,11 @@
 //! object declaration. An incremental binding indication (`for u : comp port map (…);`)
 //! isn't taken for an instantiation.
 //!
+//! References keep the spelling of the unit's name, since a SystemVerilog module or package
+//! that VHDL names is found by its case (see `project`). Selected names `lib.pkg.x` outside use
+//! clauses, of the libraries of the file's library clauses and of `work`, are references too,
+//! which VUnit doesn't find.
+//!
 //! Not ported: parsing of enumeration, record and array types in packages. VUnit only uses
 //! them for com codec generation, which isn't supported.
 //!
@@ -65,6 +70,8 @@ pub struct VhdlDesignFile {
     /// Only instantiations with a generic or port map, or with the `component` keyword, are
     /// found.
     pub component_instantiations: Vec<VhdlComponentInstantiation>,
+    /// Component declarations, in source order.
+    pub component_declarations: Vec<VhdlComponentDeclaration>,
     /// Configuration declarations.
     pub configurations: Vec<VhdlConfiguration>,
     /// References to other design units.
@@ -96,6 +103,8 @@ pub struct VhdlEntity {
 pub struct VhdlNamedUnit {
     /// The lowercase name; for a package body, the name of its package.
     pub identifier: String,
+    /// The name in the case it is declared with, backslashes of an extended identifier kept.
+    pub declared_name: String,
     /// The location of the name.
     pub range: Range,
 }
@@ -137,6 +146,15 @@ pub struct VhdlComponentInstantiation {
     pub package: Option<String>,
 }
 
+/// A component declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VhdlComponentDeclaration {
+    /// The lowercase name.
+    pub identifier: String,
+    /// The name in the case it is declared with, backslashes of an extended identifier kept.
+    pub declared_name: String,
+}
+
 /// A generic or port of an entity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VhdlInterfaceElement {
@@ -176,6 +194,13 @@ pub enum ReferenceType {
     Entity,
     /// A configuration aspect.
     Configuration,
+    /// A selected name `lib.pkg.x` outside a use clause, such as an expanded name of a
+    /// declaration of a package, whose prefix names a library of a library clause of the file or
+    /// `work`.
+    ///
+    /// Unlike a use clause, it makes no library visible, and it may be a record element of an
+    /// object named like a library.
+    SelectedName,
 }
 
 /// A reference to a design unit in a library.
@@ -189,10 +214,13 @@ pub struct VhdlReference {
     pub design_unit: String,
     /// The name selected within the unit (`all`, an architecture, a package item), if any.
     pub name_within: Option<String>,
+    /// The name of the referenced primary unit as written, backslashes of an extended identifier
+    /// kept; [`design_unit`](Self::design_unit) for references the parser derives.
+    pub spelling: String,
 }
 
 impl VhdlReference {
-    /// Creates a reference.
+    /// Creates a reference whose [spelling](Self::spelling) is `design_unit`.
     pub fn new(
         reference_type: ReferenceType,
         library: &str,
@@ -204,7 +232,15 @@ impl VhdlReference {
             library: library.to_owned(),
             design_unit: design_unit.to_owned(),
             name_within: name_within.map(str::to_owned),
+            spelling: design_unit.to_owned(),
         }
+    }
+
+    /// Returns the reference with the spelling `spelling`.
+    #[must_use]
+    pub fn with_spelling(mut self, spelling: String) -> Self {
+        self.spelling = spelling;
+        self
     }
 
     /// Whether this references an entity.
@@ -212,9 +248,13 @@ impl VhdlReference {
         self.reference_type == ReferenceType::Entity
     }
 
-    /// Whether this references a package.
-    pub fn is_package_reference(&self) -> bool {
-        self.reference_type == ReferenceType::Package
+    /// Whether this references a package: by a use clause, a package instantiation, or a
+    /// selected name.
+    pub const fn is_package_reference(&self) -> bool {
+        matches!(
+            self.reference_type,
+            ReferenceType::Package | ReferenceType::SelectedName
+        )
     }
 
     /// Whether this references all names within the unit (`.all`).
@@ -234,7 +274,7 @@ pub struct ParseError(String);
 ///
 /// Persistent parse caches with another version are discarded, so increment it whenever the
 /// parser's results change.
-pub const PARSER_VERSION: u32 = 4;
+pub const PARSER_VERSION: u32 = 5;
 
 impl VhdlDesignFile {
     /// Parses the raw (Latin-1) contents of a VHDL file.
@@ -285,6 +325,7 @@ impl VhdlDesignFile {
             if package_end_re(identifier).is_match(&code[start..]) {
                 packages.push(VhdlPackage {
                     identifier: latin1(identifier),
+                    declared_name: spelling(source, &captures, "id"),
                     range: range(&captures, "id"),
                 });
             }
@@ -294,6 +335,7 @@ impl VhdlDesignFile {
                 .captures_iter(&code)
                 .map(|captures| VhdlPackage {
                     identifier: group(&captures, "new_name"),
+                    declared_name: spelling(source, &captures, "new_name"),
                     range: range(&captures, "new_name"),
                 }),
         );
@@ -302,6 +344,7 @@ impl VhdlDesignFile {
             .captures_iter(&code)
             .map(|captures| VhdlPackageBody {
                 identifier: group(&captures, "package"),
+                declared_name: spelling(source, &captures, "package"),
                 range: range(&captures, "package"),
             })
             .collect();
@@ -310,6 +353,7 @@ impl VhdlDesignFile {
             .captures_iter(&code)
             .map(|captures| VhdlContext {
                 identifier: group(&captures, "id"),
+                declared_name: spelling(source, &captures, "id"),
                 range: range(&captures, "id"),
             })
             .collect();
@@ -325,9 +369,12 @@ impl VhdlDesignFile {
             })
             .collect();
 
-        let mut references = find_references(&code);
+        let mut references = find_references(&code, source);
         references.extend(component_package_references(&component_instantiations));
         let library_clauses = find_library_clauses(&code);
+        let (component_declarations, selected_names) =
+            find_declarations_and_selected_names(&code, source, &library_clauses, &references);
+        references.extend(selected_names);
 
         Ok(Self {
             entities,
@@ -336,6 +383,7 @@ impl VhdlDesignFile {
             package_bodies,
             contexts,
             component_instantiations,
+            component_declarations,
             configurations,
             references,
             library_clauses,
@@ -634,6 +682,20 @@ fn optional_group(captures: &Captures<'_>, name: &str) -> Option<String> {
     captures.name(name).map(|found| latin1(found.as_bytes()))
 }
 
+/// The text of the group `name` of a match on the lowercased code, in the case of `source`.
+fn spelling(source: &[u8], captures: &Captures<'_>, name: &str) -> String {
+    captures
+        .name(name)
+        .map_or_else(String::new, |found| latin1(&source[found.range()]))
+}
+
+/// The text of `part`, a part of `code`, in the case of `source`, which has the offsets of
+/// `code`.
+fn spelling_of(source: &[u8], code: &[u8], part: &[u8]) -> String {
+    let start = part.as_ptr().addr() - code.as_ptr().addr();
+    latin1(&source[start..start + part.len()])
+}
+
 /// Python's `\w` for Latin-1 text, like [`WORD_CLASS`].
 const fn is_python_word(byte: u8) -> bool {
     matches!(
@@ -897,6 +959,18 @@ fn find_component_instantiations(code: &[u8]) -> Vec<VhdlComponentInstantiation>
         .collect()
 }
 
+/// Compiles a regular expression for the lowercased code like [`python_regex`], but
+/// case-sensitive, which searches faster.
+#[expect(
+    clippy::unwrap_used,
+    reason = "the patterns are built from constants and escaped names; a broken one fails every \
+              test"
+)]
+fn lowercase_regex(pattern: &str) -> Regex {
+    let pattern = translate_python_classes(&pattern.replace("<ID>", ID_PATTERN));
+    RegexBuilder::new(&pattern).unicode(false).build().unwrap()
+}
+
 /// Splits a match of [`COMPONENT_WITH_MAP_RE`] or [`COMPONENT_WITHOUT_MAP_RE`].
 ///
 /// `keyword` says whether the match has the `component` keyword for sure. Otherwise a leading
@@ -1029,7 +1103,7 @@ fn find_library_clauses(code: &[u8]) -> Vec<String> {
     libraries
 }
 
-fn find_references(code: &[u8]) -> Vec<VhdlReference> {
+fn find_references(code: &[u8], source: &[u8]) -> Vec<VhdlReference> {
     let mut references = Vec::new();
 
     for captures in USES_RE.captures_iter(code) {
@@ -1044,24 +1118,24 @@ fn find_references(code: &[u8]) -> Vec<VhdlReference> {
             ids.extend(extra.split(|&byte| byte == b',').skip(1).map(python_strip));
         }
         for id in ids {
-            let parts: Vec<String> = id.split(|&byte| byte == b'.').map(latin1).collect();
+            let spans: Vec<&[u8]> = id.split(|&byte| byte == b'.').collect();
+            let parts: Vec<String> = spans.iter().map(|part| latin1(part)).collect();
             let (library, design_unit) = (&parts[0], parts.get(1).map_or("", String::as_str));
+            let unit_spelling = spans
+                .get(1)
+                .map_or_else(String::new, |part| spelling_of(source, code, part));
             if parts.len() > 2 {
                 for name_within in &parts[2..] {
-                    references.push(VhdlReference::new(
-                        reference_type,
-                        library,
-                        design_unit,
-                        Some(name_within),
-                    ));
+                    references.push(
+                        VhdlReference::new(reference_type, library, design_unit, Some(name_within))
+                            .with_spelling(unit_spelling.clone()),
+                    );
                 }
             } else {
-                references.push(VhdlReference::new(
-                    reference_type,
-                    library,
-                    design_unit,
-                    None,
-                ));
+                references.push(
+                    VhdlReference::new(reference_type, library, design_unit, None)
+                        .with_spelling(unit_spelling),
+                );
             }
         }
     }
@@ -1074,6 +1148,7 @@ fn find_references(code: &[u8]) -> Vec<VhdlReference> {
                 library: group(&captures, "lib"),
                 design_unit: group(&captures, "ent"),
                 name_within: optional_group(&captures, "arch"),
+                spelling: spelling(source, &captures, "ent"),
             }),
     );
 
@@ -1085,6 +1160,7 @@ fn find_references(code: &[u8]) -> Vec<VhdlReference> {
                 library: group(&captures, "lib"),
                 design_unit: group(&captures, "cfg"),
                 name_within: None,
+                spelling: spelling(source, &captures, "cfg"),
             }),
     );
 
@@ -1096,8 +1172,85 @@ fn find_references(code: &[u8]) -> Vec<VhdlReference> {
                 library: group(&captures, "lib"),
                 design_unit: group(&captures, "name"),
                 name_within: None,
+                spelling: spelling(source, &captures, "name"),
             }),
     );
 
     references
+}
+
+/// Finds the component declarations, and the selected names that are references, in one pass
+/// over `code`, since a pass costs in large netlists.
+///
+/// A component declaration is a `component` keyword that neither a colon (of an instantiation)
+/// nor `end` precedes.
+///
+/// A selected name `lib.unit.x` is a [`ReferenceType::SelectedName`] reference if `lib` is one
+/// of `libraries`, the libraries of the file's library clauses, or `work`, once per unit, unless
+/// a package reference of `references` names the unit.
+/// A name whose prefix continues another name, such as `a.lib.unit.x`, isn't one.
+fn find_declarations_and_selected_names(
+    code: &[u8],
+    source: &[u8],
+    libraries: &[String],
+    references: &[VhdlReference],
+) -> (Vec<VhdlComponentDeclaration>, Vec<VhdlReference>) {
+    let mut alternatives = vec!["component".to_owned()];
+    alternatives.extend(
+        libraries
+            .iter()
+            .map(String::as_str)
+            .chain((!libraries.iter().any(|library| library == "work")).then_some("work"))
+            .map(|library| format!(r"{}\.", escape_bytes(library.as_bytes()))),
+    );
+    let mut seen: FxHashSet<(String, String)> = references
+        .iter()
+        .filter(|reference| reference.is_package_reference())
+        .map(|reference| (reference.library.clone(), reference.design_unit.clone()))
+        .collect();
+    let mut declarations = Vec::new();
+    let mut selected_names = Vec::new();
+    // Literals alone search fastest; the names after them are parsed here.
+    for matched in lowercase_regex(&alternatives.join("|")).find_iter(code) {
+        let start = matched.start();
+        if start > 0 && (is_python_word(code[start - 1]) || matches!(code[start - 1], b'.' | b'\\'))
+        {
+            continue;
+        }
+        if matched.as_bytes() == b"component" {
+            let before = python_strip(&code[..start]);
+            let after_end = before
+                .strip_suffix(b"end")
+                .is_some_and(|rest| rest.last().is_none_or(|&byte| !is_python_word(byte)));
+            let name_start = skip_python_space(code, matched.end());
+            if before.last() == Some(&b':') || after_end || name_start == matched.end() {
+                continue;
+            }
+            if let Some(name_end) = identifier_end(code, name_start) {
+                declarations.push(VhdlComponentDeclaration {
+                    identifier: latin1(&code[name_start..name_end]),
+                    declared_name: latin1(&source[name_start..name_end]),
+                });
+            }
+            continue;
+        }
+        let [library, unit, within, ..] = dotted_name(code, start)[..] else {
+            continue;
+        };
+        let library = latin1(&code[library.0..library.1]);
+        let design_unit = latin1(&code[unit.0..unit.1]);
+        if !seen.insert((library.clone(), design_unit.clone())) {
+            continue;
+        }
+        selected_names.push(
+            VhdlReference::new(
+                ReferenceType::SelectedName,
+                &library,
+                &design_unit,
+                Some(&latin1(&code[within.0..within.1])),
+            )
+            .with_spelling(latin1(&source[unit.0..unit.1])),
+        );
+    }
+    (declarations, selected_names)
 }
