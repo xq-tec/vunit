@@ -112,6 +112,8 @@ pub enum UnitKind {
     Context,
     /// A configuration declaration.
     Configuration,
+    /// A PSL verification unit: `vunit`, `vprop`, or `vmode`.
+    VerificationUnit,
     /// An architecture body.
     Architecture,
     /// A package body.
@@ -122,7 +124,11 @@ impl UnitKind {
     /// Whether this is a primary unit, which is visible in its library by name.
     pub const fn is_primary(self) -> bool {
         match self {
-            Self::Entity | Self::Package | Self::Context | Self::Configuration => true,
+            Self::Entity
+            | Self::Package
+            | Self::Context
+            | Self::Configuration
+            | Self::VerificationUnit => true,
             Self::Architecture | Self::PackageBody => false,
         }
     }
@@ -135,6 +141,7 @@ impl fmt::Display for UnitKind {
             Self::Package => "package",
             Self::Context => "context",
             Self::Configuration => "configuration",
+            Self::VerificationUnit => "verification unit",
             Self::Architecture => "architecture",
             Self::PackageBody => "package body",
         })
@@ -615,6 +622,10 @@ pub struct CompileOrder {
 
 /// Libraries that are never reported as missing.
 const BUILTIN_LIBRARIES: [&str; 2] = ["ieee", "std"];
+
+/// The name of the default verification unit, a `vmode` that applies to every verification unit
+/// of its library (PSL 7.2).
+const DEFAULT_VMODE: &str = "default";
 
 impl Project {
     /// Creates an empty project.
@@ -1242,7 +1253,8 @@ impl Project {
                 kind @ (UnitKind::Entity
                 | UnitKind::Package
                 | UnitKind::Context
-                | UnitKind::Configuration) => {
+                | UnitKind::Configuration
+                | UnitKind::VerificationUnit) => {
                     library
                         .primary_spellings
                         .insert(unit.name.clone(), unit.spelling.clone());
@@ -1341,7 +1353,12 @@ impl Project {
     /// an entity on all its architectures, component instantiations on matching entities and
     /// SystemVerilog modules in the visible libraries, and SystemVerilog instances on the
     /// definitions and entities they name (`sv_implementation_dependencies`).
-    /// This is the graph for deciding which files a testbench needs.
+    /// This is the graph for deciding which files a testbench needs, together with the
+    /// verification units that apply to them ([`Self::needed_files`]).
+    /// A verification unit depends on the units it inherits, on the entity of its binding and
+    /// the architecture that the binding names, or all of its architectures, and on the default
+    /// `vmode` of its library, and a configuration on the units that its `use vunit` names and
+    /// on the default `vmode` of their libraries.
     pub fn dependency_graph(&self, implementation_dependencies: bool) -> DependencyAnalysis {
         let mut analysis = DependencyAnalysis {
             graph: DependencyGraph::new(),
@@ -1364,6 +1381,9 @@ impl Project {
                 self.add_dependency(&mut analysis.graph, dependency, id);
             }
             for dependency in self.sv_analysis_dependencies(file) {
+                self.add_dependency(&mut analysis.graph, dependency, id);
+            }
+            for dependency in self.default_vmode_dependencies(file) {
                 self.add_dependency(&mut analysis.graph, dependency, id);
             }
         }
@@ -1485,6 +1505,36 @@ impl Project {
         result
     }
 
+    /// The files of the default `vmode`s that apply to the verification units of `file` and to
+    /// those that its references name: of its own library if it has a verification unit other
+    /// than the default one, and of the library of each verification unit that it names
+    /// (PSL 7.2).
+    fn default_vmode_dependencies(&self, file: &SourceFile) -> Vec<FileId> {
+        let own = file.design_file.as_ref().is_some_and(|design_file| {
+            design_file
+                .verification_units
+                .iter()
+                .any(|unit| unit.identifier != DEFAULT_VMODE)
+        });
+        let named = file
+            .dependencies
+            .iter()
+            .filter(|reference| reference.reference_type == ReferenceType::VerificationUnit)
+            .filter_map(|reference| self.find_library_reference(&reference.library));
+        let mut libraries: Vec<LibraryId> = own.then_some(file.library).into_iter().collect();
+        for library in named {
+            if !libraries.contains(&library) {
+                libraries.push(library);
+            }
+        }
+        libraries
+            .into_iter()
+            .filter_map(|library| self.library(library).primary_unit(DEFAULT_VMODE))
+            .filter(|unit| unit.kind == UnitKind::VerificationUnit)
+            .map(|unit| unit.file)
+            .collect()
+    }
+
     /// The SystemVerilog unit that `reference`, a reference into `library` without a VHDL
     /// primary unit of its name, names through the unit's VHDL view: an entity aspect names a
     /// definition, a use clause or a selected name a package (`doc/mixed_language.md` MX3.6,
@@ -1500,7 +1550,9 @@ impl Project {
         let space = match reference.reference_type {
             ReferenceType::Entity => SvNameSpace::Definitions,
             ReferenceType::Package | ReferenceType::SelectedName => SvNameSpace::Packages,
-            ReferenceType::Context | ReferenceType::Configuration => return None,
+            ReferenceType::Context
+            | ReferenceType::Configuration
+            | ReferenceType::VerificationUnit => return None,
         };
         if self
             .library(library)
@@ -1954,7 +2006,8 @@ impl Project {
     /// Returns the files to compile in compile order.
     ///
     /// Without targets, these are all files. With targets, they are the targets and everything
-    /// they need, following implementation dependencies (`get_minimal_file_set_in_compile_order`).
+    /// they need, following implementation dependencies (`get_minimal_file_set_in_compile_order`),
+    /// with the verification units that apply to them ([`Self::needed_files`]).
     /// The order comes from the dependencies without implementation dependencies, so a
     /// dependency cycle anywhere in the project prevents ordering.
     pub fn compile_order(&self, targets: Option<&[FileId]>) -> CompileOrder {
@@ -1962,7 +2015,7 @@ impl Project {
         let mut diagnostics = analysis.diagnostics;
         let selected: Option<FxHashSet<FileId>> = targets.map(|targets| {
             let implementation = self.dependency_graph(true);
-            implementation.graph.dependencies(targets.iter().copied())
+            self.needed_files(&implementation.graph, targets.iter().copied(), true)
         });
         let files = analysis.graph.toposort().map(|sorted| match &selected {
             Some(selected) => sorted
@@ -1975,6 +2028,92 @@ impl Project {
             diagnostics.push(self.circular_dependency(cycle));
         }
         CompileOrder { files, diagnostics }
+    }
+
+    /// The files that `targets` need: the targets and their dependencies in `implementation`,
+    /// the graph of [`Self::dependency_graph`] with implementation dependencies, and the files of
+    /// the verification units that apply to them, with their dependencies.
+    ///
+    /// Nothing depends on a verification unit, so its file joins by these rules:
+    ///
+    /// - a unit whose header binds it to a design unit of a needed file, an entity, or an
+    ///   architecture if the binding names one, unless `automatic_vunits` is `false` (the run
+    ///   option `no-vunits` of every run);
+    /// - the default `vmode` of each library with a needed file.
+    ///
+    /// The units that a needed unit inherits, and those that the `use vunit` of a needed
+    /// configuration names, are dependencies of its file.
+    pub fn needed_files(
+        &self,
+        implementation: &DependencyGraph<FileId>,
+        targets: impl IntoIterator<Item = FileId>,
+        automatic_vunits: bool,
+    ) -> FxHashSet<FileId> {
+        let bindings = if automatic_vunits {
+            self.vunit_bindings()
+        } else {
+            Vec::new()
+        };
+        let mut needed = implementation.dependencies(targets);
+        let mut libraries = FxHashSet::default();
+        loop {
+            let mut added: Vec<FileId> = bindings
+                .iter()
+                .filter(|&(unit, bound)| needed.contains(bound) && !needed.contains(unit))
+                .map(|&(unit, _)| unit)
+                .collect();
+            for &file in &needed {
+                let library = self.file(file).library;
+                if libraries.insert(library)
+                    && let Some(default) = self.library(library).primary_unit(DEFAULT_VMODE)
+                    && default.kind == UnitKind::VerificationUnit
+                    && !needed.contains(&default.file)
+                {
+                    added.push(default.file);
+                }
+            }
+            if added.is_empty() {
+                return needed;
+            }
+            needed.extend(implementation.dependencies(added));
+        }
+    }
+
+    /// The bound verification units: the file of each, with the file of the design unit that
+    /// its header binds it to, the architecture if the binding names one, else the entity.
+    fn vunit_bindings(&self) -> Vec<(FileId, FileId)> {
+        let mut bindings = Vec::new();
+        for (id, file) in self.files() {
+            let Some(design_file) = &file.design_file else {
+                continue;
+            };
+            for binding in design_file
+                .verification_units
+                .iter()
+                .filter_map(|unit| unit.binding.as_ref())
+            {
+                let library = match binding.library.as_deref() {
+                    None | Some("work") => Some(file.library),
+                    Some(library) => self.find_library_reference(library),
+                };
+                let Some(library) = library.map(|library| self.library(library)) else {
+                    continue;
+                };
+                let bound = match &binding.architecture {
+                    Some(architecture) => library
+                        .architectures(&binding.entity)
+                        .iter()
+                        .find(|(name, _)| name == architecture)
+                        .map(|&(_, architecture_file)| architecture_file),
+                    None => library
+                        .primary_unit(&binding.entity)
+                        .filter(|unit| unit.kind == UnitKind::Entity)
+                        .map(|unit| unit.file),
+                };
+                bindings.extend(bound.map(|bound| (id, bound)));
+            }
+        }
+        bindings
     }
 
     /// An error listing the files of a dependency cycle.
@@ -2051,12 +2190,21 @@ fn design_units_of(design_file: &VhdlDesignFile) -> Vec<DesignUnit> {
         primary_unit: Some(body.identifier.clone()),
         range: body.range,
     }));
+    units.extend(design_file.verification_units.iter().map(|unit| {
+        primary(
+            &unit.identifier,
+            &unit.declared_name,
+            UnitKind::VerificationUnit,
+            unit.range,
+        )
+    }));
     units
 }
 
 /// `VHDLSourceFile._find_dependencies`: `work` becomes the file's library, `library_name`, its
-/// [scan key](LibraryName::scan_key) like the other references, and configurations reference
-/// all architectures of their entity.
+/// [scan key](LibraryName::scan_key) like the other references, configurations reference
+/// all architectures of their entity, and verification units the entity of their binding and its
+/// architecture, or all its architectures, whose declarations their analysis sees.
 fn dependencies_of(design_file: &VhdlDesignFile, library_name: &str) -> Vec<VhdlReference> {
     let mut references: Vec<VhdlReference> = design_file
         .references
@@ -2077,5 +2225,25 @@ fn dependencies_of(design_file: &VhdlDesignFile, library_name: &str) -> Vec<Vhdl
             Some("all"),
         )
     }));
+    references.extend(
+        design_file
+            .verification_units
+            .iter()
+            .filter_map(|unit| unit.binding.as_ref())
+            .map(|binding| {
+                let library = binding
+                    .library
+                    .as_deref()
+                    .filter(|&library| library != "work")
+                    .unwrap_or(library_name);
+                VhdlReference::new(
+                    ReferenceType::Entity,
+                    library,
+                    &binding.entity,
+                    Some(binding.architecture.as_deref().unwrap_or("all")),
+                )
+                .with_spelling(binding.spelling.clone())
+            }),
+    );
     references
 }

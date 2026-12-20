@@ -41,6 +41,7 @@ use risim_vunit_frontend::compile::CompileReport;
 use risim_vunit_frontend::compile::CompileStatus;
 use risim_vunit_frontend::compile::FileStatus;
 use risim_vunit_frontend::compile::PlanInput;
+use risim_vunit_frontend::compile::VunitSelection;
 use risim_vunit_frontend::diagnostics::Severity;
 use risim_vunit_frontend::digest::ReportKind;
 use risim_vunit_frontend::digest::ReportSeverity;
@@ -528,6 +529,7 @@ impl Workspace {
             layout: &self.layout,
             project: &loaded.project,
             targets: &targets,
+            vunits: &VunitSelection::default(),
             simulator: &self.simulator,
         };
         let report = compile::compile(&input, state, &context).await;

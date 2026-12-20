@@ -86,6 +86,8 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
 - A simulation whose lease holds its simulator at the end (riSim's hub, for a waveform viewer) finishes when the simulator reports the end of the simulation, not when it exits; the simulator passes to the lease provider.
 - `runner_cfg` has no `run script path`, so `run_script_path(runner_cfg)` is empty. Simulations start in testcase name order. A test cancelled before it started keeps its previous result.
 - The compile set includes the files declaring the VHDL configurations the test runs elaborate. VUnit's `--minimal` compiles only the testbench files and their dependencies, which misses them.
+- The VHDL parser finds PSL verification units (`vunit`, `vprop`, `vmode`), their bindings and inherit specifications, and the `use vunit` of configurations, which upstream doesn't know.
+  The compile set includes the files of the verification units bound to its design units (unless every run sets `no-vunits`), of those that the run option `vunits` names, and of the default `vmode` of its libraries, although nothing depends on them; a verification unit depends on its binding's entity and architectures, the units it inherits, and its library's default `vmode`.
 - Recompilation uses compile keys instead of timestamps. Independent libraries compile in parallel and continue after unrelated failures.
 - Duplicate tests, invalid attributes, and testbenches with no or several architectures disable only the affected testbench instead of aborting. Configuration errors (duplicate or empty names, invalid attributes) skip only that configuration.
 - riSim analyses with its CLI (`risim analyze`) and simulates with its runner (`risim-runner run`); of VHDL, it supports VHDL-2008 only.

@@ -28,6 +28,12 @@
 //! clauses, of the libraries of the file's library clauses and of `work`, are references too,
 //! which VUnit doesn't find.
 //!
+//! PSL verification units (`vunit`, `vprop`, and `vmode`, PSL 7.2) are riSim's addition too: the
+//! parser finds their names, the entity and architecture of their bindings, the units that their
+//! inherit specifications name, and the units that `use vunit` names in configurations (LRM
+//! 7.3.4), so that a file that holds only verification units still joins the compile set.
+//! Verification units in `-- psl` comments aren't found, since comments are blanked out.
+//!
 //! Not ported: parsing of enumeration, record and array types in packages. VUnit only uses
 //! them for com codec generation, which isn't supported.
 //!
@@ -74,6 +80,8 @@ pub struct VhdlDesignFile {
     pub component_declarations: Vec<VhdlComponentDeclaration>,
     /// Configuration declarations.
     pub configurations: Vec<VhdlConfiguration>,
+    /// PSL verification units: `vunit`, `vprop`, and `vmode`.
+    pub verification_units: Vec<VhdlVerificationUnit>,
     /// References to other design units.
     pub references: Vec<VhdlReference>,
     /// The lowercase names of the libraries that library clauses name, `work` included, in
@@ -135,6 +143,55 @@ pub type VhdlContext = VhdlNamedUnit;
 /// A configuration declaration of an entity.
 pub type VhdlConfiguration = VhdlEntityUnit;
 
+/// The type of a PSL verification unit (PSL 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VhdlVunitKind {
+    /// `vunit`.
+    Vunit,
+    /// `vprop`.
+    Vprop,
+    /// `vmode`.
+    Vmode,
+}
+
+/// A PSL verification unit: `vunit`, `vprop`, or `vmode`.
+///
+/// Its inherit specifications are [`ReferenceType::VerificationUnit`] references of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VhdlVerificationUnit {
+    /// The type of the unit.
+    pub kind: VhdlVunitKind,
+    /// The lowercase name; `default` for the default verification unit.
+    pub identifier: String,
+    /// The name in the case it is declared with, backslashes of an extended identifier kept.
+    pub declared_name: String,
+    /// The location of the name.
+    pub range: Range,
+    /// The design unit that the unit's header binds it to, if any.
+    pub binding: Option<VhdlVunitBinding>,
+}
+
+/// The design unit that the binding of a verification unit names: the entity at the root of its
+/// hierarchical name, and the architecture, if given; the labels of an instance path after it are
+/// left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VhdlVunitBinding {
+    /// The lowercase library of a selected entity name, possibly `work`; `None` for a simple
+    /// name, which names an entity of the unit's own library.
+    ///
+    /// `lib.e` without an architecture is the entity `e` of `lib` if a library clause of the file
+    /// names `lib` or it is `work`, and else the entity `lib` with the label `e`, as hydrolyze
+    /// reads it.
+    pub library: Option<String>,
+    /// The lowercase entity name.
+    pub entity: String,
+    /// The entity name as written, backslashes of an extended identifier kept.
+    pub spelling: String,
+    /// The lowercase architecture name, if given.
+    pub architecture: Option<String>,
+}
+
 /// A component instantiation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VhdlComponentInstantiation {
@@ -194,6 +251,10 @@ pub enum ReferenceType {
     Entity,
     /// A configuration aspect.
     Configuration,
+    /// A PSL verification unit that an inherit specification of a verification unit, or a
+    /// verification unit binding indication of a configuration (`use vunit`), names; a simple
+    /// name is in the library `work`.
+    VerificationUnit,
     /// A selected name `lib.pkg.x` outside a use clause, such as an expanded name of a
     /// declaration of a package, whose prefix names a library of a library clause of the file or
     /// `work`.
@@ -274,7 +335,7 @@ pub struct ParseError(String);
 ///
 /// Persistent parse caches with another version are discarded, so increment it whenever the
 /// parser's results change.
-pub const PARSER_VERSION: u32 = 5;
+pub const PARSER_VERSION: u32 = 6;
 
 impl VhdlDesignFile {
     /// Parses the raw (Latin-1) contents of a VHDL file.
@@ -375,6 +436,8 @@ impl VhdlDesignFile {
         let (component_declarations, selected_names) =
             find_declarations_and_selected_names(&code, source, &library_clauses, &references);
         references.extend(selected_names);
+        let verification_units =
+            find_verification_units(&code, source, &lines, &library_clauses, &mut references);
 
         Ok(Self {
             entities,
@@ -385,6 +448,7 @@ impl VhdlDesignFile {
             component_instantiations,
             component_declarations,
             configurations,
+            verification_units,
             references,
             library_clauses,
             tests,
@@ -642,6 +706,24 @@ static CONFIGURATION_REFERENCE_RE: LazyLock<Regex> =
 
 static PACKAGE_INSTANCE_REFERENCE_RE: LazyLock<Regex> =
     LazyLock::new(|| python_regex(PACKAGE_INSTANCE_PATTERN, MULTILINE));
+
+/// The start of a verification unit, up to the parenthesis of its context specification or the
+/// brace of its items.
+static VERIFICATION_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    python_regex(
+        r"\b(?P<kind>vunit|vprop|vmode)\s+(?P<id><ID>)\s*(?P<open>[({])",
+        MULTILINE,
+    )
+});
+
+/// A verification unit binding indication of a configuration (LRM 7.3.4), whose names
+/// [`unit_names`] splits.
+static USE_VUNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    python_regex(
+        r"\buse\s+vunit\s+(?P<names>(?:<ID>)(?:\.(?:<ID>))?(?:\s*,\s*(?:<ID>)(?:\.(?:<ID>))?)*)\s*;",
+        MULTILINE,
+    )
+});
 
 /// Replaces comments with spaces, so offsets stay the same.
 ///
@@ -1253,4 +1335,176 @@ fn find_declarations_and_selected_names(
         );
     }
     (declarations, selected_names)
+}
+
+/// Finds the verification units, and adds the references of their inherit specifications and of
+/// the `use vunit` of configurations to `references`.
+///
+/// A unit's binding is the parenthesized hierarchical name before its brace; a parenthesized
+/// formal parameter list, whose first name another name follows, gives a unit without a binding.
+/// Only the inherit specifications at the start of a unit's items are found, where PSL 7.2 puts
+/// them. `libraries` are the libraries of the file's library clauses, which a binding `lib.e`
+/// may name.
+fn find_verification_units(
+    code: &[u8],
+    source: &[u8],
+    lines: &LineIndex<'_>,
+    libraries: &[String],
+    references: &mut Vec<VhdlReference>,
+) -> Vec<VhdlVerificationUnit> {
+    let mut units = Vec::new();
+    for captures in VERIFICATION_UNIT_RE.captures_iter(code) {
+        let Some(open) = captures.name("open") else {
+            continue;
+        };
+        let (binding, items) = if open.as_bytes() == b"(" {
+            let Ok(length) = find_closing_parenthesis(&code[open.end()..]) else {
+                continue;
+            };
+            let brace = skip_python_space(code, open.end() + length);
+            if code.get(brace) != Some(&b'{') {
+                continue;
+            }
+            (
+                vunit_binding(code, source, open.end(), libraries),
+                brace + 1,
+            )
+        } else {
+            (None, open.end())
+        };
+        let kind = match group_bytes(&captures, "kind") {
+            b"vunit" => VhdlVunitKind::Vunit,
+            b"vprop" => VhdlVunitKind::Vprop,
+            _ => VhdlVunitKind::Vmode,
+        };
+        units.push(VhdlVerificationUnit {
+            kind,
+            identifier: group(&captures, "id"),
+            declared_name: spelling(source, &captures, "id"),
+            range: lines.range(captures.name("id").map_or(0..0, |found| found.range())),
+            binding,
+        });
+        inherited_units(code, source, items, references);
+    }
+    for captures in USE_VUNIT_RE.captures_iter(code) {
+        if let Some(names) = captures.name("names") {
+            unit_names(code, source, names.start(), references);
+        }
+    }
+    units
+}
+
+/// The binding of a verification unit whose parenthesized context specification starts at
+/// `start`, or `None` for a formal parameter list.
+fn vunit_binding(
+    code: &[u8],
+    source: &[u8],
+    start: usize,
+    libraries: &[String],
+) -> Option<VhdlVunitBinding> {
+    let names = dotted_name(code, skip_python_space(code, start));
+    let &(_, names_end) = names.last()?;
+    let text = |(from, to): (usize, usize)| latin1(&code[from..to]);
+    let after_names = skip_python_space(code, names_end);
+    let ((library, entity), architecture, rest) = if code.get(after_names) == Some(&b'(') {
+        let architecture_start = skip_python_space(code, after_names + 1);
+        let architecture_end = identifier_end(code, architecture_start)?;
+        let close = skip_python_space(code, architecture_end);
+        if code.get(close) != Some(&b')') {
+            return None;
+        }
+        let names = match names[..] {
+            [entity] => (None, entity),
+            [library, entity, ..] => (Some(library), entity),
+            [] => return None,
+        };
+        (
+            names,
+            Some(text((architecture_start, architecture_end))),
+            close + 1,
+        )
+    } else {
+        let names = match names[..] {
+            [library, entity, ..]
+                if text(library) == "work" || libraries.contains(&text(library)) =>
+            {
+                (Some(library), entity)
+            },
+            [entity, ..] => (None, entity),
+            [] => return None,
+        };
+        (names, None, after_names)
+    };
+    // A formal parameter list continues with a name after its parameter specification.
+    if !matches!(
+        code.get(skip_python_space(code, rest)),
+        Some(&(b')' | b'.' | b'/'))
+    ) {
+        return None;
+    }
+    Some(VhdlVunitBinding {
+        library: library.map(text),
+        entity: text(entity),
+        spelling: latin1(&source[entity.0..entity.1]),
+        architecture,
+    })
+}
+
+/// Adds a reference for each unit that the inherit specifications at `start`, the start of the
+/// items of a verification unit, name.
+fn inherited_units(code: &[u8], source: &[u8], start: usize, references: &mut Vec<VhdlReference>) {
+    let mut position = start;
+    loop {
+        let mut word = skip_python_space(code, position);
+        let Some(mut word_end) = identifier_end(code, word) else {
+            return;
+        };
+        if &code[word..word_end] == b"nontransitive" {
+            word = skip_python_space(code, word_end);
+            let Some(end) = identifier_end(code, word) else {
+                return;
+            };
+            word_end = end;
+        }
+        if &code[word..word_end] != b"inherit" {
+            return;
+        }
+        match unit_names(code, source, word_end, references) {
+            Some(end) if code.get(end) == Some(&b';') => position = end + 1,
+            _ => return,
+        }
+    }
+}
+
+/// Adds a reference for each name of the comma-separated list of unit names, `v` or `lib.v`, at
+/// `start`, and returns the offset after the list, or `None` if a name is missing.
+fn unit_names(
+    code: &[u8],
+    source: &[u8],
+    start: usize,
+    references: &mut Vec<VhdlReference>,
+) -> Option<usize> {
+    let mut position = start;
+    loop {
+        let names = dotted_name(code, skip_python_space(code, position));
+        let (library, unit) = match names[..] {
+            [unit] => ("work".to_owned(), unit),
+            [library, unit] => (latin1(&code[library.0..library.1]), unit),
+            _ => return None,
+        };
+        references.push(
+            VhdlReference::new(
+                ReferenceType::VerificationUnit,
+                &library,
+                &latin1(&code[unit.0..unit.1]),
+                None,
+            )
+            .with_spelling(latin1(&source[unit.0..unit.1])),
+        );
+        let after = skip_python_space(code, unit.1);
+        if code.get(after) != Some(&b',') {
+            return Some(after);
+        }
+        position = after + 1;
+    }
 }

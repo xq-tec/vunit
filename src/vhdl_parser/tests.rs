@@ -907,3 +907,180 @@ end;
         ]
     );
 }
+
+fn binding(library: Option<&str>, entity: &str, architecture: Option<&str>) -> VhdlVunitBinding {
+    VhdlVunitBinding {
+        library: library.map(str::to_owned),
+        entity: entity.to_owned(),
+        spelling: entity.to_owned(),
+        architecture: architecture.map(str::to_owned),
+    }
+}
+
+fn vunit_references(design_file: &VhdlDesignFile) -> Vec<(&str, &str)> {
+    design_file
+        .references
+        .iter()
+        .filter(|reference| reference.reference_type == ReferenceType::VerificationUnit)
+        .map(|reference| (reference.library.as_str(), reference.design_unit.as_str()))
+        .collect()
+}
+
+/// Verification units of each type are found with their names and the design units that their
+/// bindings name, without the labels of an instance path.
+#[test]
+fn verification_units_and_their_bindings() {
+    let design_file = parse(
+        "\
+library rtl_lib;
+vunit plain (fifo) {
+  assert always a;
+}
+vprop with_arch (Fifo(RTL)) { }
+vmode default { default clock is rising_edge(clk); }
+vunit selected (rtl_lib.fifo(rtl)) { }
+vunit library_prefix (rtl_lib.fifo) { }
+vunit work_prefix (work.fifo.u_ram) { }
+vunit path (tb.dut.u_fifo) { }
+vunit path_with_arch (tb(sim)/dut) { }
+vunit formals (boolean b) { }
+vunit \\Odd Name\\ (fifo) { }
+",
+    );
+    let units: Vec<(VhdlVunitKind, &str, Option<VhdlVunitBinding>)> = design_file
+        .verification_units
+        .iter()
+        .map(|unit| (unit.kind, unit.identifier.as_str(), unit.binding.clone()))
+        .collect();
+    let with_spelling = |mut binding: VhdlVunitBinding, spelling: &str| {
+        binding.spelling = spelling.to_owned();
+        binding
+    };
+    assert_eq!(
+        units,
+        [
+            (
+                VhdlVunitKind::Vunit,
+                "plain",
+                Some(binding(None, "fifo", None))
+            ),
+            (
+                VhdlVunitKind::Vprop,
+                "with_arch",
+                Some(with_spelling(binding(None, "fifo", Some("rtl")), "Fifo"))
+            ),
+            (VhdlVunitKind::Vmode, "default", None),
+            (
+                VhdlVunitKind::Vunit,
+                "selected",
+                Some(binding(Some("rtl_lib"), "fifo", Some("rtl")))
+            ),
+            (
+                VhdlVunitKind::Vunit,
+                "library_prefix",
+                Some(binding(Some("rtl_lib"), "fifo", None))
+            ),
+            (
+                VhdlVunitKind::Vunit,
+                "work_prefix",
+                Some(binding(Some("work"), "fifo", None))
+            ),
+            (
+                VhdlVunitKind::Vunit,
+                "path",
+                Some(binding(None, "tb", None))
+            ),
+            (
+                VhdlVunitKind::Vunit,
+                "path_with_arch",
+                Some(binding(None, "tb", Some("sim")))
+            ),
+            (VhdlVunitKind::Vunit, "formals", None),
+            (
+                VhdlVunitKind::Vunit,
+                "\\odd name\\",
+                Some(binding(None, "fifo", None))
+            ),
+        ]
+    );
+    assert_eq!(design_file.verification_units[1].declared_name, "with_arch");
+    assert_eq!(
+        design_file.verification_units[9].declared_name,
+        "\\Odd Name\\"
+    );
+    assert_eq!(
+        design_file.verification_units[0].range.start,
+        Position::new(2, 7)
+    );
+}
+
+/// The inherit specifications at the start of a unit's items, also `nontransitive` ones and
+/// lists, are references to units, by simple names in `work`.
+#[test]
+fn inherit_specifications_are_references() {
+    let design_file = parse(
+        "\
+vunit checks (fifo) {
+  inherit common, lib.shared;
+  nontransitive inherit Extra;
+  assert always a;
+  signal inherit_me : bit;
+}
+vunit other {
+  inherit work.base;
+}
+",
+    );
+    assert_eq!(
+        vunit_references(&design_file),
+        [
+            ("work", "common"),
+            ("lib", "shared"),
+            ("work", "extra"),
+            ("work", "base")
+        ]
+    );
+    let extra = design_file
+        .references
+        .iter()
+        .find(|reference| reference.design_unit == "extra")
+        .unwrap();
+    assert_eq!(extra.spelling, "Extra");
+}
+
+/// The verification unit binding indications of a configuration are references to units, and a
+/// `use vunit_lib.x` clause isn't one.
+#[test]
+fn use_vunit_in_configurations_is_a_reference() {
+    let design_file = parse(
+        "\
+library vunit_lib;
+use vunit_lib.run_pkg.all;
+configuration cfg of tb is
+  use vunit work.tb_checks, lib.more;
+  for sim
+    for dut : fifo
+      use entity work.fifo(rtl);
+      use vunit fifo_checks;
+    end for;
+  end for;
+end configuration;
+",
+    );
+    assert_eq!(
+        vunit_references(&design_file),
+        [
+            ("work", "tb_checks"),
+            ("lib", "more"),
+            ("work", "fifo_checks")
+        ]
+    );
+    assert!(design_file.verification_units.is_empty());
+}
+
+/// Verification units in comments, which the parser blanks out, aren't found.
+#[test]
+fn verification_units_in_comments_are_not_found() {
+    let design_file = parse("-- vunit checks (fifo) {\n-- }\n");
+    assert!(design_file.verification_units.is_empty());
+}

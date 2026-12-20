@@ -7,6 +7,8 @@
 //!
 //! AI NOTICE: Generated, minimally reviewed.
 
+use serde_json::json;
+
 use super::*;
 use crate::builtins;
 use crate::sources::SourceCache;
@@ -62,6 +64,7 @@ impl Fixture {
                 layout: &self.layout,
                 project: &self.project,
                 targets,
+                vunits: &VunitSelection::default(),
                 simulator: &self.simulator,
             },
             state,
@@ -625,6 +628,7 @@ fn compile_keys_change_with_includes_and_sv_options() {
                 layout: &fixture.layout,
                 project: &project,
                 targets: &[id],
+                vunits: &VunitSelection::default(),
                 simulator: &fixture.simulator,
             },
             &CompileState::default(),
@@ -674,6 +678,7 @@ fn vhdl_only_projects_have_no_sv_arguments() {
             layout: &layout,
             project,
             targets: &targets,
+            vunits: &VunitSelection::default(),
             simulator: &simulator(),
         },
         &CompileState::default(),
@@ -1113,5 +1118,164 @@ fn a_vhdl_file_in_a_cycle_with_a_group_joins_it() {
             plan.files()[1].path.as_str(),
             plan.files()[2].path.as_str()
         ]
+    );
+}
+
+/// A project with a testbench of `ent`, a verification unit bound to `ent` and one without a
+/// binding in files of their own, and a `vprop` in another library, with its plan for the
+/// verification units `vunits`: the names of these files in it, sorted.
+fn vunit_plan(vunits: impl FnOnce(&Project, &Discovery) -> VunitSelection) -> Vec<String> {
+    let workspace = TempRoot::new();
+    workspace.write("src/tb.vhd", TB);
+    workspace.write(
+        "src/ent.vhd",
+        "entity ent is end entity;\narchitecture rtl of ent is begin end architecture;",
+    );
+    workspace.write("src/checks.vhd", "vunit ent_checks (ent) {\n}\n");
+    workspace.write("src/named.vhd", "vunit named {\n}\n");
+    workspace.write("other/props.vhd", "vprop props {\n}\n");
+    let builtins_dir = builtins::extract(&workspace.root.join("risim-out/builtins")).unwrap();
+    let mut spec = ProjectSpec::new();
+    spec.add_library("lib", ["src/*.vhd"]);
+    spec.add_library("other", ["other/*.vhd"]);
+    let loaded = build_project(
+        &workspace.root,
+        &spec,
+        &builtins_dir,
+        &mut SourceCache::new(),
+    );
+    let project = &loaded.project;
+    let discovery = crate::discovery::discover(project, &[]);
+    let targets = targets(project, &discovery);
+    let layout = OutputLayout::new(&workspace.root);
+    let selection = vunits(project, &discovery);
+    let plan = CompilePlan::new(
+        &PlanInput {
+            layout: &layout,
+            project,
+            targets: &targets,
+            vunits: &selection,
+            simulator: &simulator(),
+        },
+        &CompileState::default(),
+    );
+    assert_eq!(plan.errors, []);
+    let mut names: Vec<String> = names(&plan)
+        .into_iter()
+        .filter(|name| {
+            ["tb.vhd", "ent.vhd", "checks.vhd", "named.vhd", "props.vhd"].contains(&name.as_str())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// A verification unit that its header binds to a design unit of the compile set joins it with
+/// its file, unless no run binds automatically; those that `vunits` names join it either way.
+#[test]
+fn verification_units_join_the_compile_set() {
+    assert_eq!(
+        vunit_plan(|_, _| VunitSelection::default()),
+        ["checks.vhd", "ent.vhd", "tb.vhd"]
+    );
+    let named = |automatic: bool| {
+        move |project: &Project, discovery: &Discovery| {
+            let mut options = RunOptions::new();
+            options.insert("vunits".to_owned(), json!(["named", "Other.Props"]));
+            options.insert("no-vunits".to_owned(), json!(!automatic));
+            let sim_options = SimOptions {
+                run_options: Some(options),
+                ..SimOptions::default()
+            };
+            VunitSelection::of_runs(project, discovery, &RunOptions::new(), &sim_options, &[])
+        }
+    };
+    assert_eq!(
+        vunit_plan(named(true)),
+        ["checks.vhd", "ent.vhd", "named.vhd", "props.vhd", "tb.vhd"]
+    );
+    assert_eq!(
+        vunit_plan(named(false)),
+        ["ent.vhd", "named.vhd", "props.vhd", "tb.vhd"]
+    );
+}
+
+/// The selection takes the run options of every layer: the defaults, the project's, also without
+/// runs, and each request's over them; a name without a library is in the testbench's library,
+/// and an unknown name, or one of another kind of unit, is left out.
+#[test]
+fn the_vunit_selection_takes_every_layer_of_run_options() {
+    let workspace = TempRoot::new();
+    workspace.write("src/tb.vhd", TB);
+    workspace.write("src/ent.vhd", "entity ent is end entity;");
+    workspace.write("src/checks.vhd", "vunit checks {\n}\n");
+    workspace.write("src/default.vhd", "vmode default {\n}\n");
+    workspace.write("other/props.vhd", "vprop \\Props\\ {\n}\n");
+    let builtins_dir = builtins::extract(&workspace.root.join("risim-out/builtins")).unwrap();
+    let mut spec = ProjectSpec::new();
+    spec.add_library("lib", ["src/*.vhd"]);
+    spec.add_library("other", ["other/*.vhd"]);
+    let loaded = build_project(
+        &workspace.root,
+        &spec,
+        &builtins_dir,
+        &mut SourceCache::new(),
+    );
+    let project = &loaded.project;
+    let discovery = crate::discovery::discover(project, &[]);
+    let options =
+        |value: serde_json::Value| -> RunOptions { serde_json::from_value(value).unwrap() };
+    let file = |library: &str, name: &str| {
+        let library = project.find_library(library).unwrap();
+        project.library(library).primary_unit(name).unwrap().file
+    };
+    let select =
+        |defaults: &RunOptions, project_options: Option<RunOptions>, requests: &[&RunOptions]| {
+            let sim_options = SimOptions {
+                run_options: project_options,
+                ..SimOptions::default()
+            };
+            VunitSelection::of_runs(project, &discovery, defaults, &sim_options, requests)
+        };
+
+    assert_eq!(
+        select(&RunOptions::new(), None, &[]),
+        VunitSelection::default()
+    );
+    let off = options(json!({"no-vunits": true}));
+    assert!(!select(&off, None, &[]).automatic);
+    assert!(!select(&RunOptions::new(), Some(off.clone()), &[]).automatic);
+    let on = options(json!({"no-vunits": false}));
+    assert!(select(&off, None, &[&on]).automatic);
+    assert!(select(&off, Some(on), &[]).automatic);
+    let no_runs = |defaults: &RunOptions| {
+        VunitSelection::of_runs(
+            project,
+            &Discovery::default(),
+            defaults,
+            &SimOptions::default(),
+            &[],
+        )
+        .automatic
+    };
+    assert!(no_runs(&RunOptions::new()));
+    assert!(!no_runs(&off));
+
+    let named = options(
+        json!({"vunits": ["work.checks", "lib.CHECKS", "other.\\Props\\", "default", "ent", "missing"]}),
+    );
+    assert_eq!(
+        select(&RunOptions::new(), None, &[&named]).files,
+        [
+            file("lib", "checks"),
+            file("other", "\\props\\"),
+            file("lib", "default")
+        ]
+    );
+    let only_project = options(json!({"vunits": ["checks"]}));
+    let replaced = options(json!({"vunits": ["other.\\props\\"]}));
+    assert_eq!(
+        select(&RunOptions::new(), Some(only_project), &[&replaced]).files,
+        [file("lib", "checks"), file("other", "\\props\\")]
     );
 }
