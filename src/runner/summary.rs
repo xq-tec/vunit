@@ -4,7 +4,8 @@
 
 //! The run summary that risim-runner writes at its end into `run_summary.json` of the test's
 //! output directory (the run option `summary-path`), from which the digest of a failed test is
-//! built ([`crate::digest`]).
+//! built ([`crate::digest`]), and from which a passed or failed test takes the counts of its PSL
+//! directives ([`PslResults`]).
 //!
 //! These types mirror risim-runner's `src/summary.rs`, whose README § 5 documents the contract;
 //! vunit doesn't depend on riSim's crates.
@@ -16,6 +17,8 @@ use std::io;
 
 use camino::Utf8Path;
 use serde::Deserialize;
+
+use crate::store::PslResults;
 
 /// The version of the summary's format that this reader knows.
 pub(crate) const SUMMARY_VERSION: u32 = 1;
@@ -40,6 +43,9 @@ pub(crate) struct RunSummary {
     pub message: Option<String>,
     /// The printed reports per severity.
     pub counts: SummaryCounts,
+    /// The counts of the PSL directives; absent for a design without directives.
+    #[serde(default)]
+    pub psl: Option<PslResults>,
 }
 
 /// What ended a run.

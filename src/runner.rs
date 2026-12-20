@@ -102,6 +102,7 @@ use crate::spec::AssertLevel;
 use crate::spec::IeeeAsserts;
 use crate::spec::SimOptions;
 use crate::store::OutputLayout;
+use crate::store::PslResults;
 use crate::store::ResultStore;
 use crate::store::TestCounts;
 use crate::store::TestOutcome;
@@ -653,6 +654,9 @@ pub enum SimulationEvent {
         digest: Option<TestDigest>,
         /// The wave file of a passed or failed run that wrote one ([`PlannedTest::wave_file`]).
         wave_path: Option<Utf8PathBuf>,
+        /// The PSL counts of a passed or failed run of a design with directives, from its run
+        /// summary.
+        psl: Option<Box<PslResults>>,
     },
     /// A problem with a simulation: a spawn failure, an unreadable results file, or a pattern
     /// that matches nothing or can't run in GUI mode.
@@ -859,6 +863,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
                         seed: None,
                         digest: None,
                         wave_path: None,
+                        psl: None,
                     });
                 }
             },
@@ -1018,6 +1023,7 @@ fn cancelled_before_start(
         seed: None,
         digest: None,
         wave_path: None,
+        psl: None,
     });
     (TestOutcome::Cancelled, Vec::new())
 }
@@ -1040,7 +1046,8 @@ const fn stop_level(level: AssertLevel) -> ReportSeverity {
 /// was spawned, also if it is cancelled afterwards; a run that failed before has none.
 /// A failed test's result and event carry the digest of its `output.txt`, which also holds the
 /// message of a failure without an outcome.
-/// A passed or failed run's result and event carry its wave file, if it wrote one.
+/// A passed or failed run's result and event carry its wave file, if it wrote one, and the PSL
+/// counts of its run summary, if its design has directives.
 /// A run that asked for the last result's seed, which had none, adds a note to its diagnostics.
 async fn run_test(
     test: &PlannedTest,
@@ -1103,8 +1110,16 @@ async fn run_test(
         seed: seed.clone(),
         digest: None,
         wave_path: None,
+        psl: None,
     };
-    let (recorded, digest, wave_path) = record_result(test, context, result, ran).await;
+    let (
+        recorded,
+        Recorded {
+            digest,
+            wave_path,
+            psl,
+        },
+    ) = record_result(test, context, result, ran).await;
     if let Err(error) = recorded {
         diagnostics.push(Diagnostic::warning(format!(
             "failed to save the test results: {error}"
@@ -1124,52 +1139,70 @@ async fn run_test(
         seed,
         digest,
         wave_path,
+        psl,
     });
     (outcome, diagnostics, handover)
 }
 
-/// Completes `result` of a run of `test` with the digest of a failed run, and the wave file of a
-/// run that `ran` to a passed or failed outcome, records it, and returns how recording went, the
-/// digest, and the wave file.
+/// Completes `result` of a run of `test` with the digest of a failed run, and the wave file and
+/// the PSL counts of a run that `ran` to a passed or failed outcome, records it, and returns how
+/// recording went, the digest, the wave file, and the PSL counts.
 async fn record_result(
     test: &PlannedTest,
     context: &SimulationContext,
     mut result: TestResult,
     ran: bool,
-) -> (io::Result<()>, Option<TestDigest>, Option<Utf8PathBuf>) {
+) -> (io::Result<()>, Recorded) {
     // Reading `output.txt` and recording, which writes and syncs `results.json`, mustn't block
     // the runtime.
     let results = Arc::clone(&context.results);
     let name = test.name.clone();
     let outcome = result.outcome;
+    // A run that the simulator didn't finish, or that was cancelled, may have left a partial file
+    // and wrote no summary.
+    let finished = ran && matches!(outcome, TestOutcome::Passed | TestOutcome::Failed);
+    let summary_path = finished.then(|| test.paths.summary_file.clone());
     let digest_of = (outcome == TestOutcome::Failed).then(|| {
         (
             test.paths.output_file.clone(),
-            ran.then(|| test.paths.summary_file.clone()),
             stop_level(test.assert_level),
         )
     });
-    // A run that the simulator didn't finish, or that was cancelled, may have left a partial file.
-    let wave_of = (ran && matches!(outcome, TestOutcome::Passed | TestOutcome::Failed))
+    let wave_of = finished
         .then(|| test.wave_file(&context.run_defaults))
         .flatten();
     let recorded = task::spawn_blocking(move || {
+        let summary = summary_path.as_deref().and_then(summary::read);
         result.wave_path = wave_of.filter(|path| path.is_file());
-        result.digest = digest_of.and_then(|(path, summary_path, level)| {
-            let summary = summary_path.as_deref().and_then(summary::read);
+        result.digest = digest_of.and_then(|(path, level)| {
             read_digest_with(&path, level, summary.as_ref())
                 .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
                 .ok()
         });
-        let digest = result.digest.clone();
-        let wave_path = result.wave_path.clone();
-        (results.record(&name, result), digest, wave_path)
+        result.psl = summary.and_then(|summary| summary.psl);
+        let extras = Recorded {
+            digest: result.digest.clone(),
+            wave_path: result.wave_path.clone(),
+            psl: result.psl.clone().map(Box::new),
+        };
+        (results.record(&name, result), extras)
     })
     .await;
     match recorded {
         Ok(recorded) => recorded,
-        Err(error) => (Err(io::Error::other(error)), None, None),
+        Err(error) => (Err(io::Error::other(error)), Recorded::default()),
     }
+}
+
+/// What [`record_result`] added to a result, for [`SimulationEvent::TestFinished`].
+#[derive(Default)]
+struct Recorded {
+    /// The digest of a failed run.
+    digest: Option<TestDigest>,
+    /// The wave file of a passed or failed run.
+    wave_path: Option<Utf8PathBuf>,
+    /// The PSL counts of a passed or failed run.
+    psl: Option<Box<PslResults>>,
 }
 
 /// Prepares the output directory, runs the simulator with the run options of `lease`, and reads

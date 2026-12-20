@@ -921,6 +921,37 @@ pub struct TestResult {
     /// Like [`seed`](Self::seed), it always belongs to the result's run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wave_path: Option<Utf8PathBuf>,
+    /// The counts of the PSL directives of a passed or failed run, from its run summary; `None`
+    /// otherwise, for a design without directives, or without a summary.
+    ///
+    /// Like [`seed`](Self::seed), it always belongs to the result's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psl: Option<PslResults>,
+}
+
+/// The counts of the PSL directives of a run, from its run summary (risim-runner's README § 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PslResults {
+    /// The number of directive instances.
+    pub directives: u64,
+    /// The failed attempts of `assert` directives.
+    pub failures: u64,
+    /// The failed attempts of `assume` directives.
+    pub assumption_failures: u64,
+    /// The failures of `restrict` directives.
+    pub restriction_failures: u64,
+    /// Every cover directive, also those with no hits.
+    #[serde(default)]
+    pub covers: Vec<CoverResult>,
+}
+
+/// The hits of a cover directive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverResult {
+    /// The instance path of the directive, such as `:tb:dut:c_burst`.
+    pub path: String,
+    /// The number of ticks at which a match of its sequence ended.
+    pub hits: u64,
 }
 
 /// The last result of every testcase (`results.json`).
@@ -1164,6 +1195,7 @@ mod tests {
             seed: None,
             digest: None,
             wave_path: None,
+            psl: None,
         }
     }
 
@@ -1244,6 +1276,55 @@ mod tests {
         assert_eq!(results["lib.tb.a"].seed, None);
         assert_eq!(results["lib.tb.a"].digest, None);
         assert_eq!(results["lib.tb.a"].wave_path, None);
+        assert_eq!(results["lib.tb.a"].psl, None);
+    }
+
+    /// A passed result keeps its PSL counts in `results.json`, with the covers that no match
+    /// hit; a later one without them doesn't inherit them.
+    #[test]
+    fn results_keep_their_psl_counts() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let psl = PslResults {
+            directives: 3,
+            failures: 0,
+            assumption_failures: 0,
+            restriction_failures: 0,
+            covers: vec![
+                CoverResult {
+                    path: ":tb:c_burst".to_owned(),
+                    hits: 4,
+                },
+                CoverResult {
+                    path: ":tb:c_wrap".to_owned(),
+                    hits: 0,
+                },
+            ],
+        };
+        let covered = TestResult {
+            psl: Some(psl.clone()),
+            ..result(TestOutcome::Passed)
+        };
+        store.record("lib.tb.a", covered).unwrap();
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(
+            text.contains(
+                r#""covers":[{"path":":tb:c_burst","hits":4},{"path":":tb:c_wrap","hits":0}]"#
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"].psl,
+            Some(psl)
+        );
+        store
+            .record("lib.tb.a", result(TestOutcome::Failed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].psl, None);
+        let saved = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(!saved.contains("psl"), "{saved}");
     }
 
     /// A result keeps its wave file in `results.json`; a later one without a file doesn't
@@ -1447,6 +1528,7 @@ mod tests {
             seed: None,
             digest: None,
             wave_path: None,
+            psl: None,
         };
 
         // `risim-out/` is missing: nothing creates it.

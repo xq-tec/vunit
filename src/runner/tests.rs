@@ -16,6 +16,7 @@ use crate::simulator::RUN_OPTIONS_FORMAT;
 use crate::spec::ConfigurationSpec;
 use crate::spec::IeeeAsserts;
 use crate::spec::TestConfigSpec;
+use crate::store::CoverResult;
 use crate::test_support::TempRoot;
 use crate::test_support::add_vhdl;
 use crate::test_support::simulator;
@@ -631,7 +632,11 @@ const SUMMARY_EXAMPLE: &str = r#"{
     "time": {"fs": 1000000, "delta": 2},
     "preceding_text": "1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2."
   },
-  "counts": {"note": 0, "warning": 0, "error": 1, "failure": 1, "execution_error": 0}
+  "counts": {"note": 0, "warning": 0, "error": 1, "failure": 1, "execution_error": 0},
+  "psl": {
+    "directives": 3, "failures": 1, "assumption_failures": 0, "restriction_failures": 0,
+    "covers": [{"path": ":tb_fail:c_burst", "hits": 4}, {"path": ":tb_fail:c_wrap", "hits": 0}]
+  }
 }"#;
 
 #[test]
@@ -656,6 +661,25 @@ fn the_summary_example_is_read() {
     assert_eq!(stop.line, Some(85));
     assert_eq!(read.counts.error, 1);
     assert_eq!(read.counts.failure, 1);
+    assert_eq!(
+        read.psl,
+        Some(PslResults {
+            directives: 3,
+            failures: 1,
+            assumption_failures: 0,
+            restriction_failures: 0,
+            covers: vec![
+                CoverResult {
+                    path: ":tb_fail:c_burst".to_owned(),
+                    hits: 4,
+                },
+                CoverResult {
+                    path: ":tb_fail:c_wrap".to_owned(),
+                    hits: 0,
+                },
+            ],
+        })
+    );
 }
 
 #[test]
@@ -691,8 +715,8 @@ fn every_end_kind_is_read() {
         });
         let path = temp.write("run_summary.json", text.to_string());
         assert_eq!(
-            summary::read(&path).map(|read| read.end),
-            Some(expected),
+            summary::read(&path).map(|read| (read.end, read.psl)),
+            Some((expected, None)),
             "{text}"
         );
     }

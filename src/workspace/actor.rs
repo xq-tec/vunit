@@ -882,6 +882,7 @@ impl Actor {
                 seed,
                 digest,
                 wave_path,
+                psl,
             } => {
                 simulation.counts.record(outcome);
                 let tags = simulation.tags.clone();
@@ -895,6 +896,7 @@ impl Actor {
                     seed,
                     digest,
                     wave_path,
+                    psl,
                 });
             },
             SimulationEvent::Finished { counts } => {
