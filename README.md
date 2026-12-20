@@ -39,7 +39,8 @@ A workspace is opened from a `risim-config.toml`:
 # The options of the project: relaxed analysis and elaboration, the IEEE assertions that
 # simulations report, the optimization preset, and rows or groups of optimizations over it, the
 # snapshots, the budgets of every run, and its wave file; then the options of SystemVerilog and
-# Verilog files, and the encoding of all files. Only tables follow the header.
+# Verilog files, the encoding of all files, and PSL in the comments of VHDL files. Only tables
+# follow the header.
 [options]
 relaxed = true
 ieee-asserts = "warnings-off"
@@ -53,6 +54,7 @@ wave-signals = ["tb.dut.*", "tb.clk"]
 include-dirs = ["inc"]
 defines = { WIDTH = "8", DEBUG = true, "MAX(a,b)" = "((a)>(b)?(a):(b))" }
 encoding = "utf-8"
+psl-comments = true
 
 [options.opt]
 wake-guards = "off"
@@ -100,6 +102,7 @@ version = "1.4"
 - `keywords` is a version specifier of `` `begin_keywords `` (IEEE 1800 22.14), such as `"1800-2017"`, which replaces the default of the file's extension.
 - `default-timescale` is a time unit and precision in the form of the arguments of `` `timescale ``, such as `"1ns/1ps"`, for the design elements that set none, instead of 1ns/1ns; it reaches `risim analyze` normalized (`--default-timescale=1ns/1ps`), so equal values give equal compile keys.
 - `encoding` is `"utf-8"` or `"latin-1"`, the encoding of the library's files of both languages and of their include files; by default, VHDL files are Latin-1 and the others UTF-8.
+- `psl-comments = true` is `--psl-comments` for analysis: in the library's VHDL files, a line comment that starts with the word `psl` contributes the rest of its line as source (hydrolyze's `doc/parsing.md`); `false` in a library turns the project's off.
 
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
@@ -117,8 +120,8 @@ A package is a SystemVerilog package of its name, else a VHDL package declared w
 An instantiated name adds a library only if that library is the only other one that defines the name, the library itself defines it neither as a SystemVerilog definition nor as an entity, and the other library's VHDL files don't name the library in a library clause, which would form a cycle; precompiled libraries, whose units aren't scanned, are named in `sv-libraries`.
 Libraries that depend on each other in a cycle, also through VHDL files that name SystemVerilog units of another library, are a project error, which names the uses that formed it, and nothing is compiled; an explicit list breaks a cycle through the derived libraries.
 Instead of upstream's `include_dirs` and `defines` per file (`add_source_file`), these options are per library, as `risim analyze` takes them per call.
-The builtin libraries take the project's `relaxed` only (`Options::for_builtins`), and keep the default nesting limit, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
-`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
+The builtin libraries take the project's `relaxed` only (`Options::for_builtins`), and keep the default nesting limit and no PSL comments, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
+`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, `psl-comments`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
 
 Unknown keys and wrong types in the options tables are configuration errors at their keys or values; the rest of the file still loads.
 The former list `options = ["-frelaxed"]` and the former `[run]` table are errors that give the new spelling, and nothing of them is applied.

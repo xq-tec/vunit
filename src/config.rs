@@ -8,7 +8,8 @@
 //! # The options of the project: relaxed analysis and elaboration, the IEEE assertions that
 //! # simulations report, the optimization preset, and rows or groups of optimizations over it,
 //! # where dotted names are quoted, the snapshots, the budgets of every run, and its wave file;
-//! # then the options of SystemVerilog and Verilog files, and the encoding of all files.
+//! # then the options of SystemVerilog and Verilog files, the encoding of all files, and PSL in
+//! # the comments of VHDL files.
 //! # Only tables follow, since bare keys after the header would belong to `[options]`.
 //! [options]
 //! relaxed = true
@@ -28,6 +29,7 @@
 //! keywords = "1800-2017"
 //! default-timescale = "1ns/1ps"
 //! encoding = "utf-8"
+//! psl-comments = true
 //!
 //! [options.opt]
 //! wake-guards = "off"
@@ -41,7 +43,7 @@
 //! # own options over the project's.
 //! [libraries.my_lib]
 //! files = ["src/**/*.vhd", "tb/*.vhd"]
-//! options = { defines = { DEBUG = false }, keywords = "1364-2005" }
+//! options = { defines = { DEBUG = false }, keywords = "1364-2005", psl-comments = false }
 //!
 //! # The riSim toolchain that the launcher runs for the workspace; ignored here.
 //! [toolchain]
@@ -72,8 +74,8 @@
 //! simulation reports ([`SimOptions::ieee_asserts`]), and is no run option either, since every
 //! simulation sets the run option of that name.
 //!
-//! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, and `encoding`
-//! can be set in `[libraries.NAME.options]` too, where they go over the project's
+//! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, `encoding`, and
+//! `psl-comments` can be set in `[libraries.NAME.options]` too, where they go over the project's
 //! ([`Options::for_library`]):
 //! - `include-dirs` is a list of directories relative to the workspace root;
 //! - `defines` is a table of macros by name, optionally with formal arguments (`"MAX(a,b)"`),
@@ -82,7 +84,10 @@
 //! - `compilation-unit` is `"file"` or `"library"`, `keywords` one of [`KEYWORD_VERSIONS`], and
 //!   `encoding` `"utf-8"` or `"latin-1"`;
 //! - `default-timescale` is a time unit and precision as `` `timescale `` takes them, such as
-//!   `"1ns/1ps"` ([`TimeScale`]).
+//!   `"1ns/1ps"` ([`TimeScale`]);
+//! - `psl-comments`, `true` or `false`, is `--psl-comments` for the VHDL files: a line comment that
+//!   starts with the word `psl` contributes the rest of its line as source
+//!   ([`Options::psl_comments`]); `false` in a library turns the project's off.
 //!
 //! `sv-libraries`, a list of the project's libraries, is library level only, and the other keys
 //! of `[options]` are project level only.
@@ -270,13 +275,14 @@ const SV_EVALUATION_LIMITS: &str = "sv-evaluation-limits";
 const SV_EVALUATION_LIMIT_NAMES: [&str; 4] = ["statements", "calls", "elements", "iterations"];
 
 /// The keys of `[options]` that a library can set too.
-const SHARED_KEYS: [&str; 6] = [
+const SHARED_KEYS: [&str; 7] = [
     "include-dirs",
     "defines",
     "compilation-unit",
     "keywords",
     "default-timescale",
     "encoding",
+    "psl-comments",
 ];
 
 /// The key of `[libraries.NAME.options]` that is library level only.
@@ -1105,6 +1111,14 @@ impl Parser<'_> {
                 }
                 options.encoding = encoding.or(options.encoding);
             },
+            "psl-comments" => {
+                if let toml::Value::Boolean(on) = entry {
+                    options.psl_comments = Some(on);
+                } else {
+                    let message = format!("{what} is true or false, not {entry}");
+                    self.diagnostic(Severity::Error, message, value_span);
+                }
+            },
             _ => unreachable!("'{key}' isn't a shared option"),
         }
     }
@@ -1674,7 +1688,8 @@ files = []
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, \
                      max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding",
+                     defines, compilation-unit, keywords, default-timescale, encoding, \
+                     psl-comments",
                     Some(Position::new(2, 1))
                 ),
                 (
@@ -1684,7 +1699,8 @@ files = []
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, \
                      max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding",
+                     defines, compilation-unit, keywords, default-timescale, encoding, \
+                     psl-comments",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1783,8 +1799,8 @@ files = []
                  snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
                  timeout, max-time, max-deltas, max-stack-size, max-call-depth, wave, \
                  wave-signals, wave-depth, ieee-asserts, include-dirs, defines, compilation-unit, \
-                 keywords, default-timescale, encoding; keys after the [options] header belong \
-                 to it, so put them above the header, or write options = { … }",
+                 keywords, default-timescale, encoding, psl-comments; keys after the [options] \
+                 header belong to it, so put them above the header, or write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -1856,7 +1872,7 @@ options = 1
                     Severity::Error,
                     "unknown option 'include' in [libraries.lib.options]; expected one of: \
                      include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding, sv-libraries",
+                     encoding, psl-comments, sv-libraries",
                     Some(Position::new(8, 1))
                 ),
                 (
@@ -1931,6 +1947,7 @@ sv-libraries = ["A", "vunit_lib"]
             Options {
                 relaxed: false,
                 max_nesting_depth: None,
+                psl_comments: None,
                 include_dirs: Some(vec![
                     IncludeDir {
                         path: "inc".into(),
@@ -1966,6 +1983,7 @@ sv-libraries = ["A", "vunit_lib"]
             Options {
                 relaxed: false,
                 max_nesting_depth: None,
+                psl_comments: None,
                 include_dirs: Some(Vec::new()),
                 defines: BTreeMap::from([
                     ("WIDTH".to_owned(), Define::text("16")),
@@ -2899,6 +2917,64 @@ wake-guards = "off"
         );
     }
 
+    /// `psl-comments` is a boolean of `[options]` and of a library's options, where it goes over
+    /// the project's, and becomes `--psl-comments`; another value is an error at the value.
+    #[test]
+    fn psl_comments_are_valid_in_both_tables() {
+        let config = parse_str(
+            r"
+[options]
+psl-comments = true
+
+[libraries.a]
+files = []
+
+[libraries.b]
+files = []
+options = { psl-comments = false }
+
+[libraries.c]
+files = []
+options = { psl-comments = true }
+",
+        );
+        assert_eq!(messages(&config), []);
+        let spec = config.spec.unwrap();
+        assert_eq!(spec.options.psl_comments, Some(true));
+        assert_eq!(spec.options.analyze_args(), ["--psl-comments"]);
+        assert_eq!(spec.sim_options.run_options, Some(RunOptions::new()));
+        let merged = |name| spec.options.for_library(own_options(&spec, name));
+        assert_eq!(merged("a").analyze_args(), ["--psl-comments"]);
+        assert_eq!(merged("b").psl_comments, Some(false));
+        assert_eq!(merged("b").analyze_args(), Vec::<String>::new());
+        assert_eq!(merged("c").analyze_args(), ["--psl-comments"]);
+        // The builtin libraries don't take it.
+        assert_eq!(spec.options.for_builtins().psl_comments, None);
+
+        let library = parse_str("[libraries.lib]\nfiles = []\noptions = { psl-comments = true }\n");
+        assert_eq!(messages(&library), []);
+        let library_spec = library.spec.unwrap();
+        assert_eq!(library_spec.options.psl_comments, None);
+        assert_eq!(
+            library_spec
+                .options
+                .for_library(own_options(&library_spec, "lib"))
+                .analyze_args(),
+            ["--psl-comments"]
+        );
+
+        let invalid = parse_str("[options]\npsl-comments = \"yes\"\n");
+        assert_eq!(
+            messages(&invalid),
+            [(
+                Severity::Error,
+                "'psl-comments' in [options] is true or false, not \"yes\"",
+                Some(Position::new(2, 16))
+            )]
+        );
+        assert_eq!(invalid.spec.unwrap().options.psl_comments, None);
+    }
+
     /// `max-nesting-depth` of `[options]` becomes the analysis option, an integer from 64 to
     /// 10000, and no run option; another value is an error at the value, and in a library's
     /// options, the key is a project option.
@@ -3273,7 +3349,8 @@ loops = "on"
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, \
                      max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding",
+                     defines, compilation-unit, keywords, default-timescale, encoding, \
+                     psl-comments",
                     Some(Position::new(3, 1))
                 ),
                 (
