@@ -86,6 +86,7 @@ version = "1.4"
 - `skipped-constructs` is the run option of the same name, `"warn"` or `"error"`: whether the SystemVerilog verification constructs that riSim skips, such as concurrent assertions, warn or are elaboration errors.
 - `sv-evaluation-limits` is the run option of the same name, a table of the limits of riSim's constant evaluation of SystemVerilog elaboration that it raises or lowers, `statements`, `calls`, `elements`, and `iterations`, each an integer from 1 to 4294967295, such as `sv-evaluation-limits = { statements = 4000000 }` or `[options.sv-evaluation-limits]`.
   An unknown limit or a value out of range is an error and is left out; a later layer of run options, such as those of a configuration, replaces the table as a whole.
+- `vunits` is the run option of the same name, a list of the PSL verification units that each run binds besides the automatic ones, such as `vunits = ["lib.checks"]`, and `no-vunits = true` the run option `no-vunits`, which turns the automatic binding off; `no-vunits = false` is the same as no key.
 - `timeout`, `max-time`, and `max-deltas` are the budgets of every run, the run options of the same name: `timeout` is a number of seconds of running time, `max-time` a simulation time as a string (`"10 ms"`), and `max-deltas` an integer, the most delta cycles of one time step.
   A run that exceeds one fails, and its digest's `end` names the budget.
 - `max-stack-size` is the run option of the same name, an integer: the most memory of the call stack of each process in MiB, beyond which a subprogram call is an error, such as a recursion without end.
@@ -112,7 +113,7 @@ Two names that differ only in case are an error, also two extended ones such as 
 The library's directory under `risim-out/libraries/` and its archive have the file name that `risim analyze` gives the archive, such as `%E4lib` for `ÄLib` and `%5C%4Dy%20%4Cib%5C` for `\My Lib\`, and `risim analyze` and `risim-runner` get the name as configured.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
-`relaxed`, `max-nesting-depth`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, `max-call-depth`, and the wave keys are project level only.
+`relaxed`, `max-nesting-depth`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, `max-stack-size`, `max-call-depth`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.

@@ -55,7 +55,8 @@
 //! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
 //! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
 //! `skipped-constructs`, `sv-evaluation-limits` (a table of limits, which a later layer replaces
-//! as a whole), `timeout`, `max-time`, `max-deltas`, `max-stack-size`, `max-call-depth`, `wave`,
+//! as a whole), `vunits` (a list of PSL verification units `[LIBRARY.]NAME`), `no-vunits`,
+//! `timeout`, `max-time`, `max-deltas`, `max-stack-size`, `max-call-depth`, `wave`,
 //! `wave-signals`, `wave-depth`, and `opt.<name>` of every simulation
 //! ([`SimOptions::run_options`]); the run options of a configuration go over them
 //! ([`SimOptions::overridden_by`]).
@@ -67,7 +68,7 @@
 //! string.
 //! `wave-path` is no key: every simulation with `wave` writes `wave.<format>` into its output
 //! directory ([`crate::simulator::wave_file`]).
-//! `relaxed = false` and `unbuffered-reads = false` are the same as no key.
+//! `relaxed = false`, `unbuffered-reads = false`, and `no-vunits = false` are the same as no key.
 //! `max-nesting-depth`, an integer from 64 to 10000, is the nesting limit of VHDL analysis
 //! ([`Options::max_nesting_depth`]), and no run option.
 //! `ieee-asserts`, `"enable"`, `"warnings-off"`, or `"disable"`, sets which IEEE assertions every
@@ -171,8 +172,8 @@ pub struct ReadError {
 ///
 /// `check_run_options` checks the run options of its `[options]` table (`relaxed`,
 /// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`,
-/// `sv-evaluation-limits`, the budgets, and the wave keys), one key at a time; a key that it
-/// rejects is an error and isn't applied.
+/// `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, and the wave keys), one key at a
+/// time; a key that it rejects is an error and isn't applied.
 ///
 /// # Errors
 ///
@@ -220,7 +221,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 
 /// The keys of `[options]` that are project level only: the run options, `max-nesting-depth`,
 /// which only analysis takes, and `ieee-asserts`, which every simulation sets.
-const PROJECT_KEYS: [&str; 20] = [
+const PROJECT_KEYS: [&str; 22] = [
     "relaxed",
     MAX_NESTING_DEPTH,
     "opt-level",
@@ -232,6 +233,8 @@ const PROJECT_KEYS: [&str; 20] = [
     "unbuffered-reads",
     SKIPPED_CONSTRUCTS,
     SV_EVALUATION_LIMITS,
+    VUNITS,
+    "no-vunits",
     "timeout",
     "max-time",
     "max-deltas",
@@ -270,6 +273,10 @@ const SKIPPED_CONSTRUCTS: &str = "skipped-constructs";
 /// The run option of the limits of riSim's constant evaluation of SystemVerilog elaboration, a
 /// table of [`SV_EVALUATION_LIMIT_NAMES`].
 const SV_EVALUATION_LIMITS: &str = "sv-evaluation-limits";
+
+/// The run option of the PSL verification units that every simulation binds besides the bound
+/// ones, a list of names `[LIBRARY.]NAME`.
+const VUNITS: &str = "vunits";
 
 /// The limits of [`SV_EVALUATION_LIMITS`].
 const SV_EVALUATION_LIMIT_NAMES: [&str; 4] = ["statements", "calls", "elements", "iterations"];
@@ -610,7 +617,7 @@ impl Parser<'_> {
                     options.max_nesting_depth = self.nesting_depth_option(&entry, value_span);
                 },
                 IEEE_ASSERTS => *ieee_asserts = self.ieee_asserts_option(&entry, value_span),
-                "unbuffered-reads" => {
+                "unbuffered-reads" | "no-vunits" => {
                     self.flag_option(key, &entry, value_span, run_options);
                 },
                 "opt-level" => {
@@ -643,6 +650,7 @@ impl Parser<'_> {
                     self.typed_option(key, &entry, value_span, run_options);
                 },
                 WAVE_SIGNALS => self.wave_signals_option(key, entry, value_span, run_options),
+                VUNITS => self.vunits_option(key, entry, value_span, run_options),
                 WAVE_PATH => self.diagnostic(
                     Severity::Error,
                     format!(
@@ -809,6 +817,32 @@ impl Parser<'_> {
             return;
         };
         self.run_option(key, globs.into(), &what, span, run_options);
+    }
+
+    /// Adds the key `key`, `vunits`, of `[options]` with the value `entry` at `span` to
+    /// `run_options` as the run option of the same name, if it is a list of strings and the check
+    /// accepts it.
+    fn vunits_option(
+        &mut self,
+        key: String,
+        entry: toml::Value,
+        span: Option<ops::Range<usize>>,
+        run_options: &mut RunOptions,
+    ) {
+        let what = format!("'{key}' in [options]");
+        let names = match entry {
+            toml::Value::Array(list) if list.iter().all(toml::Value::is_str) => list
+                .into_iter()
+                .filter_map(|name| name.as_str().map(|name| name.to_owned().into()))
+                .collect::<Vec<serde_json::Value>>(),
+            _ => {
+                let message =
+                    format!("{what} is a list of verification units, such as [\"lib.checks\"]");
+                self.diagnostic(Severity::Error, message, span);
+                return;
+            },
+        };
+        self.run_option(key, names.into(), &what, span, run_options);
     }
 
     /// Adds the key `key`, `skipped-constructs`, of `[options]` with the value `entry` at `span`
@@ -1686,10 +1720,10 @@ files = []
                     "unknown option 'colour' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, \
-                     max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding, \
-                     psl-comments",
+                     sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
+                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
+                     ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding, psl-comments",
                     Some(Position::new(2, 1))
                 ),
                 (
@@ -1697,10 +1731,10 @@ files = []
                     "unknown option 'top' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, \
-                     max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding, \
-                     psl-comments",
+                     sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
+                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
+                     ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding, psl-comments",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1797,10 +1831,11 @@ files = []
                 "unknown option 'libraries' in [options]; expected one of: relaxed, \
                  max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
                  snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
-                 timeout, max-time, max-deltas, max-stack-size, max-call-depth, wave, \
-                 wave-signals, wave-depth, ieee-asserts, include-dirs, defines, compilation-unit, \
-                 keywords, default-timescale, encoding, psl-comments; keys after the [options] \
-                 header belong to it, so put them above the header, or write options = { … }",
+                 vunits, no-vunits, timeout, max-time, max-deltas, max-stack-size, \
+                 max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
+                 defines, compilation-unit, keywords, default-timescale, encoding, psl-comments; \
+                 keys after the [options] header belong to it, so put them above the header, or \
+                 write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -3210,6 +3245,50 @@ options = { psl-comments = true }
         );
     }
 
+    /// `vunits`, a list of names, and `no-vunits`, a flag, become the run options of the same
+    /// names; a `vunits` that isn't a list of strings is an error at the value, and is left out.
+    #[test]
+    fn options_table_takes_vunits() {
+        let config =
+            parse_str("[options]\nvunits = [\"lib.checks\", \"props\"]\nno-vunits = true\n");
+        assert_eq!(messages(&config), []);
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([
+                (
+                    "vunits".to_owned(),
+                    serde_json::json!(["lib.checks", "props"])
+                ),
+                ("no-vunits".to_owned(), true.into()),
+            ]))
+        );
+        for (value, column) in [("\"lib.checks\"", 10), ("[1]", 10)] {
+            let wrong = parse_str(&format!("[options]\nvunits = {value}\n"));
+            assert_eq!(
+                messages(&wrong),
+                [(
+                    Severity::Error,
+                    "'vunits' in [options] is a list of verification units, such as \
+                     [\"lib.checks\"]",
+                    Some(Position::new(2, column))
+                )]
+            );
+            assert_eq!(
+                wrong.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::new())
+            );
+        }
+        let library = parse_str("[libraries.lib]\nfiles = []\noptions = { no-vunits = true }\n");
+        assert_eq!(
+            messages(&library),
+            [(
+                Severity::Error,
+                "'no-vunits' is a project option; set it in [options]",
+                Some(Position::new(3, 13))
+            )]
+        );
+    }
+
     /// `sv-evaluation-limits` is a table of limits, inline or as `[options.sv-evaluation-limits]`,
     /// which becomes the run option of the same name; a value that isn't a table, an unknown
     /// limit, and a value that isn't an integer from 1 to 4294967295 are errors and are left out.
@@ -3347,10 +3426,10 @@ loops = "on"
                     "unknown option 'finish-after' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     sv-evaluation-limits, timeout, max-time, max-deltas, max-stack-size, \
-                     max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                     defines, compilation-unit, keywords, default-timescale, encoding, \
-                     psl-comments",
+                     sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
+                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
+                     ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
+                     default-timescale, encoding, psl-comments",
                     Some(Position::new(3, 1))
                 ),
                 (
