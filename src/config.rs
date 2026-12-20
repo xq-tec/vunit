@@ -88,7 +88,9 @@
 //!   `"1ns/1ps"` ([`TimeScale`]);
 //! - `psl-comments`, `true` or `false`, is `--psl-comments` for the VHDL files: a line comment that
 //!   starts with the word `psl` contributes the rest of its line as source
-//!   ([`Options::psl_comments`]); `false` in a library turns the project's off.
+//!   ([`Options::psl_comments`]); `false` in a library turns the project's off; verification
+//!   units in such comments don't add their files to the compile set, since
+//!   [`crate::vhdl_parser`] doesn't read comments.
 //!
 //! `sv-libraries`, a list of the project's libraries, is library level only, and the other keys
 //! of `[options]` are project level only.

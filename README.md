@@ -104,6 +104,7 @@ version = "1.4"
 - `default-timescale` is a time unit and precision in the form of the arguments of `` `timescale ``, such as `"1ns/1ps"`, for the design elements that set none, instead of 1ns/1ns; it reaches `risim analyze` normalized (`--default-timescale=1ns/1ps`), so equal values give equal compile keys.
 - `encoding` is `"utf-8"` or `"latin-1"`, the encoding of the library's files of both languages and of their include files; by default, VHDL files are Latin-1 and the others UTF-8.
 - `psl-comments = true` is `--psl-comments` for analysis: in the library's VHDL files, a line comment that starts with the word `psl` contributes the rest of its line as source (hydrolyze's `doc/parsing.md`); `false` in a library turns the project's off.
+  Verification units in such comments don't add their files to the compile set (see below).
 
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
@@ -197,6 +198,7 @@ The runner names the format of the object in `--version` (`run options format N`
 
 The compile set is what the testbenches need, and every SystemVerilog and Verilog file, since VUnit's SystemVerilog testbenches don't run yet.
 It also has the files of the PSL verification units that apply to it, although nothing depends on them (`Project::needed_files`): the units bound in their headers to an entity, or an architecture, of the compile set, unless every run sets `no-vunits`, the units that `vunits` of a run names, the `vmode default` of each library of the compile set, and what these need, such as the units that they inherit; the `use vunit` of a configuration makes its file depend on the units it names.
+The parser finds the units in the text without its comments (`vhdl_parser`), so a unit written in `-- psl` comments (`psl-comments`) is compiled only if its file is in the compile set for another reason.
 The consecutive files of one library that need compiling are analyzed by one `risim analyze`, with the library's arguments and `--prune`, which prints its reports as JSON lines (`--message-format=json`); a library's batches wait for the libraries of its `--sv-library` arguments, which leave out a library with neither files to compile nor a precompiled archive, since it has nothing for SystemVerilog to find, and for the libraries of the project that the library clauses of its VHDL files name, since analysis needs their archives even when no reference makes a file depend on theirs, as for a component bound to a SystemVerilog module.
 Each report goes to the file of its location, or, for one in an include file, to the file of the batch that includes it, while keeping its location; a file whose design units the call made obsolete is compiled again.
 With `--prune`, a file removes the design units that it no longer defines; and since `risim analyze` keeps the design units of a file that no call names, a compile first prunes the compiled files that were deleted and left the project, with one `--prune` call per library, while a file that left the project but still exists keeps its design units.
