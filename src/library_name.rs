@@ -170,7 +170,7 @@ fn is_basic_identifier(text: &str) -> bool {
 
 /// Returns `text` with its Latin-1 uppercase letters in lowercase: `A` to `Z`, and `À` to `Þ`
 /// without `×`; `ß` and `ÿ` have no uppercase form.
-fn lowercase_latin1(text: &str) -> String {
+pub(crate) fn lowercase_latin1(text: &str) -> String {
     text.chars()
         .map(|character| match character {
             'A'..='Z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{de}' => {

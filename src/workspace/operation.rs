@@ -108,6 +108,14 @@ impl Operation {
         }
     }
 
+    /// The requests of a simulate operation; none for a compile operation.
+    pub(super) fn requests(&self) -> &[SimulationRequest] {
+        match self {
+            Self::Compile { .. } => &[],
+            Self::Simulate { requests, .. } => requests,
+        }
+    }
+
     /// The requests and the thread limit of a simulate operation, the tags, and the process
     /// limit.
     fn into_parts(

@@ -11,8 +11,8 @@
 //! [`Options`] are the options of analysis, of the project and of each library: a library's key
 //! replaces the project's, except `defines`, which merge by name ([`Options::for_library`]).
 //! The builtin libraries take `relaxed` only ([`Options::for_builtins`]), and a library without
-//! SystemVerilog or Verilog files takes `relaxed`, `max_nesting_depth`, and `encoding` only
-//! ([`Options::without_sv_keys`]).
+//! SystemVerilog or Verilog files takes `relaxed`, `max_nesting_depth`, `psl_comments`, and
+//! `encoding` only ([`Options::without_sv_keys`]).
 //!
 //! AI NOTICE: Generated, minimally reviewed.
 
@@ -205,9 +205,9 @@ pub struct PatternLocation {
 ///
 /// They hold what analysis needs; the run options of the same table, such as `opt-level`, are
 /// in [`SimOptions::run_options`].
-/// Apart from `relaxed`, `max_nesting_depth`, and `encoding`, they are options of SystemVerilog
-/// and Verilog files only, which reach `risim analyze` only for libraries with such files
-/// ([`Options::without_sv_keys`]).
+/// Apart from `relaxed`, `max_nesting_depth`, `psl_comments`, and `encoding`, they are options of
+/// SystemVerilog and Verilog files only, which reach `risim analyze` only for libraries with such
+/// files ([`Options::without_sv_keys`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     /// Relaxed analysis (`--relaxed`); project level only.
@@ -219,6 +219,10 @@ pub struct Options {
     /// `--max-nesting-depth`), from 64 to 10000, or the default of `risim analyze`, 64; project
     /// level only.
     pub max_nesting_depth: Option<u32>,
+    /// Whether the PSL text of `-- psl` comments in VHDL files is analyzed (`psl-comments`,
+    /// `--psl-comments`); a library's goes over the project's, so `false` in a library turns the
+    /// project's off.
+    pub psl_comments: Option<bool>,
     /// The directories that a quoted `` `include `` searches (`include-dirs`), in order; a
     /// library's replace the project's.
     pub include_dirs: Option<Vec<IncludeDir>>,
@@ -246,13 +250,14 @@ impl Options {
     /// without those of the defaults.
     ///
     /// The order is fixed, so that equal options give equal arguments: `--relaxed`,
-    /// `--max-nesting-depth`, `--encoding`, `--keywords`, `--compilation-unit`,
+    /// `--max-nesting-depth`, `--psl-comments`, `--encoding`, `--keywords`, `--compilation-unit`,
     /// `--default-timescale`, each include directory, each define by name (without the removed
     /// ones), and each SystemVerilog library.
     pub fn analyze_args(&self) -> Vec<String> {
         let Self {
             relaxed,
             max_nesting_depth,
+            psl_comments,
             include_dirs,
             defines,
             compilation_unit,
@@ -267,6 +272,9 @@ impl Options {
         }
         if let Some(depth) = max_nesting_depth {
             args.push(format!("--max-nesting-depth={depth}"));
+        }
+        if *psl_comments == Some(true) {
+            args.push("--psl-comments".to_owned());
         }
         if let Some(encoding) = encoding {
             args.push(format!("--encoding={}", encoding.name()));
@@ -304,8 +312,9 @@ impl Options {
 
     /// The options of a library whose own options are `library`, with these as the project's.
     ///
-    /// A key of the library replaces the project's, except `defines`, which go over the
-    /// project's by name, where [`Define::Removed`] drops the project's define of that name.
+    /// A key of the library replaces the project's, also `psl_comments`, except `defines`, which
+    /// go over the project's by name, where [`Define::Removed`] drops the project's define of that
+    /// name.
     /// `relaxed` and `max_nesting_depth` are the project's, and `sv_libraries` the library's, since
     /// each is set at one level only.
     #[must_use]
@@ -313,6 +322,7 @@ impl Options {
         let Self {
             relaxed: _,
             max_nesting_depth: _,
+            psl_comments,
             include_dirs,
             defines,
             compilation_unit,
@@ -335,6 +345,7 @@ impl Options {
         Self {
             relaxed: self.relaxed,
             max_nesting_depth: self.max_nesting_depth,
+            psl_comments: psl_comments.or(self.psl_comments),
             include_dirs: include_dirs.clone().or_else(|| self.include_dirs.clone()),
             defines: merged,
             compilation_unit: compilation_unit.or(self.compilation_unit),
@@ -356,7 +367,8 @@ impl Options {
     }
 
     /// These options without the keys of SystemVerilog and Verilog files, such as `keywords`
-    /// and `default-timescale`: `relaxed`, `max_nesting_depth`, and `encoding` only.
+    /// and `default-timescale`: `relaxed`, `max_nesting_depth`, `psl_comments`, and `encoding`
+    /// only.
     ///
     /// A library without such files is analyzed with these, so that its arguments, and with
     /// them its compile keys, don't depend on the other keys.
@@ -365,6 +377,7 @@ impl Options {
         Self {
             relaxed: self.relaxed,
             max_nesting_depth: self.max_nesting_depth,
+            psl_comments: self.psl_comments,
             encoding: self.encoding,
             ..Self::default()
         }
@@ -847,6 +860,7 @@ mod tests {
         Options {
             relaxed: true,
             max_nesting_depth: Some(1000),
+            psl_comments: Some(true),
             include_dirs: Some(vec![IncludeDir::new("/inc/b"), IncludeDir::new("/inc/a")]),
             defines: BTreeMap::from([
                 ("WIDTH".to_owned(), Define::text("8")),
@@ -877,6 +891,7 @@ mod tests {
             [
                 "--relaxed",
                 "--max-nesting-depth=1000",
+                "--psl-comments",
                 "--encoding=latin-1",
                 "--keywords=1800-2017",
                 "--compilation-unit=library",
@@ -892,6 +907,7 @@ mod tests {
         );
         // The defaults are omitted.
         let defaults = Options {
+            psl_comments: Some(false),
             include_dirs: Some(Vec::new()),
             compilation_unit: Some(CompilationUnit::File),
             sv_libraries: Some(Vec::new()),
@@ -917,6 +933,7 @@ mod tests {
         let project = Options {
             relaxed: true,
             max_nesting_depth: Some(200),
+            psl_comments: Some(true),
             include_dirs: Some(vec![IncludeDir::new("project")]),
             defines: BTreeMap::from([
                 ("WIDTH".to_owned(), Define::text("8")),
@@ -951,6 +968,7 @@ mod tests {
             Options {
                 relaxed: true,
                 max_nesting_depth: Some(200),
+                psl_comments: Some(true),
                 include_dirs: Some(vec![IncludeDir::new("library")]),
                 defines: BTreeMap::from([
                     ("WIDTH".to_owned(), Define::text("16")),
@@ -965,6 +983,17 @@ mod tests {
             }
         );
 
+        // A library's `psl_comments` goes over the project's.
+        let off = Options {
+            psl_comments: Some(false),
+            ..Options::default()
+        };
+        assert_eq!(project.for_library(&off).psl_comments, Some(false));
+        assert_eq!(
+            Options::default().for_library(&every_key()).psl_comments,
+            Some(true)
+        );
+
         // `relaxed` and `max_nesting_depth` stay the project's.
         assert!(!Options::default().for_library(&relaxed()).relaxed);
         assert_eq!(
@@ -976,12 +1005,13 @@ mod tests {
     }
 
     #[test]
-    fn without_sv_keys_keeps_relaxed_and_encoding() {
+    fn without_sv_keys_keeps_the_vhdl_keys() {
         assert_eq!(
             every_key().without_sv_keys(),
             Options {
                 relaxed: true,
                 max_nesting_depth: Some(1000),
+                psl_comments: Some(true),
                 encoding: Some(Encoding::Latin1),
                 ..Options::default()
             }
@@ -991,6 +1021,7 @@ mod tests {
             [
                 "--relaxed",
                 "--max-nesting-depth=1000",
+                "--psl-comments",
                 "--encoding=latin-1"
             ]
         );

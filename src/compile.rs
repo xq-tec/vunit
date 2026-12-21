@@ -10,7 +10,9 @@
 //! - **Compile set:** the testbench files, the files that declare the VHDL configurations the
 //!   test runs elaborate, and everything they need, following implementation dependencies.
 //!   VHDL files no testbench uses aren't compiled. Every SystemVerilog and Verilog file is
-//!   compiled, since their testbenches don't run yet ([`targets`]).
+//!   compiled, since their testbenches don't run yet ([`targets`]). The PSL verification units
+//!   that apply to the compile set join it with their files ([`Project::needed_files`]), as do
+//!   those that the run option `vunits` of a run names ([`VunitSelection`]).
 //! - **Recompile decision:** every file gets a compile key, a Merkle-style hash over its
 //!   contents, the contents of the files its includes found (or that they found none), its
 //!   standard, its library's `risim analyze` arguments ([`Project::analyze_args`]), the
@@ -89,11 +91,14 @@ use crate::project::UnitKind;
 use crate::runtime::ProcessLimit;
 use crate::simulator;
 use crate::simulator::CompileArgs;
+use crate::simulator::RunOptions;
 use crate::simulator::Simulator;
 use crate::simulator::SimulatorIdentity;
+use crate::simulator::overlay_run_options;
 use crate::sources::ContentHash;
 use crate::sources::FileKind;
 use crate::spec::CompilationUnit;
+use crate::spec::SimOptions;
 use crate::store::CompileKey;
 use crate::store::CompileState;
 use crate::store::FileKey;
@@ -140,6 +145,137 @@ pub fn targets(project: &Project, discovery: &Discovery) -> Vec<FileId> {
         .collect()
 }
 
+/// The PSL verification units that the runs bind by their run options, for the compile set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VunitSelection {
+    /// Whether the verification units that their headers bind to design units of the compile
+    /// set join it ([`Project::needed_files`]): unless every run sets the run option `no-vunits`.
+    pub automatic: bool,
+    /// The files of the verification units that the run option `vunits` of a run names, which
+    /// join the compile set like [`targets`].
+    pub files: Vec<FileId>,
+}
+
+impl Default for VunitSelection {
+    /// Header-bound verification units, and no named ones.
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            files: Vec::new(),
+        }
+    }
+}
+
+impl VunitSelection {
+    /// The selection of the runs of `discovery`, by their run options: `defaults`, those of
+    /// every simulation, under those of `sim_options`, the project's, under those of each run's
+    /// configuration, and these alone and under each of `requests`, the run options of the
+    /// requests of a simulate.
+    ///
+    /// A request's options count for every run, although they apply only to the runs that the
+    /// request matches, and `no-vunits` of the project's options counts too, so that a project
+    /// without runs binds automatically by them: the selection may hold more than the runs bind.
+    /// A name of `vunits` without a library is in the library of the run's testbench, and a name
+    /// that no verification unit of the project has is left out: the run reports it.
+    pub fn of_runs(
+        project: &Project,
+        discovery: &Discovery,
+        defaults: &RunOptions,
+        sim_options: &SimOptions,
+        requests: &[&RunOptions],
+    ) -> Self {
+        let mut project_options = defaults.clone();
+        if let Some(layer) = &sim_options.run_options {
+            overlay_run_options(&mut project_options, layer);
+        }
+        let mut selection = Self {
+            automatic: binds_automatically(&project_options),
+            files: Vec::new(),
+        };
+        let mut seen = FxHashSet::default();
+        for run in &discovery.runs {
+            let Some(testbench) = discovery.testbenches.get(run.testbench) else {
+                continue;
+            };
+            let mut base = defaults.clone();
+            if let Some(layer) = sim_options
+                .overridden_by(&run.configuration.sim_options)
+                .run_options
+            {
+                overlay_run_options(&mut base, &layer);
+            }
+            let requested = requests.iter().map(|&layer| {
+                let mut options = base.clone();
+                overlay_run_options(&mut options, layer);
+                options
+            });
+            for options in std::iter::once(base.clone()).chain(requested) {
+                selection.automatic |= binds_automatically(&options);
+                let names = options
+                    .get(VUNITS_KEY)
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str);
+                for name in names {
+                    if let Some(file) = vunit_file(project, testbench.library, name)
+                        && seen.insert(file)
+                    {
+                        selection.files.push(file);
+                    }
+                }
+            }
+        }
+        selection
+    }
+}
+
+/// The run option that names verification units, a list of `[LIBRARY.]NAME`.
+const VUNITS_KEY: &str = "vunits";
+
+/// The run option that turns the binding of header-bound verification units off.
+const NO_VUNITS_KEY: &str = "no-vunits";
+
+/// Whether a run with the run options `options` binds header-bound verification units: unless
+/// `no-vunits` is `true`.
+fn binds_automatically(options: &RunOptions) -> bool {
+    options.get(NO_VUNITS_KEY) != Some(&serde_json::Value::Bool(true))
+}
+
+/// The file of the verification unit `name`, `[LIBRARY.]NAME` with basic or extended identifiers,
+/// whose library is `work` without one, the library of a run's testbench.
+fn vunit_file(project: &Project, work: LibraryId, name: &str) -> Option<FileId> {
+    let name = name.trim();
+    // A dot outside an extended identifier separates the library.
+    let mut extended = false;
+    let separator = name.char_indices().find_map(|(index, character)| {
+        match character {
+            '\\' => extended = !extended,
+            '.' if !extended => return Some(index),
+            _ => {},
+        }
+        None
+    });
+    let (library, unit) = match separator {
+        Some(index) => {
+            let (library, unit) = name.split_at(index);
+            let library = library_name::lowercase_latin1(library);
+            let library = if library == "work" {
+                work
+            } else {
+                project.find_library_reference(&library)?
+            };
+            (library, unit.strip_prefix('.').unwrap_or(unit))
+        },
+        None => (work, name),
+    };
+    project
+        .library(library)
+        .primary_unit(&library_name::lowercase_latin1(unit))
+        .filter(|unit| unit.kind == UnitKind::VerificationUnit)
+        .map(|unit| unit.file)
+}
+
 /// Everything a compile plan is made from.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanInput<'a> {
@@ -149,6 +285,8 @@ pub struct PlanInput<'a> {
     pub project: &'a Project,
     /// The files to compile, together with everything they need (see [`targets`]).
     pub targets: &'a [FileId],
+    /// The verification units that the runs bind by their run options.
+    pub vunits: &'a VunitSelection,
     /// The simulator.
     pub simulator: &'a Simulator,
 }
@@ -280,9 +418,11 @@ impl CompilePlan {
 
         let analysis = project.dependency_graph(false);
         let implementation = project.dependency_graph(true);
-        let selected = implementation
-            .graph
-            .dependencies(input.targets.iter().copied());
+        let selected = project.needed_files(
+            &implementation.graph,
+            input.targets.iter().chain(&input.vunits.files).copied(),
+            input.vunits.automatic,
+        );
         let selected_paths: FxHashSet<&Utf8Path> = selected
             .iter()
             .map(|&id| project.file(id).path.as_path())

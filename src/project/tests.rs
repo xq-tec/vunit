@@ -2235,3 +2235,220 @@ fn a_selected_name_of_a_vhdl_package_is_a_dependency() {
     test.assert_not_compiles(body, user);
     assert!(test.depends_on(user, body, true));
 }
+
+/// A testbench `tb` in `tb.vhd` that instantiates `fifo`, whose entity and architecture `rtl` are
+/// in `fifo.vhd`, and an entity `other` that nothing needs, in `other.vhd`.
+fn fifo_project() -> (TestProject, FileId, FileId) {
+    let mut test = TestProject::new();
+    test.add_library("lib");
+    let fifo = test.add(
+        "lib",
+        "fifo.vhd",
+        "entity fifo is\nend entity;\narchitecture rtl of fifo is\nbegin\nend architecture;\n",
+    );
+    test.add(
+        "lib",
+        "other.vhd",
+        "entity other is\nend entity;\narchitecture rtl of other is\nbegin\nend architecture;\n",
+    );
+    let tb = test.add(
+        "lib",
+        "tb.vhd",
+        "\
+entity tb is
+end entity;
+architecture sim of tb is
+begin
+  dut : entity work.fifo;
+end architecture;
+",
+    );
+    (test, tb, fifo)
+}
+
+/// A verification unit in a file of its own is needed if its header binds it to an entity of a
+/// needed file, and it is compiled after the entity; one bound to another entity isn't needed.
+#[test]
+fn a_verification_unit_bound_to_a_needed_entity_is_needed() {
+    let (mut test, tb, fifo) = fifo_project();
+    let checks = test.add(
+        "lib",
+        "checks.vhd",
+        "vunit fifo_checks (fifo) {\n  assert always true;\n}\n",
+    );
+    let path = test.add("lib", "path.vhd", "vunit tb_checks (tb.dut) {\n}\n");
+    let other = test.add(
+        "lib",
+        "other_checks.vhd",
+        "vunit other_checks (other) {\n}\n",
+    );
+    let order = test.compile_order_of(&[tb]);
+    assert!(order.contains(&checks), "{order:?}");
+    assert!(order.contains(&path), "{order:?}");
+    assert!(!order.contains(&other), "{order:?}");
+    assert!(
+        !order
+            .iter()
+            .any(|&id| test.project.file(id).path == "other.vhd")
+    );
+    test.assert_compiles(fifo, checks);
+    test.assert_compiles(tb, path);
+    let unit = test.library("lib").primary_unit("fifo_checks").unwrap();
+    assert_eq!(unit.kind, UnitKind::VerificationUnit);
+    assert_eq!(unit.file, checks);
+}
+
+/// A binding to an architecture needs that architecture, and depends on it and on its entity; a
+/// binding to an entity depends on all its architectures, whose last analyzed one its analysis
+/// sees, so they are all needed then.
+#[test]
+fn a_binding_to_an_architecture_needs_that_architecture() {
+    let mut test = entity_with_two_architectures();
+    let file_of = |project: &TestProject, path: &str| {
+        project.library("lib").file(Utf8Path::new(path)).unwrap()
+    };
+    let (ent, ent_a1, ent_a2) = (
+        file_of(&test, "ent.vhd"),
+        file_of(&test, "ent_a1.vhd"),
+        file_of(&test, "ent_a2.vhd"),
+    );
+    let top = test.add(
+        "lib",
+        "top.vhd",
+        "\
+entity top is
+end entity;
+architecture a of top is
+begin
+  inst : entity work.ent(a1);
+end architecture;
+",
+    );
+    let a1_checks = test.add("lib", "a1_checks.vhd", "vunit a1_checks (ent(a1)) {\n}\n");
+    let a2_checks = test.add("lib", "a2_checks.vhd", "vunit a2_checks (ent(a2)) {\n}\n");
+    let without = test.compile_order_of(&[top]);
+    assert!(without.contains(&a1_checks), "{without:?}");
+    assert!(!without.contains(&a2_checks), "{without:?}");
+    assert!(!without.contains(&ent_a2), "{without:?}");
+    let ent_checks = test.add("lib", "ent_checks.vhd", "vunit ent_checks (ent) {\n}\n");
+    let with = test.compile_order_of(&[top]);
+    for needed in [ent_checks, ent_a2, a2_checks] {
+        assert!(with.contains(&needed), "{with:?}");
+    }
+    test.assert_compiles(ent, a1_checks);
+    test.assert_compiles(ent_a1, a1_checks);
+    test.assert_not_compiles(ent_a2, a1_checks);
+    test.assert_compiles(ent_a1, ent_checks);
+    test.assert_compiles(ent_a2, ent_checks);
+    // A binding to all architectures isn't an ambiguous instantiation.
+    assert!(test.project.dependency_graph(false).diagnostics.is_empty());
+}
+
+/// The units that a needed unit inherits are needed with their dependencies, and so is the
+/// default `vmode` of a library with a needed file, which is in a file of its own.
+#[test]
+fn inherited_units_and_the_default_vmode_are_needed() {
+    let (mut test, tb, _) = fifo_project();
+    let pkg = test.add("lib", "pkg.vhd", "package pkg is\nend package;\n");
+    let common = test.add(
+        "lib",
+        "common.vhd",
+        "use work.pkg.all;\nvunit common {\n  assert always true;\n}\n",
+    );
+    let checks = test.add(
+        "lib",
+        "checks.vhd",
+        "vunit fifo_checks (fifo) {\n  inherit common;\n}\n",
+    );
+    let default = test.add(
+        "lib",
+        "default.vhd",
+        "vmode default {\n  default clock is true;\n}\n",
+    );
+    let order = test.compile_order_of(&[tb]);
+    for file in [pkg, common, checks, default] {
+        assert!(order.contains(&file), "{order:?}");
+    }
+    test.assert_compiles(common, checks);
+    test.assert_compiles(pkg, common);
+    test.assert_compiles(default, checks);
+    test.assert_compiles(default, common);
+}
+
+/// The units that the `use vunit` of a needed configuration names are needed, and compiled
+/// before it.
+#[test]
+fn units_that_a_configuration_uses_are_needed() {
+    let (mut test, _, _) = fifo_project();
+    let cfg_checks = test.add("lib", "cfg_checks.vhd", "vunit cfg_checks {\n}\n");
+    let cfg = test.add(
+        "lib",
+        "cfg.vhd",
+        "\
+configuration cfg of tb is
+  for sim
+    for dut : fifo
+      use vunit cfg_checks;
+    end for;
+  end for;
+end configuration;
+",
+    );
+    let default = test.add("lib", "default.vhd", "vmode default {\n}\n");
+    let order = test.compile_order_of(&[cfg]);
+    assert!(order.contains(&cfg_checks), "{order:?}");
+    test.assert_compiles(cfg_checks, cfg);
+    test.assert_compiles(default, cfg);
+}
+
+/// Without automatic binding, a unit bound to a needed entity isn't needed, while the default
+/// `vmode` still is.
+#[test]
+fn without_automatic_binding_header_bound_units_are_not_needed() {
+    let (mut test, tb, _) = fifo_project();
+    let checks = test.add("lib", "checks.vhd", "vunit fifo_checks (fifo) {\n}\n");
+    let default = test.add("lib", "default.vhd", "vmode default {\n}\n");
+    let graph = test.project.dependency_graph(true).graph;
+    let needed = test.project.needed_files(&graph, [tb], false);
+    assert!(!needed.contains(&checks), "{needed:?}");
+    assert!(needed.contains(&default), "{needed:?}");
+    assert!(
+        test.project
+            .needed_files(&graph, [tb], true)
+            .contains(&checks)
+    );
+}
+
+/// A unit in another library binds to an entity of a library that its library clause names, and
+/// a unit that a needed unit's items need brings the units bound to those design units.
+#[test]
+fn units_of_other_libraries_and_of_the_items_of_units_are_needed() {
+    let (mut test, tb, fifo) = fifo_project();
+    test.add_library("checks_lib");
+    let monitor = test.add(
+        "checks_lib",
+        "monitor.vhd",
+        "entity monitor is\nend entity;\narchitecture a of monitor is\nbegin\nend architecture;\n",
+    );
+    let checks = test.add(
+        "checks_lib",
+        "checks.vhd",
+        "\
+library lib;
+vunit fifo_checks (lib.fifo(rtl)) {
+  u_monitor : entity work.monitor;
+}
+",
+    );
+    let monitor_checks = test.add(
+        "checks_lib",
+        "monitor_checks.vhd",
+        "vunit monitor_checks (monitor) {\n}\n",
+    );
+    let order = test.compile_order_of(&[tb]);
+    for file in [checks, monitor, monitor_checks] {
+        assert!(order.contains(&file), "{order:?}");
+    }
+    test.assert_compiles(fifo, checks);
+    test.assert_compiles(monitor, checks);
+}

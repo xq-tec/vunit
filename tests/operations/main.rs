@@ -41,6 +41,7 @@ use risim_vunit_frontend::compile::CompileReport;
 use risim_vunit_frontend::compile::CompileStatus;
 use risim_vunit_frontend::compile::FileStatus;
 use risim_vunit_frontend::compile::PlanInput;
+use risim_vunit_frontend::compile::VunitSelection;
 use risim_vunit_frontend::diagnostics::Severity;
 use risim_vunit_frontend::digest::ReportKind;
 use risim_vunit_frontend::digest::ReportSeverity;
@@ -123,6 +124,7 @@ fn main() -> ExitCode {
             "a_run_with_wave_records_its_wave_file",
             a_run_with_wave_records_its_wave_file,
         ),
+        trial("a_run_records_its_psl_counts", a_run_records_its_psl_counts),
         trial(
             "non_zero_exit_code_fails_a_passed_test",
             non_zero_exit_code_fails_a_passed_test,
@@ -527,6 +529,7 @@ impl Workspace {
             layout: &self.layout,
             project: &loaded.project,
             targets: &targets,
+            vunits: &VunitSelection::default(),
             simulator: &self.simulator,
         };
         let report = compile::compile(&input, state, &context).await;
@@ -1931,6 +1934,77 @@ async fn a_run_with_wave_records_its_wave_file() {
     );
     assert_eq!(wave_of(&again, passing), None);
     assert_eq!(results.snapshot()[passing].wave_path, None);
+}
+
+/// The PSL counts of a run summary go into the result and the event of a passed or failed test;
+/// a run without them, or without a summary, has none.
+async fn a_run_records_its_psl_counts() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let failing = "lib.tb_tests.fail, really";
+    let passing = "lib.tb_tests.pass";
+    let without = "lib.tb_implicit.all";
+    let expected = json!({
+        "directives": 2, "failures": 0, "assumption_failures": 0, "restriction_failures": 0,
+        "covers": [{"path": ":tb_tests:c_burst", "hits": 4}, {"path": ":tb_tests:c_wrap", "hits": 0}],
+    });
+    let summary = |status: i32, counts: Option<&Value>| {
+        let mut summary = json!({
+            "version": 1,
+            "status": status,
+            "end": {"kind": "finished", "status": status},
+            "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 0},
+        });
+        if let Some(counts) = counts {
+            summary["psl"] = counts.clone();
+        }
+        format!("summary {summary}")
+    };
+    workspace.sim_directive(passing, &summary(0, Some(&expected)));
+    workspace.sim_directive(failing, "fail");
+    workspace.sim_directive(failing, &summary(1, Some(&expected)));
+    workspace.sim_directive(without, &summary(0, None));
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let run = workspace
+        .simulate(
+            &[("*fail*", false), ("*.pass", false), ("*.all", false)],
+            &results,
+        )
+        .await;
+    assert_eq!(
+        run.outcomes(),
+        [
+            (without, TestOutcome::Passed),
+            (failing, TestOutcome::Failed),
+            (passing, TestOutcome::Passed),
+        ]
+    );
+    let psl_of = |testcase: &str| {
+        run.events
+            .iter()
+            .find_map(|event| match event {
+                SimulationEvent::TestFinished {
+                    name, psl: counts, ..
+                } if name == testcase => Some(counts.as_deref().cloned()),
+                _ => None,
+            })
+            .expect("the testcase finished")
+    };
+    for testcase in [passing, failing] {
+        let counts = psl_of(testcase).expect("PSL counts");
+        assert_eq!(
+            serde_json::to_value(&counts).expect("JSON"),
+            expected,
+            "{testcase}"
+        );
+        assert_eq!(results.snapshot()[testcase].psl.as_ref(), Some(&counts));
+        assert_eq!(
+            TestResults::load(&workspace.layout).results[testcase].psl,
+            Some(counts)
+        );
+    }
+    assert_eq!(psl_of(without), None);
+    assert_eq!(results.snapshot()[without].psl, None);
 }
 
 async fn non_zero_exit_code_fails_a_passed_test() {

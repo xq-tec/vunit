@@ -51,6 +51,7 @@ use crate::compile::CompileReport;
 use crate::compile::CompileStatus;
 use crate::compile::FileStatus;
 use crate::compile::PlanInput;
+use crate::compile::VunitSelection;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::DiagnosticSource;
 use crate::diagnostics::error_chain;
@@ -65,6 +66,7 @@ use crate::runner::SimulationRequest;
 use crate::runner::TestcaseLocks;
 use crate::runtime::ProcessLimit;
 use crate::runtime::Runtime;
+use crate::simulator::RunOptions;
 use crate::store::CompileState;
 use crate::store::FileKey;
 use crate::store::OutputLayout;
@@ -585,6 +587,18 @@ impl Actor {
         let layout = self.layout.clone();
         let runtime = self.runtime.clone();
         let internal = self.internal_sender.clone();
+        let request_options: Vec<&RunOptions> = operation
+            .requests()
+            .iter()
+            .map(|request| &request.options)
+            .collect();
+        let vunits = VunitSelection::of_runs(
+            &model.project,
+            &model.discovery,
+            runtime.run_defaults(),
+            &model.spec.sim_options,
+            &request_options,
+        );
         tokio::spawn(async move {
             let mut done = DoneGuard {
                 sender: internal.clone(),
@@ -596,6 +610,7 @@ impl Actor {
                     layout: &layout,
                     project: &model.project,
                     targets: &targets,
+                    vunits: &vunits,
                     simulator: runtime.simulator(),
                 };
                 let report = compile::compile(&input, &mut state, &context).await;
@@ -882,6 +897,7 @@ impl Actor {
                 seed,
                 digest,
                 wave_path,
+                psl,
             } => {
                 simulation.counts.record(outcome);
                 let tags = simulation.tags.clone();
@@ -895,6 +911,7 @@ impl Actor {
                     seed,
                     digest,
                     wave_path,
+                    psl,
                 });
             },
             SimulationEvent::Finished { counts } => {

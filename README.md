@@ -39,7 +39,8 @@ A workspace is opened from a `risim-config.toml`:
 # The options of the project: relaxed analysis and elaboration, the IEEE assertions that
 # simulations report, the optimization preset, and rows or groups of optimizations over it, the
 # snapshots, the budgets of every run, and its wave file; then the options of SystemVerilog and
-# Verilog files, and the encoding of all files. Only tables follow the header.
+# Verilog files, the encoding of all files, and PSL in the comments of VHDL files. Only tables
+# follow the header.
 [options]
 relaxed = true
 ieee-asserts = "warnings-off"
@@ -53,6 +54,7 @@ wave-signals = ["tb.dut.*", "tb.clk"]
 include-dirs = ["inc"]
 defines = { WIDTH = "8", DEBUG = true, "MAX(a,b)" = "((a)>(b)?(a):(b))" }
 encoding = "utf-8"
+psl-comments = true
 
 [options.opt]
 wake-guards = "off"
@@ -84,6 +86,7 @@ version = "1.4"
 - `skipped-constructs` is the run option of the same name, `"warn"` or `"error"`: whether the SystemVerilog verification constructs that riSim skips, such as concurrent assertions, warn or are elaboration errors.
 - `sv-evaluation-limits` is the run option of the same name, a table of the limits of riSim's constant evaluation of SystemVerilog elaboration that it raises or lowers, `statements`, `calls`, `elements`, and `iterations`, each an integer from 1 to 4294967295, such as `sv-evaluation-limits = { statements = 4000000 }` or `[options.sv-evaluation-limits]`.
   An unknown limit or a value out of range is an error and is left out; a later layer of run options, such as those of a configuration, replaces the table as a whole.
+- `vunits` is the run option of the same name, a list of the PSL verification units that each run binds besides the automatic ones, such as `vunits = ["lib.checks"]`, and `no-vunits = true` the run option `no-vunits`, which turns the automatic binding off; `no-vunits = false` is the same as no key.
 - `timeout`, `max-time`, and `max-deltas` are the budgets of every run, the run options of the same name: `timeout` is a number of seconds of running time, `max-time` a simulation time as a string (`"10 ms"`), and `max-deltas` an integer, the most delta cycles of one time step.
   A run that exceeds one fails, and its digest's `end` names the budget.
 - `max-stack-size` is the run option of the same name, an integer: the most memory of the call stack of each process in MiB, beyond which a subprogram call is an error, such as a recursion without end.
@@ -100,6 +103,8 @@ version = "1.4"
 - `keywords` is a version specifier of `` `begin_keywords `` (IEEE 1800 22.14), such as `"1800-2017"`, which replaces the default of the file's extension.
 - `default-timescale` is a time unit and precision in the form of the arguments of `` `timescale ``, such as `"1ns/1ps"`, for the design elements that set none, instead of 1ns/1ns; it reaches `risim analyze` normalized (`--default-timescale=1ns/1ps`), so equal values give equal compile keys.
 - `encoding` is `"utf-8"` or `"latin-1"`, the encoding of the library's files of both languages and of their include files; by default, VHDL files are Latin-1 and the others UTF-8.
+- `psl-comments = true` is `--psl-comments` for analysis: in the library's VHDL files, a line comment that starts with the word `psl` contributes the rest of its line as source (hydrolyze's `doc/parsing.md`); `false` in a library turns the project's off.
+  Verification units in such comments don't add their files to the compile set (see below).
 
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
@@ -109,7 +114,7 @@ Two names that differ only in case are an error, also two extended ones such as 
 The library's directory under `risim-out/libraries/` and its archive have the file name that `risim analyze` gives the archive, such as `%E4lib` for `ÄLib` and `%5C%4Dy%20%4Cib%5C` for `\My Lib\`, and `risim analyze` and `risim-runner` get the name as configured.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
-`relaxed`, `max-nesting-depth`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, `max-stack-size`, `max-call-depth`, and the wave keys are project level only.
+`relaxed`, `max-nesting-depth`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, `max-stack-size`, `max-call-depth`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.
@@ -117,8 +122,8 @@ A package is a SystemVerilog package of its name, else a VHDL package declared w
 An instantiated name adds a library only if that library is the only other one that defines the name, the library itself defines it neither as a SystemVerilog definition nor as an entity, and the other library's VHDL files don't name the library in a library clause, which would form a cycle; precompiled libraries, whose units aren't scanned, are named in `sv-libraries`.
 Libraries that depend on each other in a cycle, also through VHDL files that name SystemVerilog units of another library, are a project error, which names the uses that formed it, and nothing is compiled; an explicit list breaks a cycle through the derived libraries.
 Instead of upstream's `include_dirs` and `defines` per file (`add_source_file`), these options are per library, as `risim analyze` takes them per call.
-The builtin libraries take the project's `relaxed` only (`Options::for_builtins`), and keep the default nesting limit, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
-`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
+The builtin libraries take the project's `relaxed` only (`Options::for_builtins`), and keep the default nesting limit and no PSL comments, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
+`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, `psl-comments`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
 
 Unknown keys and wrong types in the options tables are configuration errors at their keys or values; the rest of the file still loads.
 The former list `options = ["-frelaxed"]` and the former `[run]` table are errors that give the new spelling, and nothing of them is applied.
@@ -168,6 +173,7 @@ Everything a workspace generates goes to `<root>/risim-out/`: the extracted VUni
 A result of a run that passed or failed and wrote a wave file (the run option `wave`) keeps its path, `wave.<format>` next to `output.txt`, which `TestFinished` carries too.
 A failed test's result also keeps a digest of its output (`digest` module): what ended the run, the report that stopped the simulation, with the instance path of its process and the text that the process wrote before it, the VUnit log entry behind VUnit's stop, the report counts per severity, the end time, and the number of output lines.
 The digest comes from the run summary that risim-runner writes into `run_summary.json` next to `output.txt` (the run option `summary-path`, `runner::summary`; risim-runner's README § 5 has the contract), and from `output.txt` alone where the simulator wrote none, as after a crash or a kill.
+A result of a run that passed or failed keeps the counts of its PSL directives from the same summary (`store::PslResults`): the failures of each kind of directive and the hits of every cover, also of one that never matched, which `TestFinished` carries too; a design without directives, or a run without a summary, has none.
 A lock file keeps other processes from using the same directory at the same time, and `owner.json` names the process that holds it (`RuntimeOptions::lock_owner`).
 A workspace whose `risim-out/` is deleted or replaced while it is open cancels its running operations and writes nothing more to it; its next operation locks the directory again and compiles everything (the `workspace` module documents the details).
 
@@ -191,6 +197,8 @@ The runner names the format of the object in `--version` (`run options format N`
 `Runtime::simulation_limit` returns the shared budget of threads as a `SimulationLimit`, so that a simulation that the application runs outside of a workspace, such as a standalone run of riSim's hub, waits for it like a testcase; `Runtime::leases` grants it its lease, and `process::run_to_file_held` runs a simulator that its lease may hold.
 
 The compile set is what the testbenches need, and every SystemVerilog and Verilog file, since VUnit's SystemVerilog testbenches don't run yet.
+It also has the files of the PSL verification units that apply to it, although nothing depends on them (`Project::needed_files`): the units bound in their headers to an entity, or an architecture, of the compile set, unless every run sets `no-vunits`, the units that `vunits` of a run names, the `vmode default` of each library of the compile set, and what these need, such as the units that they inherit; the `use vunit` of a configuration makes its file depend on the units it names.
+The parser finds the units in the text without its comments (`vhdl_parser`), so a unit written in `-- psl` comments (`psl-comments`) is compiled only if its file is in the compile set for another reason.
 The consecutive files of one library that need compiling are analyzed by one `risim analyze`, with the library's arguments and `--prune`, which prints its reports as JSON lines (`--message-format=json`); a library's batches wait for the libraries of its `--sv-library` arguments, which leave out a library with neither files to compile nor a precompiled archive, since it has nothing for SystemVerilog to find, and for the libraries of the project that the library clauses of its VHDL files name, since analysis needs their archives even when no reference makes a file depend on theirs, as for a component bound to a SystemVerilog module.
 Each report goes to the file of its location, or, for one in an include file, to the file of the batch that includes it, while keeping its location; a file whose design units the call made obsolete is compiled again.
 With `--prune`, a file removes the design units that it no longer defines; and since `risim analyze` keeps the design units of a file that no call names, a compile first prunes the compiled files that were deleted and left the project, with one `--prune` call per library, while a file that left the project but still exists keeps its design units.
