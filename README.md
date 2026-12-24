@@ -18,13 +18,15 @@ The scope of this crate is intentionally limited:
 
 - riSim has two executables: the riSim CLI `risim` analyses all libraries with `risim analyze`, and the runner `risim-runner` simulates with `risim-runner run`.
   `risim-runner` simulates VHDL-2008, SystemVerilog, and Verilog.
-- VHDL testbenches first. SystemVerilog and Verilog files (`.sv`, `.v`, `.vo`) are scanned for their design elements, imports, and includes, and compiled with VUnit's SystemVerilog package and include directory, which projects with such files get; VHDL testbenches simulate the modules they instantiate, but VUnit's SystemVerilog testbenches aren't run yet, and each gets a warning that points to a VHDL testbench or to a self-checking SystemVerilog top run with `risim run sv:TOP`. Include files (`.svh`, `.vh`) are read only where a file includes them, and encrypted and Verilog-AMS files are skipped with a warning.
+- VHDL and SystemVerilog testbenches.
+  SystemVerilog and Verilog files (`.sv`, `.v`, `.vo`) are scanned for their design elements, imports, includes, and VUnit's test markers, and compiled with VUnit's SystemVerilog package and include directory, which projects with such files get; VHDL testbenches simulate the modules they instantiate, and VUnit's SystemVerilog testbenches, modules with a `runner_cfg` parameter, run like VHDL ones.
+  Include files (`.svh`, `.vh`) are read only where a file includes them, and encrypted and Verilog-AMS files are skipped with a warning.
 - There is no command-line interface. Callers open a `Runtime` and drive workspaces through the library API.
 
 The crate provides:
 
 - the project model: libraries, source globs, VHDL parsing and SystemVerilog scanning, dependency analysis and compile order;
-- test discovery, with VUnit's testbench conventions (`runner_cfg`, `run("…")`, `-- vunit:` attributes, configurations and generics);
+- test discovery, with VUnit's testbench conventions (`runner_cfg`, `run("…")` and `` `TEST_CASE("…") ``, `-- vunit:` and `// vunit:` attributes, configurations, and generics or parameters);
 - incremental, parallel compilation, with recompilation decided by content hashes instead of timestamps;
 - simulation runs, one simulation per test, with results persisted in `risim-out/`;
 - workspaces that watch their sources, merge requests, support cancellation, and report progress and diagnostics as events.
@@ -186,7 +188,7 @@ The test then finishes with the exit status that the simulation reported, with i
 Before a test of the same testcase recreates its output directory, the provider ends that simulator (`LeaseProvider::release_held`), and `ThreadBudget::waiters` tells it when tests wait for threads, which held simulators may keep.
 
 A simulation runs `risim-runner run <options>`, with its options as one JSON object, whose keys are the long option names of `risim run` (riSim's `risim-run-options`).
-The object has the keys that every simulation sets (`simulator::SIMULATION_KEYS`: the libraries, the top-level unit as the one element of `tops`, tagged `vhdl:` since the testbenches are VHDL, the generics, the assertion options `assert-level` and `ieee-asserts` (`SimOptions::ieee_asserts`, `enable` by default), the GUI option, the testcase name, `seed`, the seed of SystemVerilog's implicit `$random`, which follows from the run's seed as `get_seed(runner_cfg, "$random")` does, `summary-path`, the test's `run_summary.json`, and, if the run options have `wave`, `wave-path`, the test's `wave.<format>`), the run options of the configuration (`SimOptions::run_options`, such as the run keys `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, and the wave keys of the `[options]` of `risim-config.toml`), and the defaults of the runtime that these don't set (`RuntimeOptions::run_defaults`, such as those that riSim's hub takes from its environment).
+The object has the keys that every simulation sets (`simulator::SIMULATION_KEYS`: the libraries, the top-level unit as the one element of `tops`, tagged `vhdl:` or `sv:`, the generics, of a module with `runner_cfg`, `output_path`, `tb_path`, and the parameters that it declares `parameter string NAME` as SystemVerilog string literals, the assertion options `assert-level` and `ieee-asserts` (`SimOptions::ieee_asserts`, `enable` by default), the GUI option, the testcase name, `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the random generators of processes and objects, and follows from the run's seed as `get_seed(runner_cfg, "$random")` does, `summary-path`, the test's `run_summary.json`, and, if the run options have `wave`, `wave-path`, the test's `wave.<format>`), the run options of the configuration (`SimOptions::run_options`, such as the run keys `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, the budgets, and the wave keys of the `[options]` of `risim-config.toml`), and the defaults of the runtime that these don't set (`RuntimeOptions::run_defaults`, such as those that riSim's hub takes from its environment).
 The run options go over the defaults by the layer rule of riSim's `risim-run-options` (`simulator::overlay_run_options`), and those of a test configuration over the project's by the same rule: a later layer's `opt-level` drops the `opt.*` keys of the earlier ones, and its `opt.<name>` the keys `opt.<name>.*`.
 The run options of a `SimulationRequest` (`options`, such as the optimizations that riSim's GUI chooses) go over those of the configuration by the same rule.
 A `SimulationRequest` also chooses the seed of its runs (`seed`, a `SeedChoice`): a given seed, or `Last`, the seed of the testcase's last result; without a choice, or for `Last` without a stored seed, a run takes the configuration's `seed` simulation option, else a new seed, and `Last` without a stored seed adds a note to the test's diagnostics.
@@ -196,7 +198,7 @@ The runner names the format of the object in `--version` (`run options format N`
 
 `Runtime::simulation_limit` returns the shared budget of threads as a `SimulationLimit`, so that a simulation that the application runs outside of a workspace, such as a standalone run of riSim's hub, waits for it like a testcase; `Runtime::leases` grants it its lease, and `process::run_to_file_held` runs a simulator that its lease may hold.
 
-The compile set is what the testbenches need, and every SystemVerilog and Verilog file, since VUnit's SystemVerilog testbenches don't run yet.
+The compile set is what the testbenches need, and every SystemVerilog and Verilog file, since the scan's names don't find every dependency of a SystemVerilog file, such as packages through `$unit` and macros.
 It also has the files of the PSL verification units that apply to it, although nothing depends on them (`Project::needed_files`): the units bound in their headers to an entity, or an architecture, of the compile set, unless every run sets `no-vunits`, the units that `vunits` of a run names, the `vmode default` of each library of the compile set, and what these need, such as the units that they inherit; the `use vunit` of a configuration makes its file depend on the units it names.
 The parser finds the units in the text without its comments (`vhdl_parser`), so a unit written in `-- psl` comments (`psl-comments`) is compiled only if its file is in the compile set for another reason.
 The consecutive files of one library that need compiling are analyzed by one `risim analyze`, with the library's arguments and `--prune`, which prints its reports as JSON lines (`--message-format=json`); a library's batches wait for the libraries of its `--sv-library` arguments, which leave out a library with neither files to compile nor a precompiled archive, since it has nothing for SystemVerilog to find, and for the libraries of the project that the library clauses of its VHDL files name, since analysis needs their archives even when no reference makes a file depend on theirs, as for a component bound to a SystemVerilog module.
@@ -224,7 +226,9 @@ cargo test
 ```
 
 - The unit tests and the `operations` integration tests need no simulator. The `operations` test binary doubles as a fake risim-runner. Its trial `real_risim_compiles_uart` compiles VUnit's UART example with the risim-runner named by `RISIM_RUNNER` and the analyzer (`risim`) named by `RISIM_ANALYZER`, and is skipped without either.
-- The `acceptance` tests run VUnit's acceptance projects, the test benches of the VUnit VHDL libraries and a few fixtures of riSim's own with a real simulator; VUnit's Verilog acceptance testbenches are compiled only. They are skipped unless `RISIM_RUNNER` names a risim-runner executable and `RISIM_ANALYZER` a `risim` executable. Testcases that fail on risim are listed per trial, with the reason:
+- The `acceptance` tests run VUnit's acceptance projects, VUnit's Verilog acceptance testbenches included, the test benches of the VUnit VHDL libraries, and a few fixtures of riSim's own with a real simulator.
+  They are skipped unless `RISIM_RUNNER` names a risim-runner executable and `RISIM_ANALYZER` a `risim` executable.
+  Testcases that fail on risim are listed per trial, with the reason:
 
   ```sh
   RISIM_RUNNER=/path/to/risim-runner RISIM_ANALYZER=/path/to/risim cargo test --test acceptance

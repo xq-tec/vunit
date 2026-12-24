@@ -18,6 +18,7 @@ use crate::spec::IeeeAsserts;
 use crate::spec::TestConfigSpec;
 use crate::store::CoverResult;
 use crate::test_support::TempRoot;
+use crate::test_support::add_sv;
 use crate::test_support::add_vhdl;
 use crate::test_support::simulator;
 use crate::threads::NoLeases;
@@ -147,18 +148,22 @@ fn implicit_test_passes_when_the_suite_is_done() {
 }
 
 #[test]
-fn non_zero_exit_code_fails_from_vhdl_2008() {
+fn non_zero_exit_code_fails_from_vhdl_2008_and_for_modules() {
     use TestOutcome::Failed;
     use TestOutcome::Passed;
 
     for (results_pass, exit_success, standard, expected) in [
-        (true, true, VhdlStandard::Vhdl2008, Passed),
-        (true, false, VhdlStandard::Vhdl2008, Failed),
-        (true, false, VhdlStandard::Vhdl2019, Failed),
-        (true, false, VhdlStandard::Vhdl2002, Passed),
-        (true, false, VhdlStandard::Vhdl1993, Passed),
-        (false, true, VhdlStandard::Vhdl2008, Failed),
-        (false, true, VhdlStandard::Vhdl1993, Failed),
+        (true, true, Some(VhdlStandard::Vhdl2008), Passed),
+        (true, false, Some(VhdlStandard::Vhdl2008), Failed),
+        (true, false, Some(VhdlStandard::Vhdl2019), Failed),
+        (true, false, Some(VhdlStandard::Vhdl2002), Passed),
+        (true, false, Some(VhdlStandard::Vhdl1993), Passed),
+        (false, true, Some(VhdlStandard::Vhdl2008), Failed),
+        (false, true, Some(VhdlStandard::Vhdl1993), Failed),
+        // A module.
+        (true, true, None, Passed),
+        (true, false, None, Failed),
+        (false, true, None, Failed),
     ] {
         assert_eq!(
             outcome(results_pass, exit_success, standard),
@@ -356,6 +361,62 @@ fn output_path_generic_is_filled_unless_set() {
     let overridden = run_options(&fixture.plan(&[("*", false)]).tests[0], "1");
     assert_eq!(generic(&overridden, "Output_Path"), Some("/custom/"));
     assert_eq!(generic(&overridden, "output_path"), None);
+}
+
+/// A module runs as an `sv:` top, without a standard check; its `runner_cfg`, `output_path`,
+/// `tb_path`, and string parameters are string literals, and other values are as written.
+#[test]
+fn command_of_a_module() {
+    let mut fixture = Fixture::new();
+    add_sv(
+        &mut fixture.project,
+        "Lib",
+        Utf8Path::new("/ws/tb/tb_mod.sv"),
+        "module tb_Mod;\n  parameter string runner_cfg = \"\";\n  parameter string output_path = \
+         \"\";\n  parameter string tb_path = \"\";\n  parameter string Name = \"\";\n  parameter \
+         int width = 1;\n  parameter bits = 1;\n  `TEST_SUITE begin\n    `TEST_CASE(\"a \\\"b\\\"\") \
+         begin end\n  end\nendmodule\n",
+    );
+    fixture.test_configs.push(TestConfigSpec {
+        target: "lib.tb_mod".to_owned(),
+        generics: BTreeMap::from([
+            ("name".to_owned(), "x\\y\"z\n".to_owned()),
+            ("WIDTH".to_owned(), "8".to_owned()),
+            ("bits".to_owned(), "\"as written\"".to_owned()),
+        ]),
+        ..TestConfigSpec::default()
+    });
+    let plan = fixture.plan(&[("*", false)]);
+    let test = &plan.tests[0];
+    assert_eq!(test.name, "Lib.tb_Mod.a \\\"b\\\"");
+    let options = run_options(test, "abc");
+    assert_eq!(options["tops"], json!(["sv:tb_Mod"]));
+    let runner_cfg = RunnerCfg {
+        test: Some("a \\\"b\\\""),
+        output_path: &test.paths.dir,
+        seed: "abc",
+        tb_path: Utf8Path::new("/ws/tb"),
+    }
+    .encode();
+    assert_eq!(
+        generic(&options, "runner_cfg"),
+        Some(sv_string_literal(&runner_cfg).as_str())
+    );
+    let output_path = sv_string_literal(&directory_generic(&test.paths.dir));
+    assert_eq!(generic(&options, "output_path"), Some(output_path.as_str()));
+    assert_eq!(generic(&options, "tb_path"), Some(r#""/ws/tb/""#));
+    assert_eq!(generic(&options, "name"), Some(r#""x\\y\"z\012""#));
+    assert_eq!(generic(&options, "WIDTH"), Some("8"));
+    assert_eq!(generic(&options, "bits"), Some(r#""as written""#));
+    // The exit status counts for a module.
+    assert_eq!(
+        test.outcome("test_start:a \\\"b\\\"\ntest_suite_done\n", false),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        test.outcome("test_start:a \\\"b\\\"\ntest_suite_done\n", true),
+        TestOutcome::Passed
+    );
 }
 
 #[test]

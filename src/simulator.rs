@@ -8,7 +8,9 @@
 //! `risim analyze`, into the archive `<library dir>/<stem>.hlib`, with the
 //! [file stem](crate::library_name::LibraryName::file_stem) of the library name, and the runner
 //! simulates with `risim-runner run`, which reads the same archives. Of VHDL, they support
-//! VHDL-2008 only.
+//! VHDL-2008 only; the top of a run is a VHDL entity or configuration, or a SystemVerilog or
+//! Verilog module ([`Top`]), whose generics or parameters are written as the runner's `-g` rule
+//! takes them, `name=value`.
 //! Both take the library name as configured, a basic or an extended identifier, such as
 //! `--work=\My Lib\` and `"work": "\\My Lib\\"`.
 //!
@@ -19,6 +21,7 @@
 //! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io;
 use std::sync::LazyLock;
 
@@ -370,24 +373,27 @@ impl Simulator {
     ///
     /// # Errors
     ///
-    /// Fails if the standard isn't supported, or if the run options of the configuration set one
-    /// of [`SIMULATION_KEYS`].
+    /// Fails if the VHDL standard isn't supported, or if the run options of the configuration set
+    /// one of [`SIMULATION_KEYS`].
     pub fn simulate_command(&self, args: &SimulateArgs<'_>) -> Result<Vec<String>, CommandError> {
-        check_standard(args.vhdl_standard)?;
+        if let Some(standard) = args.vhdl_standard {
+            check_standard(standard)?;
+        }
         if let Some(&key) = SIMULATION_KEYS
             .iter()
             .find(|&&key| args.run_options.contains_key(key))
         {
             return Err(CommandError::SimulationKey { key });
         }
-        // Tagged as VHDL, so that an SV module of the same name in the library doesn't make the
-        // name ambiguous.
+        // Tagged with the language, so that a design unit of the other language with the same
+        // name in the library doesn't make the name ambiguous; the runner looks it up in `work`.
         let top = match args.top {
             Top::Configuration(name) => format!("vhdl:{name}"),
             Top::Entity {
                 entity,
                 architecture,
             } => format!("vhdl:{entity}({architecture})"),
+            Top::Module(name) => format!("sv:{name}"),
         };
         let generics: Vec<String> = args
             .generics
@@ -444,10 +450,11 @@ pub struct CompileArgs<'a> {
     pub files: &'a [&'a Utf8Path],
 }
 
-/// The top-level unit of a simulation, which is VHDL, since riSim runs VHDL testbenches only.
+/// The top-level unit of a simulation: a VHDL configuration or entity, or a SystemVerilog or
+/// Verilog module, in the library that the run option `work` names.
 ///
 /// [`Simulator::simulate_command`] writes it into the run options as the one element of `tops`,
-/// tagged `vhdl:`.
+/// tagged `vhdl:` or `sv:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Top {
     /// A VHDL configuration.
@@ -459,13 +466,38 @@ pub enum Top {
         /// The architecture name.
         architecture: String,
     },
+    /// A module, by its name as declared.
+    Module(String),
+}
+
+/// Writes `value` as a SystemVerilog string literal (1800 5.9.1), as a parameter of a module's
+/// run takes it.
+///
+/// The literal is in double quotes, with `\` and `"` escaped by a backslash, the bytes below
+/// 0x20 and 0x7f as octal escapes `\ooo`, and all other bytes as they are.
+pub fn sv_string_literal(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            '\0'..='\x1f' | '\x7f' => {
+                write!(literal, "\\{:03o}", u32::from(character))
+                    .expect("writing to a String succeeds");
+            },
+            _ => literal.push(character),
+        }
+    }
+    literal.push('"');
+    literal
 }
 
 /// The arguments of [`Simulator::simulate_command`].
 #[derive(Debug, Clone)]
 pub struct SimulateArgs<'a> {
-    /// The standard.
-    pub vhdl_standard: VhdlStandard,
+    /// The standard of a VHDL testbench; `None` for a module.
+    pub vhdl_standard: Option<VhdlStandard>,
     /// The library of the testbench.
     pub library: &'a str,
     /// The directory of that library's archive.
@@ -489,7 +521,8 @@ pub struct SimulateArgs<'a> {
     pub wait: bool,
     /// The testcase name, which links the simulation to the testcase.
     pub name: &'a str,
-    /// The seed of the implicit `$random`, which follows from the run's seed
+    /// The run option `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the
+    /// random generators of processes and objects, and follows from the run's seed
     /// ([`random_seed`](crate::runner::random_seed)).
     pub random_seed: u32,
     /// The run options of the simulation's lease ([`crate::threads::Lease`]), which go over the
@@ -720,7 +753,7 @@ mod tests {
             ("name".to_owned(), json!("other")),
         ]);
         let args = SimulateArgs {
-            vhdl_standard: VhdlStandard::Vhdl2008,
+            vhdl_standard: Some(VhdlStandard::Vhdl2008),
             library: "lib",
             library_dir: Utf8Path::new("/out/libraries/lib"),
             library_dirs: &[],
@@ -769,7 +802,7 @@ mod tests {
         ]);
         let simulator = simulator();
         let mut args = SimulateArgs {
-            vhdl_standard: VhdlStandard::Vhdl2008,
+            vhdl_standard: Some(VhdlStandard::Vhdl2008),
             library: "lib",
             library_dir: Utf8Path::new("/out/libraries/lib"),
             library_dirs: &library_dirs,
@@ -871,12 +904,35 @@ mod tests {
         }
 
         args.run_options = &no_options;
-        args.vhdl_standard = VhdlStandard::Vhdl1993;
+        args.vhdl_standard = Some(VhdlStandard::Vhdl1993);
         assert_eq!(
             simulator.simulate_command(&args),
             Err(CommandError::UnsupportedStandard {
                 standard: VhdlStandard::Vhdl1993
             })
         );
+
+        // A module has no standard to check, and is tagged `sv:`.
+        let module = Top::Module("tb_Mod".to_owned());
+        args.top = &module;
+        args.vhdl_standard = None;
+        assert_eq!(options_of(args.clone())["tops"], json!(["sv:tb_Mod"]));
+    }
+
+    /// A string literal escapes `\`, `"`, and the control bytes, and keeps all other text.
+    #[test]
+    fn sv_string_literals() {
+        for (value, literal) in [
+            ("", r#""""#),
+            ("a : b,c", r#""a : b,c""#),
+            (r#"C:\dir\"q""#, r#""C:\\dir\\\"q\"""#),
+            (
+                "tab\tline\nnul\0del\x7f",
+                r#""tab\011line\012nul\000del\177""#,
+            ),
+            ("\u{e4}\u{1f600}", "\"\u{e4}\u{1f600}\""),
+        ] {
+            assert_eq!(sv_string_literal(value), literal, "{value:?}");
+        }
     }
 }

@@ -6,12 +6,14 @@
 //!
 //! A port of `test/bench.py`, `test/bench_list.py` and the naming in `test/suites.py`.
 //!
-//! The VHDL parser records the test markers of every file in a [`TestScan`], so discovery works
-//! on parse results and doesn't read files. Discovery then:
+//! The VHDL parser and the SystemVerilog scanner record the test markers of every file in a
+//! [`TestScan`], so discovery works on parse results and doesn't read files. Discovery then:
 //!
-//! - finds testbenches: entities with a `runner_cfg` generic (`tb_filter`);
-//! - checks that each testbench has exactly one architecture, and scans that architecture's file
-//!   for tests and attributes;
+//! - finds testbenches: entities with a `runner_cfg` generic, and modules and macromodules with
+//!   a `runner_cfg` parameter (`tb_filter`), which `` `TEST_SUITE `` of `vunit_defines.svh`
+//!   declares;
+//! - checks that each entity testbench has exactly one architecture, and takes the tests and
+//!   attributes of that architecture's file, or of the module's file;
 //! - creates the configurations of every test from the project's
 //!   [`TestConfigSpec`]s and names the resulting testcases.
 //!
@@ -22,13 +24,14 @@
 //! - Every test runs in its own simulation; `run_all_in_same_sim` is accepted and ignored.
 //! - Testcase names keep the case of the entity declaration (VUnit lowercases them).
 //! - Test names that differ only in case produce a warning, since patterns can't tell them apart.
-//! - SystemVerilog testbenches, modules and other definitions with a `runner_cfg` parameter
-//!   (which `` `TEST_SUITE `` declares), aren't run, since riSim doesn't run VUnit's
-//!   SystemVerilog testbenches yet; each gets a warning that points to a VHDL testbench or a
-//!   self-checking SystemVerilog top run with `risim run sv:TOP`.
+//! - An interface or program with a `runner_cfg` parameter gets a warning that only modules are
+//!   testbenches; a module with the name of an entity testbench of its library, which testcase
+//!   names couldn't tell apart, is an error, and isn't run.
+//! - A VHDL configuration set on a module testbench is a warning, and is ignored.
 //!
 //! AI NOTICE: Generated, minimally reviewed.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
@@ -58,6 +61,8 @@ use crate::project::Project;
 use crate::spec::AssertLevel;
 use crate::spec::SimOptions;
 use crate::spec::TestConfigSpec;
+use crate::verilog_parser::SvDefinition;
+use crate::verilog_parser::SvDefinitionKind;
 use crate::vhdl_parser::NO_FLAGS;
 use crate::vhdl_parser::VhdlEntity;
 use crate::vhdl_parser::latin1;
@@ -75,8 +80,8 @@ pub struct Testcase {
     pub name: String,
     /// The absolute path of the file with the test.
     pub file: Utf8PathBuf,
-    /// The location of the test name in `run("…")`, or of `test_runner_setup` for a testbench
-    /// without explicit tests.
+    /// The location of the test name in `run("…")` or `` `TEST_CASE("…") ``, or of
+    /// `test_runner_setup` or `` `TEST_SUITE `` for a testbench without explicit tests.
     pub range: Range,
     /// User attribute names of the test and its configuration, sorted.
     pub attributes: Vec<String>,
@@ -86,21 +91,22 @@ pub struct Testcase {
 // Scanning
 // -------------------------------------------------------------------------------------------------
 
-/// The test markers found in a VHDL file.
+/// The test markers found in a VHDL file, or in a SystemVerilog or Verilog file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestScan {
-    /// Explicit tests (`run("…")`), in file order.
+    /// Explicit tests (`run("…")`, `` `TEST_CASE("…") ``), in file order.
     pub tests: Vec<ScannedTest>,
-    /// The first `test_runner_setup(` call, the location of an implicit test.
+    /// The first `test_runner_setup(` call or `` `TEST_SUITE ``, the location of an implicit
+    /// test.
     pub suite: Option<ScannedTest>,
     /// Attributes: first all legacy `vunit_pragma`s, then all `vunit:` attributes.
     pub attributes: Vec<ScannedAttribute>,
 }
 
-/// A test name or the `test_runner_setup` call.
+/// A test name, or the `test_runner_setup` call or `` `TEST_SUITE ``.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScannedTest {
-    /// The test name, or `test_runner_setup` as written.
+    /// The test name, or `test_runner_setup` as written, or `` `TEST_SUITE ``.
     pub name: String,
     /// The byte offset of the name.
     pub offset: usize,
@@ -139,23 +145,83 @@ static ATTRIBUTE_RE: LazyLock<Regex> =
 static PRAGMA_LEGACY_RE: LazyLock<Regex> =
     LazyLock::new(|| python_regex(r"vunit_pragma\s+(?P<name>[a-zA-Z0-9_\-]+)", NO_FLAGS));
 
-/// Scans a file for tests (`_find_tests`) and attributes (`_find_attributes`).
+/// `_RE_VERILOG_TEST_CASE`, case-sensitive like upstream's.
+static SV_TEST_CASE_RE: LazyLock<Regex> =
+    LazyLock::new(|| sv_regex(r#"`TEST_CASE\s*\(\s*"(?P<name>.*?)"\s*\)"#, false));
+
+/// `_RE_VERILOG_TEST_SUITE`, with the whole match as the name.
+static SV_TEST_SUITE_RE: LazyLock<Regex> =
+    LazyLock::new(|| sv_regex(r"(?P<name>`TEST_SUITE)\b", false));
+
+/// `VERILOG_REMOVE_COMMENT_RE`: line and block comments, not aware of string literals.
+static SV_COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| sv_regex(r"(//[^\n]*)|(/\*.*?\*/)", true));
+
+/// Compiles a case-sensitive regular expression over bytes, `.` matching newlines if `dot_all`.
+#[expect(
+    clippy::unwrap_used,
+    reason = "the patterns are constants; a broken one fails every test"
+)]
+fn sv_regex(pattern: &str, dot_all: bool) -> Regex {
+    regex::bytes::RegexBuilder::new(pattern)
+        .unicode(false)
+        .dot_matches_new_line(dot_all)
+        .build()
+        .unwrap()
+}
+
+/// Scans a VHDL file for tests (`_find_tests`) and attributes (`_find_attributes`).
 ///
 /// `code` is `source` with comments blanked out. Tests are searched in `code`, attributes in
 /// `source`, since they are written in comments.
 pub(crate) fn scan_tests(source: &[u8], code: &[u8], lines: &LineIndex<'_>) -> TestScan {
+    scan_markers(source, code, lines, (&TEST_CASE_RE, &TEST_SUITE_RE), latin1)
+}
+
+/// Scans a SystemVerilog or Verilog file for the tests and attributes of VUnit's SystemVerilog
+/// testbenches, as `_find_tests` and `_find_attributes` do for them.
+///
+/// Tests are `` `TEST_CASE("name") `` and `` `TEST_SUITE `` in `source` with its comments
+/// blanked out (`_remove_verilog_comments`), attributes are searched in `source`.
+/// Test names are UTF-8, like the string literals that `vunit_pkg` compares them with.
+pub(crate) fn scan_sv_tests(source: &[u8], lines: &LineIndex<'_>) -> TestScan {
+    let mut code = source.to_vec();
+    for found in SV_COMMENT_RE.find_iter(source) {
+        for byte in &mut code[found.range()] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    scan_markers(
+        source,
+        &code,
+        lines,
+        (&SV_TEST_CASE_RE, &SV_TEST_SUITE_RE),
+        |bytes| String::from_utf8_lossy(bytes).into_owned(),
+    )
+}
+
+/// Scans `code` for tests with `test_case` and the first suite with `test_suite`, and
+/// `source` for attributes; `decode` decodes the names.
+fn scan_markers(
+    source: &[u8],
+    code: &[u8],
+    lines: &LineIndex<'_>,
+    (test_case, test_suite): (&Regex, &Regex),
+    decode: fn(&[u8]) -> String,
+) -> TestScan {
     let scanned = |captures: &regex::bytes::Captures<'_>| {
         captures.name("name").map(|name| ScannedTest {
-            name: latin1(name.as_bytes()),
+            name: decode(name.as_bytes()),
             offset: name.start(),
             range: lines.range(name.range()),
         })
     };
-    let tests = TEST_CASE_RE
+    let tests = test_case
         .captures_iter(code)
         .filter_map(|captures| scanned(&captures))
         .collect();
-    let suite = TEST_SUITE_RE
+    let suite = test_suite
         .captures(code)
         .and_then(|captures| scanned(&captures));
     let mut attributes = Vec::new();
@@ -200,10 +266,12 @@ struct BenchTests {
 /// Associates attributes with tests and checks them (`_find_tests_and_attributes` and
 /// `TestBench.scan_tests_from_file`).
 ///
+/// `suite` names the marker of the test suite in the warning about a file without tests.
 /// Returns `None` if there are errors; they are added to `diagnostics`.
 fn bench_tests(
     scan: &TestScan,
     file: &Utf8Path,
+    suite: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<BenchTests> {
     let errors_before = count_errors(diagnostics);
@@ -229,7 +297,7 @@ fn bench_tests(
             || {
                 report(
                     diagnostics,
-                    Diagnostic::warning("found no tests or test suite (test_runner_setup)"),
+                    Diagnostic::warning(format!("found no tests or test suite ({suite})")),
                     FILE_START,
                 );
                 (0, FILE_START)
@@ -410,25 +478,63 @@ fn check_duplicate_attributes(
 // Testbenches and testcases
 // -------------------------------------------------------------------------------------------------
 
-/// A testbench: an entity with a `runner_cfg` generic and exactly one architecture.
+/// A testbench: an entity with a `runner_cfg` generic and exactly one architecture, or a module
+/// with a `runner_cfg` parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Testbench {
-    /// The library of the entity.
+    /// The library of the testbench.
     pub library: LibraryId,
     /// The library name, in the case it was defined with.
     pub library_name: String,
-    /// The entity name, in the case it is declared with.
-    pub entity: String,
-    /// The file with the entity declaration.
-    pub entity_file: FileId,
-    /// The lowercase architecture name.
-    pub architecture: String,
-    /// The file with the architecture, which contains the tests.
-    pub architecture_file: FileId,
-    /// The lowercase generic names of the entity.
+    /// The entity or module name, as declared.
+    pub name: String,
+    /// The design unit.
+    pub unit: TestbenchUnit,
+    /// The lowercase generic or parameter names.
     pub generic_names: Vec<String>,
-    /// The VHDL standard of the entity's file.
-    pub vhdl_standard: VhdlStandard,
+}
+
+/// The design unit of a [`Testbench`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestbenchUnit {
+    /// A VHDL entity and its architecture.
+    Entity {
+        /// The file with the entity declaration.
+        entity_file: FileId,
+        /// The lowercase architecture name.
+        architecture: String,
+        /// The file with the architecture, which contains the tests.
+        architecture_file: FileId,
+        /// The VHDL standard of the entity's file.
+        vhdl_standard: VhdlStandard,
+    },
+    /// A SystemVerilog or Verilog module or macromodule.
+    Module {
+        /// The file with the module, which contains the tests.
+        file: FileId,
+        /// The parameters declared `parameter string NAME`, as declared, whose values are passed
+        /// as string literals.
+        string_parameters: Vec<String>,
+    },
+}
+
+impl Testbench {
+    /// The files of the testbench: the entity and architecture files, or the module's file.
+    pub fn files(&self) -> Vec<FileId> {
+        match self.unit {
+            TestbenchUnit::Entity {
+                entity_file,
+                architecture_file,
+                ..
+            } => vec![entity_file, architecture_file],
+            TestbenchUnit::Module { file, .. } => vec![file],
+        }
+    }
+
+    /// Whether the testbench is a module.
+    pub const fn is_module(&self) -> bool {
+        matches!(self.unit, TestbenchUnit::Module { .. })
+    }
 }
 
 /// One simulation run: a test of a testbench in one configuration.
@@ -477,50 +583,88 @@ fn has_tb_name(name: &str) -> bool {
     lowercase.starts_with("tb_") || lowercase.ends_with("_tb")
 }
 
-/// `tb_filter`: whether the entity is a testbench, with warnings for suspicious names.
-fn tb_filter(entity: &VhdlEntity, file: &Utf8Path, diagnostics: &mut Vec<Diagnostic>) -> bool {
-    let has_runner_cfg = entity
-        .generics
-        .iter()
-        .any(|generic| generic.identifier == "runner_cfg");
-    let has_tb_name = has_tb_name(&entity.identifier);
-    let message = match (has_runner_cfg, has_tb_name) {
+/// What a design unit that may be a testbench is called in messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitWords {
+    /// A VHDL entity, with generics.
+    Entity,
+    /// A SystemVerilog or Verilog module, with parameters.
+    Module,
+}
+
+impl UnitWords {
+    /// The word for the unit: `entity` or `module`.
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Entity => "entity",
+            Self::Module => "module",
+        }
+    }
+
+    /// The word for its generics: `generic` or `parameter`.
+    const fn generic(self) -> &'static str {
+        match self {
+            Self::Entity => "generic",
+            Self::Module => "parameter",
+        }
+    }
+}
+
+/// `tb_filter`: whether the entity or module `name` is a testbench, which it is if it has a
+/// `runner_cfg` generic or parameter, with warnings for suspicious names at `range`.
+fn tb_filter(
+    words: UnitWords,
+    name: &str,
+    has_runner_cfg: bool,
+    file: &Utf8Path,
+    range: Option<Range>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let (kind, generic) = (words.kind(), words.generic());
+    let message = match (has_runner_cfg, has_tb_name(name)) {
         (false, true) => Some(format!(
-            "entity {} matches the testbench name pattern {TB_PATTERN} but has no generic \
-             runner_cfg and will therefore not be run",
-            entity.declared_name
+            "{kind} {name} matches the testbench name pattern {TB_PATTERN} but has no {generic} \
+             runner_cfg and will therefore not be run"
         )),
         (true, false) => Some(format!(
-            "entity {} has a generic runner_cfg, but its name doesn't match the testbench name \
-             pattern {TB_PATTERN}",
-            entity.declared_name
+            "{kind} {name} has a {generic} runner_cfg, but its name doesn't match the testbench \
+             name pattern {TB_PATTERN}"
         )),
         _ => None,
     };
     if let Some(message) = message {
-        diagnostics.push(
-            Diagnostic::warning(message)
-                .in_file(file)
-                .at(Some(entity.range)),
-        );
+        diagnostics.push(Diagnostic::warning(message).in_file(file).at(range));
     }
     has_runner_cfg
 }
 
-fn testbench_info<'a>(testbench: &'a Testbench, entity_path: &'a Utf8Path) -> TestbenchInfo<'a> {
+/// The [`TestbenchInfo`] of `testbench`, declared in the file at `declaration_path`.
+fn testbench_info<'a>(
+    testbench: &'a Testbench,
+    declaration_path: &'a Utf8Path,
+) -> TestbenchInfo<'a> {
+    let words = if testbench.is_module() {
+        UnitWords::Module
+    } else {
+        UnitWords::Entity
+    };
     TestbenchInfo {
         library: &testbench.library_name,
-        entity: &testbench.entity,
+        name: &testbench.name,
+        kind: words.kind(),
+        generic_word: words.generic(),
         generic_names: &testbench.generic_names,
-        file: entity_path,
+        file: declaration_path,
     }
 }
 
 /// A testbench while its configurations are built.
 struct BenchState {
     testbench: Testbench,
-    entity_path: Utf8PathBuf,
-    architecture_path: Utf8PathBuf,
+    /// The file of the entity or module declaration.
+    declaration_path: Utf8PathBuf,
+    /// The file with the tests: the architecture's or the module's.
+    tests_path: Utf8PathBuf,
     tests: Vec<BenchTest>,
     /// One set per test.
     configurations: Vec<ConfigurationSet>,
@@ -528,7 +672,7 @@ struct BenchState {
 
 impl BenchState {
     fn info(&self) -> TestbenchInfo<'_> {
-        testbench_info(&self.testbench, &self.entity_path)
+        testbench_info(&self.testbench, &self.declaration_path)
     }
 
     fn is_implicit(&self) -> bool {
@@ -539,17 +683,30 @@ impl BenchState {
 /// Finds the testbenches and testcases of `project` and applies `test_configs` in order.
 pub fn discover(project: &Project, test_configs: &[TestConfigSpec]) -> Discovery {
     let mut discovery = Discovery::default();
-    warn_about_sv_testbenches(project, &mut discovery.project_diagnostics);
-    let candidates = find_testbench_entities(project, &mut discovery.project_diagnostics);
+    let candidates = find_testbench_units(project, &mut discovery.project_diagnostics);
 
     let mut benches: Vec<BenchState> = Vec::new();
-    // Testbenches skipped because of errors; configurations targeting them are ignored.
+    // Testbenches skipped because of errors, by their lowercase names; configurations
+    // targeting them are ignored.
     let mut skipped: FxHashSet<(LibraryId, String)> = FxHashSet::default();
-    for (file_id, entity) in candidates {
-        match bench_state(project, file_id, entity, &mut discovery.project_diagnostics) {
+    for candidate in candidates {
+        let diagnostics = &mut discovery.project_diagnostics;
+        let (bench, file_id, name) = match candidate {
+            Candidate::Entity(file_id, entity) => (
+                bench_state(project, file_id, entity, diagnostics),
+                file_id,
+                &entity.identifier,
+            ),
+            Candidate::Module(file_id, definition) => (
+                module_bench_state(project, file_id, definition, diagnostics),
+                file_id,
+                &definition.name,
+            ),
+        };
+        match bench {
             Some(bench) => benches.push(bench),
             None => {
-                skipped.insert((project.file(file_id).library, entity.identifier.clone()));
+                skipped.insert((project.file(file_id).library, name.to_ascii_lowercase()));
             },
         }
     }
@@ -565,10 +722,7 @@ pub fn discover(project: &Project, test_configs: &[TestConfigSpec]) -> Discovery
     }
 
     for (index, bench) in benches.into_iter().enumerate() {
-        let prefix = format!(
-            "{}.{}",
-            bench.testbench.library_name, bench.testbench.entity
-        );
+        let prefix = format!("{}.{}", bench.testbench.library_name, bench.testbench.name);
         for (test, configurations) in bench.tests.iter().zip(&bench.configurations) {
             for configuration in configurations.to_run() {
                 let mut name = prefix.clone();
@@ -593,7 +747,7 @@ pub fn discover(project: &Project, test_configs: &[TestConfigSpec]) -> Discovery
                 discovery.runs.push(TestRun {
                     testcase: Testcase {
                         name,
-                        file: bench.architecture_path.clone(),
+                        file: bench.tests_path.clone(),
                         range: test.range,
                         attributes: attributes.into_iter().collect(),
                     },
@@ -608,12 +762,28 @@ pub fn discover(project: &Project, test_configs: &[TestConfigSpec]) -> Discovery
     discovery
 }
 
-/// The entities with a `runner_cfg` generic, grouped by library in project order
-/// (`TestBenchList`). An entity defined again replaces the earlier one at its position.
-fn find_testbench_entities<'project>(
+/// A design unit that is a testbench if its checks pass.
+#[derive(Debug, Clone, Copy)]
+enum Candidate<'project> {
+    /// An entity with a `runner_cfg` generic.
+    Entity(FileId, &'project VhdlEntity),
+    /// A module or macromodule with a `runner_cfg` parameter.
+    Module(FileId, &'project SvDefinition),
+}
+
+/// The entities with a `runner_cfg` generic and the modules with a `runner_cfg` parameter,
+/// grouped by library in project order and in file order within a library (`TestBenchList`).
+///
+/// An entity or module defined again in its library replaces the earlier one at its position.
+/// An interface or program with a `runner_cfg` parameter gets a warning, since only modules are
+/// testbenches.
+/// A module whose name equals that of an entity testbench of its library case-insensitively is
+/// an error at the module, which is left out, since testcase names and patterns couldn't tell
+/// them apart.
+fn find_testbench_units<'project>(
     project: &'project Project,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<(FileId, &'project VhdlEntity)> {
+) -> Vec<Candidate<'project>> {
     let mut files_by_library: FxHashMap<LibraryId, Vec<FileId>> = FxHashMap::default();
     for (file_id, file) in project.files() {
         files_by_library
@@ -624,58 +794,152 @@ fn find_testbench_entities<'project>(
 
     let mut candidates = Vec::new();
     for (library_id, _) in project.libraries() {
-        let mut positions: FxHashMap<&str, usize> = FxHashMap::default();
+        let start = candidates.len();
+        let mut entity_positions: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut module_positions: FxHashMap<&str, usize> = FxHashMap::default();
         for &file_id in files_by_library.get(&library_id).into_iter().flatten() {
             let file = project.file(file_id);
-            let Some(design_file) = &file.design_file else {
-                continue;
-            };
-            for entity in &design_file.entities {
-                if !tb_filter(entity, &file.path, diagnostics) {
-                    continue;
-                }
-                if let Some(&position) = positions.get(entity.identifier.as_str()) {
-                    candidates[position] = (file_id, entity);
-                } else {
-                    positions.insert(&entity.identifier, candidates.len());
-                    candidates.push((file_id, entity));
+            if let Some(design_file) = &file.design_file {
+                for entity in &design_file.entities {
+                    let has_runner_cfg = entity
+                        .generics
+                        .iter()
+                        .any(|generic| generic.identifier == "runner_cfg");
+                    if !tb_filter(
+                        UnitWords::Entity,
+                        &entity.declared_name,
+                        has_runner_cfg,
+                        &file.path,
+                        Some(entity.range),
+                        diagnostics,
+                    ) {
+                        continue;
+                    }
+                    let candidate = Candidate::Entity(file_id, entity);
+                    place(
+                        &mut candidates,
+                        &mut entity_positions,
+                        &entity.identifier,
+                        candidate,
+                    );
                 }
             }
+            for definition in file.sv_file.iter().flat_map(|sv_file| &sv_file.definitions) {
+                let has_runner_cfg = definition
+                    .parameters
+                    .iter()
+                    .any(|parameter| parameter.name == "runner_cfg");
+                match definition.kind {
+                    SvDefinitionKind::Module | SvDefinitionKind::Macromodule => {},
+                    SvDefinitionKind::Interface | SvDefinitionKind::Program if has_runner_cfg => {
+                        diagnostics.push(
+                            Diagnostic::warning(format!(
+                                "{} {} has a parameter runner_cfg, but only modules are \
+                                 testbenches; it isn't run",
+                                definition.kind, definition.name
+                            ))
+                            .in_file(&file.path)
+                            .at(definition.name_location),
+                        );
+                        continue;
+                    },
+                    _ => continue,
+                }
+                if !tb_filter(
+                    UnitWords::Module,
+                    &definition.name,
+                    has_runner_cfg,
+                    &file.path,
+                    definition.name_location,
+                    diagnostics,
+                ) {
+                    continue;
+                }
+                let candidate = Candidate::Module(file_id, definition);
+                place(
+                    &mut candidates,
+                    &mut module_positions,
+                    &definition.name,
+                    candidate,
+                );
+            }
         }
+
+        let entity_names: FxHashSet<String> = entity_positions
+            .keys()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        drop_colliding_modules(
+            project,
+            library_id,
+            &entity_names,
+            &mut candidates,
+            start,
+            diagnostics,
+        );
     }
     candidates
 }
 
-/// Warns about each SystemVerilog testbench, a definition with a `runner_cfg` parameter
-/// (`tb_filter` of `test/bench_list.py`), once per file.
-fn warn_about_sv_testbenches(project: &Project, diagnostics: &mut Vec<Diagnostic>) {
-    let mut seen: FxHashSet<&Utf8Path> = FxHashSet::default();
-    for (_, file) in project.files() {
-        let Some(sv_file) = &file.sv_file else {
-            continue;
-        };
-        if !seen.insert(&file.path) {
-            continue;
-        }
-        for definition in &sv_file.definitions {
-            if definition
-                .parameters
-                .iter()
-                .any(|parameter| parameter == "runner_cfg")
-            {
-                diagnostics.push(
-                    Diagnostic::warning(format!(
-                        "SystemVerilog testbench '{}' isn't run: riSim doesn't run VUnit's \
-                         SystemVerilog testbenches yet; use a VHDL testbench, or run a \
-                         self-checking SystemVerilog top with risim run sv:TOP",
-                        definition.name
-                    ))
-                    .in_file(&file.path)
-                    .at(definition.name_location),
-                );
-            }
+/// Removes the modules from `candidates[start..]`, the candidates of the library `library`,
+/// whose names equal one of `entity_names`, the lowercase names of its entity testbenches,
+/// case-insensitively, with an error for each.
+fn drop_colliding_modules(
+    project: &Project,
+    library: LibraryId,
+    entity_names: &FxHashSet<String>,
+    candidates: &mut Vec<Candidate<'_>>,
+    start: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut index = start;
+    while index < candidates.len() {
+        if let Candidate::Module(file_id, definition) = candidates[index]
+            && entity_names.contains(&definition.name.to_ascii_lowercase())
+        {
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "module {} has the name of an entity testbench of library {}, which testcase \
+                     names and patterns can't tell apart; it isn't run",
+                    definition.name,
+                    project.library(library).name
+                ))
+                .in_file(&project.file(file_id).path)
+                .at(definition.name_location),
+            );
+            candidates.remove(index);
+        } else {
+            index += 1;
         }
     }
+}
+
+/// Adds `candidate` to `candidates`, or replaces the earlier candidate named `name` at its
+/// position.
+fn place<'project>(
+    candidates: &mut Vec<Candidate<'project>>,
+    positions: &mut FxHashMap<&'project str, usize>,
+    name: &'project str,
+    candidate: Candidate<'project>,
+) {
+    if let Some(&position) = positions.get(name) {
+        candidates[position] = candidate;
+    } else {
+        positions.insert(name, candidates.len());
+        candidates.push(candidate);
+    }
+}
+
+/// The default configuration of every test of `bench`, with `fail_on_warning` applied.
+fn default_configurations(bench: &mut BenchState, fail_on_warning: bool) {
+    let mut default = Configuration::default_for(&bench.info());
+    if fail_on_warning {
+        default.sim_options = default.sim_options.overridden_by(&SimOptions {
+            vhdl_assert_stop_level: Some(AssertLevel::Warning),
+            ..SimOptions::default()
+        });
+    }
+    bench.configurations = vec![ConfigurationSet::new(default); bench.tests.len()];
 }
 
 /// Checks the architecture of a testbench and finds its tests.
@@ -728,36 +992,70 @@ fn bench_state(
         .design_file
         .as_ref()
         .map(|design_file| &design_file.tests)?;
-    let bench_tests = bench_tests(scan, &architecture_path, diagnostics)?;
+    let bench_tests = bench_tests(scan, &architecture_path, "test_runner_setup", diagnostics)?;
 
     let mut bench = BenchState {
         testbench: Testbench {
             library: file.library,
             library_name: library.name.clone(),
-            entity: entity.declared_name.clone(),
-            entity_file,
-            architecture,
-            architecture_file,
+            name: entity.declared_name.clone(),
+            unit: TestbenchUnit::Entity {
+                entity_file,
+                architecture,
+                architecture_file,
+                vhdl_standard: file.vhdl_standard,
+            },
             generic_names: entity
                 .generics
                 .iter()
                 .map(|generic| generic.identifier.clone())
                 .collect(),
-            vhdl_standard: file.vhdl_standard,
         },
-        entity_path: file.path.clone(),
-        architecture_path,
+        declaration_path: file.path.clone(),
+        tests_path: architecture_path,
         tests: bench_tests.tests,
         configurations: Vec::new(),
     };
-    let mut default = Configuration::default_for(&bench.info());
-    if bench_tests.fail_on_warning {
-        default.sim_options = default.sim_options.overridden_by(&SimOptions {
-            vhdl_assert_stop_level: Some(AssertLevel::Warning),
-            ..SimOptions::default()
-        });
-    }
-    bench.configurations = vec![ConfigurationSet::new(default); bench.tests.len()];
+    default_configurations(&mut bench, bench_tests.fail_on_warning);
+    Some(bench)
+}
+
+/// Finds the tests of a module testbench in its file.
+fn module_bench_state(
+    project: &Project,
+    file_id: FileId,
+    definition: &SvDefinition,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<BenchState> {
+    let file = project.file(file_id);
+    let scan = &file.sv_file.as_ref()?.tests;
+    let bench_tests = bench_tests(scan, &file.path, "`TEST_SUITE", diagnostics)?;
+    let mut bench = BenchState {
+        testbench: Testbench {
+            library: file.library,
+            library_name: project.library(file.library).name.clone(),
+            name: definition.name.clone(),
+            unit: TestbenchUnit::Module {
+                file: file_id,
+                string_parameters: definition
+                    .parameters
+                    .iter()
+                    .filter(|parameter| parameter.string)
+                    .map(|parameter| parameter.name.clone())
+                    .collect(),
+            },
+            generic_names: definition
+                .parameters
+                .iter()
+                .map(|parameter| parameter.name.to_ascii_lowercase())
+                .collect(),
+        },
+        declaration_path: file.path.clone(),
+        tests_path: file.path.clone(),
+        tests: bench_tests.tests,
+        configurations: Vec::new(),
+    };
+    default_configurations(&mut bench, bench_tests.fail_on_warning);
     Some(bench)
 }
 
@@ -787,6 +1085,43 @@ fn split_target(target: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((library, entity, parts.next()))
 }
 
+/// Returns `spec` without its VHDL configurations if `is_module`, with a warning for each.
+fn without_vhdl_configurations(
+    spec: &TestConfigSpec,
+    is_module: bool,
+) -> (Cow<'_, TestConfigSpec>, Vec<Diagnostic>) {
+    let has_any = spec.vhdl_configuration_name.is_some()
+        || spec
+            .configurations
+            .iter()
+            .any(|configuration| configuration.vhdl_configuration_name.is_some());
+    if !is_module || !has_any {
+        return (Cow::Borrowed(spec), Vec::new());
+    }
+    let mut spec = spec.clone();
+    let names: Vec<String> = spec
+        .vhdl_configuration_name
+        .take()
+        .into_iter()
+        .chain(
+            spec.configurations
+                .iter_mut()
+                .filter_map(|configuration| configuration.vhdl_configuration_name.take()),
+        )
+        .collect();
+    let warnings = names
+        .into_iter()
+        .map(|name| {
+            Diagnostic::warning(format!(
+                "configuration target '{}': the VHDL configuration '{name}' is ignored, since the \
+                 testbench is a module",
+                spec.target
+            ))
+        })
+        .collect();
+    (Cow::Owned(spec), warnings)
+}
+
 /// Applies one [`TestConfigSpec`]: first its generics, simulation options and VHDL configuration
 /// to all configurations of the target, then its configurations, each starting as a copy of the
 /// target's default configuration.
@@ -814,12 +1149,11 @@ fn apply_test_config(
         diagnostics.push(target_error("no such library"));
         return;
     };
-    let entity_lowercase = entity_name.to_ascii_lowercase();
+    let name_lowercase = entity_name.to_ascii_lowercase();
     let Some(bench) = benches.iter_mut().find(|bench| {
-        bench.testbench.library == library
-            && bench.testbench.entity.eq_ignore_ascii_case(entity_name)
+        bench.testbench.library == library && bench.testbench.name.eq_ignore_ascii_case(entity_name)
     }) else {
-        if !skipped.contains(&(library, entity_lowercase)) {
+        if !skipped.contains(&(library, name_lowercase)) {
             diagnostics.push(target_error("no such testbench"));
         }
         return;
@@ -844,9 +1178,10 @@ fn apply_test_config(
         },
     };
 
+    // A module has no VHDL configuration.
+    let (spec, mut warnings) = without_vhdl_configurations(spec, bench.testbench.is_module());
     // Not `bench.info()`: the configurations are borrowed mutably below.
-    let info = testbench_info(&bench.testbench, &bench.entity_path);
-    let mut warnings = Vec::new();
+    let info = testbench_info(&bench.testbench, &bench.declaration_path);
     for (name, value) in &spec.generics {
         for &index in &indices {
             if let Err(warning) = bench.configurations[index].set_generic(&info, name, value) {

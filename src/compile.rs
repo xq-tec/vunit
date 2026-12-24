@@ -9,10 +9,12 @@
 //!
 //! - **Compile set:** the testbench files, the files that declare the VHDL configurations the
 //!   test runs elaborate, and everything they need, following implementation dependencies.
-//!   VHDL files no testbench uses aren't compiled. Every SystemVerilog and Verilog file is
-//!   compiled, since their testbenches don't run yet ([`targets`]). The PSL verification units
-//!   that apply to the compile set join it with their files ([`Project::needed_files`]), as do
-//!   those that the run option `vunits` of a run names ([`VunitSelection`]).
+//!   VHDL files no testbench uses aren't compiled.
+//!   Every SystemVerilog and Verilog file is compiled, since the scan's names don't find every
+//!   dependency of one, such as packages through `$unit` and macros ([`targets`]).
+//!   The PSL verification units that apply to the compile set join it with their files
+//!   ([`Project::needed_files`]), as do those that the run option `vunits` of a run names
+//!   ([`VunitSelection`]).
 //! - **Recompile decision:** every file gets a compile key, a Merkle-style hash over its
 //!   contents, the contents of the files its includes found (or that they found none), its
 //!   standard, its library's `risim analyze` arguments ([`Project::analyze_args`]), the
@@ -81,6 +83,7 @@ use crate::diagnostics::Diagnostic;
 use crate::diagnostics::ReportLine;
 use crate::diagnostics::Severity;
 use crate::discovery::Discovery;
+use crate::discovery::Testbench;
 use crate::library_name;
 use crate::process;
 use crate::project::FileId;
@@ -111,17 +114,17 @@ mod tests;
 
 /// The files a compile starts from.
 ///
-/// These are the entity and architecture files of all testbenches, the files declaring the
-/// VHDL configurations the test runs elaborate, and every SystemVerilog and Verilog file of the
-/// libraries that aren't precompiled, the builtins' included. Nothing depends on a configuration
-/// declaration, so it must be a target itself. SystemVerilog testbenches aren't run yet, so the
-/// SystemVerilog and Verilog files are compiled whether a testbench needs them or not.
+/// These are the entity and architecture files of all VHDL testbenches, the files of all module
+/// testbenches, the files declaring the VHDL configurations the test runs elaborate, and every
+/// SystemVerilog and Verilog file of the libraries that aren't precompiled, the builtins'
+/// included.
+/// Nothing depends on a configuration declaration, so it must be a target itself.
+/// The SystemVerilog and Verilog files are compiled whether a testbench needs them or not, since
+/// the scan's names don't find every dependency of a SystemVerilog file, such as packages
+/// through `$unit` and macros.
 pub fn targets(project: &Project, discovery: &Discovery) -> Vec<FileId> {
     let mut seen = FxHashSet::default();
-    let testbench_files = discovery
-        .testbenches
-        .iter()
-        .flat_map(|testbench| [testbench.entity_file, testbench.architecture_file]);
+    let testbench_files = discovery.testbenches.iter().flat_map(Testbench::files);
     let configuration_files = discovery.runs.iter().filter_map(|run| {
         let name = run.configuration.vhdl_configuration_name.as_deref()?;
         let library = discovery.testbenches.get(run.testbench)?.library;

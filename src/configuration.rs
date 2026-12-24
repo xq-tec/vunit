@@ -44,16 +44,21 @@ pub fn is_user_attribute(name: &str) -> bool {
 pub struct TestbenchInfo<'a> {
     /// The library name.
     pub library: &'a str,
-    /// The entity name.
-    pub entity: &'a str,
-    /// The lowercase names of the entity's generics.
+    /// The entity or module name.
+    pub name: &'a str,
+    /// What the testbench is, for messages: `entity` or `module`.
+    pub kind: &'static str,
+    /// What its generics are called, for messages: `generic` or `parameter`.
+    pub generic_word: &'static str,
+    /// The lowercase names of the testbench's generics or parameters.
     pub generic_names: &'a [String],
-    /// The file of the entity declaration.
+    /// The file of the entity or module declaration.
     pub file: &'a Utf8Path,
 }
 
 impl TestbenchInfo<'_> {
-    /// Whether the entity declares the generic `name` (compared case-insensitively).
+    /// Whether the testbench declares the generic or parameter `name` (compared
+    /// case-insensitively).
     pub fn has_generic(&self, name: &str) -> bool {
         self.generic_names
             .iter()
@@ -82,7 +87,7 @@ pub struct Configuration {
 impl Configuration {
     /// Creates the default configuration of a testbench.
     ///
-    /// The `tb_path` generic is set if the entity declares it.
+    /// The `tb_path` generic is set if the testbench declares it.
     pub fn default_for(testbench: &TestbenchInfo<'_>) -> Self {
         let tb_path = testbench
             .file
@@ -111,7 +116,7 @@ impl Configuration {
     ///
     /// # Errors
     ///
-    /// Returns a warning, and leaves the generics unchanged, if the entity doesn't declare it.
+    /// Returns a warning, and leaves the generics unchanged, if the testbench doesn't declare it.
     pub fn set_generic(
         &mut self,
         testbench: &TestbenchInfo<'_>,
@@ -120,10 +125,12 @@ impl Configuration {
     ) -> Result<(), Diagnostic> {
         if !testbench.has_generic(name) {
             return Err(Diagnostic::warning(format!(
-                "generic '{name}' set to value '{value}' not found in entity '{}.{}'; possible \
-                 values are [{}]",
+                "{} '{name}' set to value '{value}' not found in {} '{}.{}'; possible values are \
+                 [{}]",
+                testbench.generic_word,
+                testbench.kind,
                 testbench.library,
-                testbench.entity,
+                testbench.name,
                 testbench.generic_names.join(", ")
             )));
         }
@@ -294,7 +301,9 @@ mod tests {
     fn info<'a>(generic_names: &'a [String], file: &'a str) -> TestbenchInfo<'a> {
         TestbenchInfo {
             library: "lib",
-            entity: "tb_entity",
+            name: "tb_entity",
+            kind: "entity",
+            generic_word: "generic",
             generic_names,
             file: Utf8Path::new(file),
         }

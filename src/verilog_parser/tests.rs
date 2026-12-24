@@ -1335,6 +1335,26 @@ mod parser_tests {
             .collect()
     }
 
+    /// Returns the names of the parameters of the first definition of `design_file`.
+    fn parameter_names(design_file: &SvDesignFile) -> Vec<&str> {
+        design_file.definitions[0]
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name.as_str())
+            .collect()
+    }
+
+    /// Returns the names of the parameters declared `parameter string NAME` of the first
+    /// definition of `design_file`.
+    fn string_parameter_names(design_file: &SvDesignFile) -> Vec<&str> {
+        design_file.definitions[0]
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.string)
+            .map(|parameter| parameter.name.as_str())
+            .collect()
+    }
+
     /// Returns the names of the packages of `design_file`.
     fn package_names(design_file: &SvDesignFile) -> Vec<&str> {
         design_file
@@ -1377,7 +1397,7 @@ mod parser_tests {
         let design_file =
             parse("module foo;\n  parameter param1;\n  parameter param2 = 1;\nendmodule\n");
         assert_eq!(definition_names(&design_file), ["foo"]);
-        assert_eq!(design_file.definitions[0].parameters, ["param1", "param2"]);
+        assert_eq!(parameter_names(&design_file), ["param1", "param2"]);
     }
 
     #[test]
@@ -1386,7 +1406,70 @@ mod parser_tests {
             "module foo;\n  parameter string param1;\n  parameter integer param2 = 1;\nendmodule\n",
         );
         assert_eq!(definition_names(&design_file), ["foo"]);
-        assert_eq!(design_file.definitions[0].parameters, ["param1", "param2"]);
+        assert_eq!(parameter_names(&design_file), ["param1", "param2"]);
+    }
+
+    /// Only a parameter whose one token before its name is the keyword `string`, and that isn't
+    /// an array, is a string parameter; the macro of `` `TEST_SUITE `` declares one.
+    #[test]
+    fn string_parameters() {
+        let design_file = parse(
+            "`define SUITE parameter string runner_cfg = \"\";\nmodule foo #(parameter string a = \
+             \"\", parameter string b [2] = '{\"\", \"\"}, parameter int c = 1, parameter d = \
+             \"\");\n  `SUITE\n  parameter string unsigned_e;\n  parameter var string f;\nendmodule\n",
+        );
+        assert_eq!(
+            parameter_names(&design_file),
+            ["a", "b", "c", "d", "runner_cfg", "unsigned_e", "f"]
+        );
+        assert_eq!(
+            string_parameter_names(&design_file),
+            ["a", "runner_cfg", "unsigned_e"]
+        );
+    }
+
+    /// The test markers of VUnit are scanned in the file's own bytes, without comments; the
+    /// attributes in the comments too.
+    #[test]
+    fn scans_tests() {
+        let code = "`include \"vunit_defines.svh\"\nmodule tb;\n  `TEST_SUITE begin\n    \
+                    `TEST_CASE(\"first\") begin end // vunit: .attr\n    // `TEST_CASE(\"line\")\n    \
+                    /* `TEST_CASE(\"block\")\n    */ `TEST_CASE ( \"sp\u{e4}ced\" ) begin end\n  \
+                    end\nendmodule\n";
+        let design_file = parse(code);
+        let tests = &design_file.tests;
+        let names: Vec<&str> = tests.tests.iter().map(|test| test.name.as_str()).collect();
+        assert_eq!(names, ["first", "sp\u{e4}ced"]);
+        let offset = code.find("first").unwrap();
+        assert_eq!(tests.tests[0].offset, offset);
+        assert_eq!(
+            tests.tests[0].range,
+            diagnostics::Range {
+                start: diagnostics::Position::new(4, 17),
+                end: diagnostics::Position::new(4, 21),
+            }
+        );
+        let suite = tests.suite.as_ref().unwrap();
+        assert_eq!(suite.name, "`TEST_SUITE");
+        assert_eq!(suite.range.start, diagnostics::Position::new(3, 3));
+        let attributes: Vec<&str> = tests
+            .attributes
+            .iter()
+            .map(|attribute| attribute.name.as_str())
+            .collect();
+        assert_eq!(attributes, [".attr"]);
+        // An included file isn't scanned.
+        let included = scan_with(
+            "`include \"tests.svh\"\nmodule tb;\nendmodule\n",
+            KeywordSet::Sv,
+            &Defines::new(),
+            &[(
+                "/out/tests.svh",
+                "`TEST_SUITE begin `TEST_CASE(\"t\") begin end end\n",
+            )],
+        )
+        .0;
+        assert_eq!(included.tests, TestScan::default());
     }
 
     /// Upstream takes the type for the name in all but the first of these.
@@ -1398,7 +1481,7 @@ mod parser_tests {
              parameter g)();\n  parameter [$clog2(N)-1:0] h;\nendmodule\n",
         );
         assert_eq!(
-            design_file.definitions[0].parameters,
+            parameter_names(&design_file),
             ["a", "b", "c", "d", "e", "g", "h"]
         );
     }
@@ -1410,7 +1493,7 @@ mod parser_tests {
              param_nested;\n  endmodule\n  parameter string param2;\nendmodule\n",
         );
         assert_eq!(definition_names(&design_file), ["foo"]);
-        assert_eq!(design_file.definitions[0].parameters, ["param1", "param2"]);
+        assert_eq!(parameter_names(&design_file), ["param1", "param2"]);
     }
 
     #[test]
@@ -1510,7 +1593,7 @@ mod parser_tests {
                 ("mac", SvDefinitionKind::Macromodule),
             ]
         );
-        assert_eq!(design_file.definitions[0].parameters, ["W"]);
+        assert_eq!(parameter_names(&design_file), ["W"]);
     }
 
     #[test]
