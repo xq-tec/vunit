@@ -208,6 +208,7 @@ A file is compiled again when its compile key changes, a hash of its contents, t
 The SystemVerilog and Verilog files of a library with `compilation-unit = "library"` form one compile item, with one key: a change of one of them compiles all of them, in one call, in the order of collection.
 A VHDL file of the library that uses a package of that compilation unit and whose package one of its files imports joins the item, since one call orders their design units.
 A VHDL file that names a module (`entity lib.m`) or a SystemVerilog package (`use lib.p.all`, `lib.p.x`) of a library without a VHDL design unit of the name depends on the module's or package's file, matched by its spelling as `risim analyze` matches it, and a SystemVerilog file on the file of a VHDL package that it imports; so a change of a module's body compiles its VHDL users again, although `risim analyze` would keep them analyzed.
+A SystemVerilog file that instantiates a VHDL entity doesn't depend on the entity's file, which its instance binds to at elaboration, as an instance of a module of another file doesn't, so a change of the entity's file compiles the SystemVerilog file again only if it imports a VHDL package of that file, as in upstream VUnit.
 The compiled libraries are kept as long as the paths of both executables and the `--version` output of `risim-runner` are the same, which names the archive format.
 
 ## Building
