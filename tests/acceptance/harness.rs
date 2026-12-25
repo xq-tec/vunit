@@ -31,7 +31,6 @@ use risim_vunit_frontend::TestOutcome;
 use risim_vunit_frontend::Workspace;
 use risim_vunit_frontend::WorkspaceEvent;
 use risim_vunit_frontend::WorkspaceEventKind;
-use risim_vunit_frontend::diagnostics::Diagnostic;
 use risim_vunit_frontend::diagnostics::Severity;
 use risim_vunit_frontend::simulator::RunOptions;
 use risim_vunit_frontend::spec::ConfigurationSpec;
@@ -316,50 +315,6 @@ pub async fn simulate_all(runtime: &Runtime, root: &Utf8Path, spec: &ProjectSpec
     }
     workspace.close().await;
     outcome
-}
-
-/// What a compile operation produced.
-pub struct Compiled {
-    /// Whether every file of the compile set was compiled.
-    pub success: bool,
-    /// The diagnostics of all sources, the warnings and notes included.
-    pub diagnostics: Vec<(DiagnosticSource, Diagnostic)>,
-}
-
-/// Opens a workspace at `root` with `spec`, compiles it, and closes it.
-pub async fn compile_all(runtime: &Runtime, root: &Utf8Path, spec: &ProjectSpec) -> Compiled {
-    let (workspace, mut events) = open(runtime, root, spec).await;
-    workspace.compile(Some(RequestTag(TAG.to_owned())), None);
-    let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
-    let success = loop {
-        let event = tokio::time::timeout_at(deadline, events.recv()).await;
-        if event.is_err() {
-            workspace.cancel_all();
-        }
-        let event = event
-            .expect("timed out")
-            .expect("the workspace closed early");
-        if let WorkspaceEventKind::CompileFinished { tags, success, .. } = event.kind
-            && has_tag(&tags)
-        {
-            break success;
-        }
-    };
-    let snapshot = workspace.snapshot();
-    let diagnostics = snapshot
-        .diagnostics
-        .iter()
-        .flat_map(|(source, diagnostics)| {
-            diagnostics
-                .iter()
-                .map(move |diagnostic| (source, diagnostic.clone()))
-        })
-        .collect();
-    workspace.close().await;
-    Compiled {
-        success,
-        diagnostics,
-    }
 }
 
 fn has_tag(tags: &[RequestTag]) -> bool {

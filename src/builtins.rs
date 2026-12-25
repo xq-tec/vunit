@@ -8,8 +8,9 @@
 //! logic of `builtins.py` for risim, which supports context declarations and package
 //! generics, but not VHDL-2019 call paths or a vendor coverage API.
 //! A project with SystemVerilog or Verilog files also gets VUnit's SystemVerilog package in
-//! `vunit_lib` (`add_verilog_builtins`); the include directory with its macros is added to the
-//! libraries by `sources::collect`.
+//! `vunit_lib` (`add_verilog_builtins`), the test runner of its SystemVerilog testbenches; the
+//! include directory with its macros (`vunit_defines.svh`) is added to the libraries by
+//! `sources::collect`.
 //! For OSVVM, it ports `builtins.py` as it was before upstream moved OSVVM into its
 //! `vunit-osvvm` package (`UPSTREAM.md`).
 //! [`extract`] writes the files to disk so they can be compiled.

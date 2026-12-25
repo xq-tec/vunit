@@ -17,7 +17,8 @@
 //! in `tokenizer`, the include search and directives in `preprocessor`, and the definitions and
 //! references in `parser`.
 //! Beyond upstream, [`scan`] returns the macros defined at the end of the file, so that a
-//! library that is one compilation unit carries them into its next file.
+//! library that is one compilation unit carries them into its next file, and the test markers
+//! of VUnit's testbenches, which upstream's `test/bench.py` scans for.
 //!
 //! AI NOTICE: Generated, minimally reviewed.
 
@@ -42,6 +43,8 @@ pub use self::tokenizer::KeywordSet;
 use self::tokenizer::Source;
 use crate::diagnostics;
 use crate::diagnostics::LineIndex;
+use crate::discovery;
+use crate::discovery::TestScan;
 
 /// The input of [`scan`]: a file, its contents, and its options.
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +80,9 @@ pub struct SvDesignFile {
     pub instances: Vec<String>,
     /// The `` `include `` directives, flattened, in include order.
     pub includes: Vec<SvInclude>,
+    /// The test markers of VUnit's SystemVerilog testbenches in the file's own bytes
+    /// (`discovery::scan_sv_tests`); includes aren't scanned, as upstream doesn't.
+    pub tests: TestScan,
 }
 
 /// A definition: a module, macromodule, interface, program, or primitive.
@@ -86,13 +92,23 @@ pub struct SvDefinition {
     pub name: String,
     /// The kind of definition.
     pub kind: SvDefinitionKind,
-    /// The names of the parameters declared with `parameter` in the definition, in order.
-    pub parameters: Vec<String>,
+    /// The parameters declared with `parameter` in the definition, in order.
+    pub parameters: Vec<SvParameter>,
     /// The bytes of the name in the file, if the file spells it itself, not an include or a
     /// macro.
     pub name_range: Option<Range<usize>>,
     /// The lines and columns of [`name_range`](Self::name_range), for diagnostics.
     pub name_location: Option<diagnostics::Range>,
+}
+
+/// A parameter of a [`SvDefinition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvParameter {
+    /// The name.
+    pub name: String,
+    /// Whether the parameter is declared `parameter string NAME`, with no other token between
+    /// `parameter` and the name, and without unpacked dimensions after it.
+    pub string: bool,
 }
 
 /// The kind of a [`SvDefinition`], by its keyword.
@@ -192,6 +208,7 @@ fn scan_with_problems(
     } = preprocessor;
 
     let tokens = parser::significant_tokens(tokens, input.keywords);
+    let lines = LineIndex::new(input.contents);
     let mut design_file = SvDesignFile {
         definitions: parser::find_definitions(&tokens, &source),
         packages: parser::find_packages(&tokens, &source),
@@ -199,8 +216,8 @@ fn scan_with_problems(
         package_references: parser::find_package_references(&tokens),
         instances: parser::find_instances(&tokens),
         includes: included,
+        tests: discovery::scan_sv_tests(input.contents, &lines),
     };
-    let lines = LineIndex::new(input.contents);
     let names = design_file
         .definitions
         .iter_mut()

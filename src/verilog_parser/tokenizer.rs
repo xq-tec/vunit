@@ -90,6 +90,8 @@ pub(crate) enum Keyword {
     Program,
     /// `static`
     Static,
+    /// `string`
+    String,
     /// `virtual`
     Virtual,
     /// Any other keyword.
@@ -118,6 +120,7 @@ impl Keyword {
             "primitive" => Self::Primitive,
             "program" => Self::Program,
             "static" => Self::Static,
+            "string" => Self::String,
             "virtual" => Self::Virtual,
             _ => Self::Other,
         }

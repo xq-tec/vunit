@@ -983,6 +983,7 @@ mod tests {
     use crate::diagnostics::Severity;
     use crate::spec::Encoding;
     use crate::test_support::TempRoot as Workspace;
+    use crate::verilog_parser::SvParameter;
 
     fn glob(workspace: &Workspace, pattern: &str) -> Vec<String> {
         let root = &workspace.root;
@@ -1658,7 +1659,13 @@ mod tests {
         assert!(library("vunit_lib").sv_package("vunit_pkg").is_some());
         let tb = library("tb").sv_definition("tb_sv").unwrap().1;
         let parameters = &project.file(tb).sv_file.as_ref().unwrap().definitions[0].parameters;
-        assert_eq!(parameters, &["runner_cfg"]);
+        assert_eq!(
+            parameters,
+            &[SvParameter {
+                name: "runner_cfg".to_owned(),
+                string: true
+            }]
+        );
         let args = project.analyze_args(project.find_library("rtl").unwrap());
         assert_eq!(
             args,

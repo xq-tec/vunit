@@ -45,7 +45,9 @@ Keep the move on later syncs until upstream has it.
 
 ## Tests
 
-The `acceptance` test target ports VUnit's `tests/acceptance` (artificial VHDL testbenches and the package body dependency test) and the `run.py` of every VUnit VHDL library with a test directory. Verilog's acceptance testbenches (`tests/acceptance/artificial/verilog`) are compiled only, since riSim doesn't run VUnit's SystemVerilog testbenches yet. It leaves out what needs unsupported features: running Verilog testbenches, `add_package`, test history, the check and location preprocessors, com codec generation, and the testbenches that `run.py` generates with Python. The expected outcomes follow VUnit, adapted to the deviations below; `tests/acceptance/vhdl_libraries.rs` lists the tests that fail only because every test runs in its own simulation.
+The `acceptance` test target ports VUnit's `tests/acceptance` (the artificial VHDL and Verilog testbenches and the package body dependency test) and the `run.py` of every VUnit VHDL library with a test directory.
+It leaves out what needs unsupported features: `add_package`, `scan_tests_from_file`, test history, the check and location preprocessors, com codec generation, and the testbenches that `run.py` generates with Python.
+The expected outcomes follow VUnit (for the Verilog testbenches, `test_artificial_verilog`), adapted to the deviations below; `tests/acceptance/vhdl_libraries.rs` lists the tests that fail only because every test runs in its own simulation.
 
 ## Module mapping
 
@@ -93,7 +95,7 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
 - riSim analyses with its CLI (`risim analyze`) and simulates with its runner (`risim-runner run`); of VHDL, it supports VHDL-2008 only.
   The runner takes the options of a simulation as one JSON object; instead of the simulator flags of VUnit (`ghdl.elab_flags`, `ghdl.sim_flags`), a configuration sets run options, keys of that object (`SimOptions::run_options`), over those of the project by the layer rule of riSim's `risim-run-options`; `[options]` of `risim-config.toml` sets `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets `timeout`, `max-time`, and `max-deltas`, `max-stack-size`, `max-call-depth`, and the wave keys `wave`, `wave-signals`, and `wave-depth`; a run with `wave` writes `wave.<format>` into its output directory, which its result names.
   Run options can't set the keys that every simulation sets (`SIMULATION_KEYS`), among them `paused`, which GUI mode sets; with GUI mode, they must not set `pause-after` or `websocket: disable` either, which the runner rejects.
-  Among those keys is `seed`, the seed of SystemVerilog's implicit `$random`, which riSim derives from the run's seed as `get_seed(runner_cfg, "$random")` does (the low 32 bits).
+  Among those keys is `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the random generators of processes and objects, and which riSim derives from the run's seed as `get_seed(runner_cfg, "$random")` does (the low 32 bits).
   The consecutive files of one library that need compiling are analysed by one process.
 - Testcase patterns are case-insensitive on all platforms (Python's `fnmatch` is case-insensitive only on Windows).
 - Compile and simulation processes run with the workspace root as working directory.
@@ -125,8 +127,15 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
   Upstream has no such list, since its simulators resolve these names across all libraries.
   For the same reason, upstream makes an instance depend on a definition of its name in any library; here, the instance depends only on the definitions and entities in its library and the libraries of the list, which binding searches.
 - The Verilog builtins (`vunit_pkg.sv` in `vunit_lib`, and the `verilog/include` directory before the include directories of each library with SystemVerilog or Verilog files) are added only when the project has such files, rather than by a call to `add_verilog_builtins`.
-- SystemVerilog and Verilog testbenches (definitions with a `runner_cfg` parameter) aren't discovered: each gets a warning that riSim doesn't run VUnit's SystemVerilog testbenches yet, which points to a VHDL testbench or to a self-checking SystemVerilog top run with `risim run sv:TOP`.
-- The compile set has every SystemVerilog and Verilog file of the libraries that aren't precompiled, `vunit_pkg.sv` included, also those that no testbench needs; a VHDL component without an entity makes the files of the SV modules that it may bind to dependencies of the instantiating file, as an SV instance of a definition or entity does.
+- A SystemVerilog or Verilog testbench is a module or `macromodule` with a `runner_cfg` parameter, as upstream's `tb_filter` decides; an interface or program with one gets a warning that only modules are testbenches.
+  A module whose name equals that of an entity testbench of its library case-insensitively, which testcase names and patterns can't tell apart, is an error at the module, which isn't run.
+  A VHDL configuration set on a module testbench is a warning and is ignored.
+- Its tests are scanned in its own file only, as upstream does: `` `TEST_CASE("name") `` and `` `TEST_SUITE `` in the source with comments blanked (`VERILOG_REMOVE_COMMENT_RE`, not aware of strings), and attributes (`// vunit: name`) in the whole source; test names are UTF-8.
+- A module runs as the top `sv:<name>` in its library.
+  Its `runner_cfg`, `output_path`, and `tb_path`, and the values of the parameters that the scan sees declared `parameter string NAME`, are passed as SystemVerilog string literals, with `\`, `"`, and the control bytes escaped; every other value is passed as written, in SystemVerilog syntax.
+  So `run.py`s that set string parameters work unchanged, as with ModelSim, and a value of another type is written as SystemVerilog.
+- A module's run fails if it ends with a non-zero status, as a VHDL-2008 testbench's does; VUnit's `vunit_pkg` reports a failed check with `$error`, which stops the run at the default `vhdl_assert_stop_level` (`error`), as ModelSim's `BreakOnAssertion` does, and `fail_on_warning` stops it at `$warning`.
+- The compile set has every SystemVerilog and Verilog file of the libraries that aren't precompiled, `vunit_pkg.sv` included, also those that no testbench needs, since the scan's names don't find every dependency of a SystemVerilog file, such as packages through `$unit` and macros; a VHDL component without an entity makes the files of the SV modules that it may bind to dependencies of the instantiating file, as an SV instance of a definition or entity does.
 - riSim's VHDL analysis sees SystemVerilog modules and packages through VHDL views, and SystemVerilog sees VHDL packages through SystemVerilog views, which upstream doesn't know: an entity aspect `entity lib.m`, a use clause, or a selected name without a VHDL design unit of its name makes the file depend on the module or package that riSim's case rules find, and an SV import of a VHDL package on the package, its body included for the compile set.
 - A compile key hashes the contents of the files that a file's includes found (or that an include found none) instead of upstream's content hash with the includes, so that editing an include file recompiles its includers, and creating a missing one recompiles too.
 - The SystemVerilog and Verilog files of a library with `compilation-unit = "library"` are one compile item: they are ordered as one node of the dependency graph, in the order of collection, share one compile key, and are compiled, or skipped, together in one `risim analyze`, which needs all of them for the compilation unit.
@@ -134,5 +143,9 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
 - A report in an include file goes to the file of the batch that includes it, from its `included from here` notes or the includes of the scan, and keeps its location in the include file.
 - com is always added from VHDL-2008 on, and left out for older standards instead of raising an error.
 - In file patterns, `*` also matches hidden files, and `risim-out/` and `.git/` directories are never searched. Files with unknown extensions are skipped with a warning instead of raising an error.
-- Testcase names keep the case of the entity declaration; VUnit uses the lowercase entity name. Test names that differ only in case produce a warning.
-- Test configurations are declarative: each `TestConfigSpec` first sets its generics, simulation options and VHDL configuration in all configurations of its target, then adds its configurations as copies of the target's default configuration. Generic names are compared case-insensitively, and generics of a configuration that the entity doesn't declare produce a warning and are skipped (VUnit sets them silently). A `fail_on_warning` attribute of a configuration only affects that configuration instead of the whole testbench.
+- Testcase names keep the case of the entity declaration; VUnit uses the lowercase entity name.
+  Module names are case-sensitive in both.
+  Test names that differ only in case produce a warning.
+- Test configurations are declarative: each `TestConfigSpec` first sets its generics, simulation options and VHDL configuration in all configurations of its target, then adds its configurations as copies of the target's default configuration.
+  Generic and parameter names are compared case-insensitively, and generics of a configuration that the entity or module doesn't declare produce a warning and are skipped (VUnit sets them silently).
+  A `fail_on_warning` attribute of a configuration only affects that configuration instead of the whole testbench.

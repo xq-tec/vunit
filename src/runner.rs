@@ -18,13 +18,19 @@
 //!   without holding up the others. Each test with a lease recreates its output directory, gets
 //!   a seed and its `runner_cfg` generic, and runs the simulator (`risim-runner run`, with the
 //!   lease's run options) with stdout and stderr redirected to `output.txt`.
+//! - **Top and generics:** the top is the testbench's entity and architecture, its VHDL
+//!   configuration, or its module.
+//!   A module's `runner_cfg`, `output_path`, and `tb_path`, and the values of the parameters
+//!   that it declares `parameter string NAME`, are passed as SystemVerilog string literals
+//!   ([`sv_string_literal`]); every other value is passed as written ([`PlannedTest::generics`]).
 //! - **Seed:** the seed of a run is its request's choice ([`SeedChoice`]), else the
-//!   configuration's `seed` simulation option, else a new one ([`generate_seed`]). The run
-//!   option `seed`, the seed of SystemVerilog's implicit `$random`, follows from it
-//!   ([`random_seed`]).
+//!   configuration's `seed` simulation option, else a new one ([`generate_seed`]).
+//!   The run option `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the random
+//!   generators of processes and objects, follows from it ([`random_seed`]).
 //! - **Outcome:** an explicit test passed if `vunit_results` records its start and the end of
-//!   the test suite; a testbench without explicit tests passed if the test suite ended. A
-//!   non-zero exit code fails a passed test from VHDL-2008 on ([`outcome`]).
+//!   the test suite; a testbench without explicit tests passed if the test suite ended.
+//!   A non-zero exit code fails a passed test of a module, and of an entity from VHDL-2008 on
+//!   ([`outcome`]).
 //! - **Held end:** a simulation whose lease holds its simulator at the end
 //!   ([`Lease::with_ended`]) finishes when the lease reports the end, with the reported exit
 //!   status, while the simulator lives on; its results are complete by then. After
@@ -78,6 +84,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::compile;
+use crate::configuration::Configuration;
 use crate::configuration::directory_generic;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::Severity;
@@ -85,6 +92,8 @@ use crate::digest::ReportSeverity;
 use crate::digest::TestDigest;
 use crate::digest::read_digest_with;
 use crate::discovery::Discovery;
+use crate::discovery::Testbench;
+use crate::discovery::TestbenchUnit;
 use crate::pattern;
 use crate::pattern::Pattern;
 use crate::process;
@@ -97,6 +106,7 @@ use crate::simulator::SimulateArgs;
 use crate::simulator::Simulator;
 use crate::simulator::Top;
 use crate::simulator::overlay_run_options;
+use crate::simulator::sv_string_literal;
 use crate::simulator::wave_file;
 use crate::spec::AssertLevel;
 use crate::spec::IeeeAsserts;
@@ -185,7 +195,8 @@ pub fn generate_seed() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
-/// The seed of the implicit `$random`: the low 32 bits of `fnv_1a_64(seed & "$random")`.
+/// The run option `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the random
+/// generators of processes and objects: the low 32 bits of `fnv_1a_64(seed & "$random")`.
 ///
 /// That is what `get_seed(runner_cfg, "$random")` of VUnit's `run.vhd` derives from the seed.
 pub fn random_seed(seed: &str) -> u32 {
@@ -234,9 +245,13 @@ pub fn results_show_pass(results: &str, test: Option<&str>) -> bool {
 }
 
 /// The outcome of a finished simulation (`_check_results`): a non-zero exit code fails a passed
-/// test if the testbench is VHDL-2008 or later.
-pub fn outcome(results_pass: bool, exit_success: bool, standard: VhdlStandard) -> TestOutcome {
-    let valid_exit_code = standard >= VhdlStandard::Vhdl2008;
+/// test if the testbench is a module (`standard` is `None`), or VHDL-2008 or later.
+pub fn outcome(
+    results_pass: bool,
+    exit_success: bool,
+    standard: Option<VhdlStandard>,
+) -> TestOutcome {
+    let valid_exit_code = standard.is_none_or(|standard| standard >= VhdlStandard::Vhdl2008);
     if results_pass && (exit_success || !valid_exit_code) {
         TestOutcome::Passed
     } else {
@@ -302,14 +317,18 @@ pub struct PlannedTest {
     pub paths: TestOutputPaths,
     /// The test name, or `None` for a testbench without explicit tests.
     test: Option<String>,
-    vhdl_standard: VhdlStandard,
+    /// The standard of a VHDL testbench; `None` for a module.
+    vhdl_standard: Option<VhdlStandard>,
+    /// The parameters of a module that it declares `parameter string NAME`.
+    string_parameters: Vec<String>,
     library: String,
     library_dir: Utf8PathBuf,
     library_dirs: Arc<[Utf8PathBuf]>,
     top: Top,
     /// The configuration's generics, without `runner_cfg`.
     generics: BTreeMap<String, String>,
-    /// Whether the entity declares an `output_path` generic that the configuration leaves unset.
+    /// Whether the testbench declares an `output_path` generic that the configuration leaves
+    /// unset.
     fill_output_path: bool,
     tb_path: Utf8PathBuf,
     run_options: RunOptions,
@@ -357,7 +376,12 @@ impl PlannedTest {
         }
     }
 
-    /// The generics of a run with `seed`, including `runner_cfg` and `output_path`.
+    /// The generics of a run with `seed`, including `runner_cfg` and `output_path`, with the
+    /// values as the command writes them.
+    ///
+    /// Of a module, `runner_cfg`, `output_path`, `tb_path`, and the parameters declared
+    /// `parameter string NAME`, compared case-insensitively, are SystemVerilog string literals
+    /// ([`sv_string_literal`]); every other value is as written.
     pub fn generics(&self, seed: &str) -> BTreeMap<String, String> {
         let mut generics = self.generics.clone();
         if self.fill_output_path {
@@ -370,6 +394,20 @@ impl PlannedTest {
             tb_path: &self.tb_path,
         };
         generics.insert("runner_cfg".to_owned(), runner_cfg.encode());
+        if self.vhdl_standard.is_none() {
+            let is_string = |name: &str| {
+                ["runner_cfg", "output_path", "tb_path"]
+                    .iter()
+                    .copied()
+                    .chain(self.string_parameters.iter().map(String::as_str))
+                    .any(|string| string.eq_ignore_ascii_case(name))
+            };
+            for (name, value) in &mut generics {
+                if is_string(name) {
+                    *value = sv_string_literal(value);
+                }
+            }
+        }
         generics
     }
 
@@ -443,6 +481,38 @@ impl PlannedTest {
     }
 }
 
+/// The top of a run of `testbench` in `configuration`, the standard of a VHDL testbench, and the
+/// string parameters of a module.
+fn testbench_top(
+    testbench: &Testbench,
+    configuration: &Configuration,
+) -> (Top, Option<VhdlStandard>, Vec<String>) {
+    match &testbench.unit {
+        TestbenchUnit::Entity {
+            architecture,
+            vhdl_standard,
+            ..
+        } => (
+            configuration.vhdl_configuration_name.clone().map_or_else(
+                || Top::Entity {
+                    entity: testbench.name.clone(),
+                    architecture: architecture.clone(),
+                },
+                Top::Configuration,
+            ),
+            Some(*vhdl_standard),
+            Vec::new(),
+        ),
+        TestbenchUnit::Module {
+            string_parameters, ..
+        } => (
+            Top::Module(testbench.name.clone()),
+            None,
+            string_parameters.clone(),
+        ),
+    }
+}
+
 /// The testcases a simulation runs.
 #[derive(Debug, Clone, Default)]
 pub struct SimulationPlan {
@@ -494,13 +564,8 @@ impl SimulationPlan {
                 if let Some(request) = request {
                     overlay_run_options(&mut run_options, &request.options);
                 }
-                let top = configuration.vhdl_configuration_name.clone().map_or_else(
-                    || Top::Entity {
-                        entity: testbench.entity.clone(),
-                        architecture: testbench.architecture.clone(),
-                    },
-                    Top::Configuration,
-                );
+                let (top, vhdl_standard, string_parameters) =
+                    testbench_top(testbench, configuration);
                 let fill_output_path = testbench
                     .generic_names
                     .iter()
@@ -515,7 +580,8 @@ impl SimulationPlan {
                     gui,
                     paths,
                     test: run.test.clone(),
-                    vhdl_standard: testbench.vhdl_standard,
+                    vhdl_standard,
+                    string_parameters,
                     library: testbench.library_name.clone(),
                     library_dir: input.layout.library_dir(&testbench.library_name),
                     library_dirs: Arc::clone(&library_dirs),

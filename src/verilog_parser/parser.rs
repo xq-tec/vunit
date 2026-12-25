@@ -23,7 +23,8 @@
 //! - `name.modport port`, an interface port with a modport, is an instance of `name`; upstream
 //!   takes the modport for the instance.
 //! - The name of a parameter is the last identifier of its declaration before its default, not
-//!   the first or second token after `parameter`, which may be the type.
+//!   the first or second token after `parameter`, which may be the type; a parameter records
+//!   whether it is declared `parameter string NAME`.
 //! - At the end of the tokens, the finders stop instead of failing.
 //!
 //! AI NOTICE: Generated, minimally reviewed.
@@ -33,6 +34,7 @@ use std::sync::Arc;
 use super::SvDefinition;
 use super::SvDefinitionKind;
 use super::SvName;
+use super::SvParameter;
 use super::preprocessor::Problem;
 use super::tokenizer::Keyword;
 use super::tokenizer::KeywordSet;
@@ -170,7 +172,7 @@ pub(crate) fn find_definitions(tokens: &[Token], top: &Arc<Source>) -> Vec<SvDef
 /// How many tokens after `parameter` [`parse_parameter`] looks at.
 const MAX_PARAMETER_TOKENS: usize = 64;
 
-/// Returns the name of the parameter declared at `index`
+/// Returns the parameter declared at `index`
 /// (upstream's `VerilogModule.parse_parameter`).
 ///
 /// The name is the last identifier before the first `=`, `,`, `;`, or `)` outside parentheses
@@ -178,22 +180,36 @@ const MAX_PARAMETER_TOKENS: usize = 64;
 /// Upstream takes the second token after `parameter` if that is an identifier, else the first,
 /// which gives the type in `parameter int unsigned N`, `parameter logic [7:0] N`, and
 /// `parameter p::t N`.
-fn parse_parameter(tokens: &[Token], index: usize) -> Option<String> {
+/// The parameter is a string parameter if the only token between `parameter` and the name is
+/// the keyword `string`, and the name has no unpacked dimensions, which make it an array.
+fn parse_parameter(tokens: &[Token], index: usize) -> Option<SvParameter> {
     if tokens[index].kind != Kind::Keyword(Keyword::Parameter) {
         return None;
     }
     let mut depth = 0_i32;
     let mut name = None;
-    for token in tokens.iter().skip(index + 1).take(MAX_PARAMETER_TOKENS) {
+    for (offset, token) in tokens
+        .iter()
+        .enumerate()
+        .skip(index + 1)
+        .take(MAX_PARAMETER_TOKENS)
+    {
         match token.kind {
             Kind::LPar | Kind::LBracket => depth += 1,
             Kind::RPar | Kind::RBracket if depth > 0 => depth -= 1,
             Kind::Equal | Kind::Comma | Kind::SemiColon | Kind::RPar if depth == 0 => break,
-            Kind::Identifier if depth == 0 => name = Some(token),
+            Kind::Identifier if depth == 0 => name = Some((offset, token)),
             _ => {},
         }
     }
-    name.map(|name| name.value().into_owned())
+    name.map(|(offset, name)| SvParameter {
+        name: name.value().into_owned(),
+        string: offset == index + 2
+            && tokens[index + 1].kind == Kind::Keyword(Keyword::String)
+            && tokens
+                .get(offset + 1)
+                .is_none_or(|next| next.kind != Kind::LBracket),
+    })
 }
 
 /// Finds the packages (upstream's `VerilogPackage.find`).

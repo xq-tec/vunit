@@ -34,6 +34,10 @@ impl TestProject {
         add_vhdl(&mut self.project, "lib", Utf8Path::new(path), code)
     }
 
+    fn add_sv(&mut self, path: &str, code: &str) -> FileId {
+        add_sv(&mut self.project, "lib", Utf8Path::new(path), code)
+    }
+
     fn discover(&self) -> Discovery {
         discover(&self.project, &[])
     }
@@ -106,8 +110,11 @@ fn single_implicit_test_is_created() {
     assert_eq!(testcase.range.end, Position::new(8, 21));
     assert_eq!(discovery.runs[0].test, None);
     let testbench = &discovery.testbenches[0];
-    assert_eq!(testbench.entity, "tb_entity");
-    assert_eq!(testbench.architecture, "arch");
+    assert_eq!(testbench.name, "tb_entity");
+    let TestbenchUnit::Entity { architecture, .. } = &testbench.unit else {
+        panic!("not an entity: {testbench:?}");
+    };
+    assert_eq!(architecture, "arch");
 }
 
 #[test]
@@ -204,15 +211,12 @@ fn tests_are_scanned_from_the_architecture_file() {
         ["lib.tb_entity.Test_1", "lib.tb_entity.Test_3"]
     );
     assert_eq!(discovery.runs[0].testcase.file, "/src/arch.vhd");
-    let testbench = &discovery.testbenches[0];
-    assert_eq!(
-        test.project.file(testbench.entity_file).path,
-        "/src/entity.vhd"
-    );
-    assert_eq!(
-        test.project.file(testbench.architecture_file).path,
-        "/src/arch.vhd"
-    );
+    let paths: Vec<&str> = discovery.testbenches[0]
+        .files()
+        .into_iter()
+        .map(|file| test.project.file(file).path.as_str())
+        .collect();
+    assert_eq!(paths, ["/src/entity.vhd", "/src/arch.vhd"]);
     // `tb_path` is the directory of the entity file.
     assert_eq!(discovery.runs[0].configuration.tb_path, "/src");
 }
@@ -947,30 +951,338 @@ fn testcases_and_lookup() {
     assert!(discovery.run("lib.tb_entity.c").is_none());
 }
 
+// -------------------------------------------------------------------------------------------------
+// Module testbenches
+// -------------------------------------------------------------------------------------------------
+
+/// A SystemVerilog file with VUnit's two macros, a module `name`, and `body` in its test suite,
+/// which starts on line 4.
+fn sv_testbench(name: &str, body: &str) -> String {
+    format!(
+        "`define TEST_SUITE parameter string runner_cfg = \"\"; initial\n`define TEST_CASE(n) if \
+         (n)\nmodule {name};\n  `TEST_SUITE begin\n{body}\n  end\nendmodule\n"
+    )
+}
+
 #[test]
-fn sv_testbenches_get_a_warning() {
+fn module_testbench_with_tests() {
     let mut test = TestProject::new();
-    let tb = add_sv(
-        &mut test.project,
-        "lib",
-        Utf8Path::new("tb_x.sv"),
-        "module tb_x;\n  parameter string runner_cfg = \"\";\nendmodule\n\nmodule not_a_tb;\n  \
-         parameter int width = 8;\nendmodule\n",
+    test.add_sv(
+        "/src/tb_mod.sv",
+        &sv_testbench(
+            "tb_Mod",
+            "    `TEST_CASE(\"first\") begin end\n    `TEST_CASE( \"second test\" ) begin end",
+        ),
     );
-    test.add("tb_vhdl.vhd", &testbench("tb_vhdl", ""));
     let discovery = test.discover();
-    assert_eq!(names(&discovery), ["lib.tb_vhdl.all"]);
+    assert_eq!(discovery.project_diagnostics, []);
+    assert_eq!(
+        names(&discovery),
+        ["lib.tb_Mod.first", "lib.tb_Mod.second test"]
+    );
+    let testcase = &discovery.runs[1].testcase;
+    assert_eq!(testcase.file, "/src/tb_mod.sv");
+    assert_eq!(testcase.range.start, Position::new(6, 18));
+    assert_eq!(testcase.range.end, Position::new(6, 28));
+    assert_eq!(discovery.runs[1].test.as_deref(), Some("second test"));
+    let testbench = &discovery.testbenches[0];
+    assert_eq!(testbench.name, "tb_Mod");
+    assert_eq!(testbench.generic_names, ["runner_cfg"]);
+    assert!(testbench.is_module());
+    let TestbenchUnit::Module {
+        file,
+        string_parameters,
+    } = &testbench.unit
+    else {
+        panic!("not a module: {testbench:?}");
+    };
+    assert_eq!(test.project.file(*file).path, "/src/tb_mod.sv");
+    assert_eq!(string_parameters, &["runner_cfg"]);
+    assert_eq!(discovery.runs[0].configuration.tb_path, "/src");
+}
+
+#[test]
+fn module_testbench_with_only_a_test_suite() {
+    let mut test = TestProject::new();
+    test.add_sv("/src/tb_mod.sv", &sv_testbench("tb_mod", ""));
+    let discovery = test.discover();
+    assert_eq!(discovery.project_diagnostics, []);
+    assert_eq!(names(&discovery), ["lib.tb_mod.all"]);
+    assert_eq!(discovery.runs[0].test, None);
+    // At `` `TEST_SUITE ``.
+    let range = discovery.runs[0].testcase.range;
+    assert_eq!(range.start, Position::new(4, 3));
+    assert_eq!(range.end, Position::new(4, 13));
+}
+
+/// A module with a `runner_cfg` parameter of its own and no test markers runs once, with a
+/// warning.
+#[test]
+fn module_testbench_without_tests_or_suite() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/tb_mod.sv",
+        "module tb_mod;\n  parameter string runner_cfg = \"\";\nendmodule\n",
+    );
+    let discovery = test.discover();
+    assert_eq!(names(&discovery), ["lib.tb_mod.all"]);
+    assert_eq!(
+        messages(&discovery.project_diagnostics),
+        ["warning: found no tests or test suite (`TEST_SUITE)"]
+    );
+}
+
+#[test]
+fn module_attributes() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/tb_mod.sv",
+        &format!(
+            "// vunit: fail_on_warning\n{}",
+            sv_testbench(
+                "tb_mod",
+                "    `TEST_CASE(\"a\") begin end // vunit: .slow\n    // vunit: .Fast\n    \
+                 `TEST_CASE(\"b\") begin end"
+            )
+        ),
+    );
+    let discovery = test.discover();
+    assert_eq!(discovery.project_diagnostics, []);
+    let attributes: Vec<(&str, &[String])> = discovery
+        .runs
+        .iter()
+        .map(|run| {
+            (
+                run.testcase.name.as_str(),
+                run.testcase.attributes.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attributes,
+        [
+            (
+                "lib.tb_mod.a",
+                &[".Fast".to_owned(), ".slow".to_owned()][..]
+            ),
+            ("lib.tb_mod.b", &[][..]),
+        ]
+    );
+    for run in &discovery.runs {
+        assert_eq!(
+            run.configuration.vhdl_assert_stop_level(),
+            Some(AssertLevel::Warning)
+        );
+    }
+
+    // A global user attribute is an error, which skips the testbench.
+    let mut global = TestProject::new();
+    global.add_sv(
+        "/src/tb_mod.sv",
+        &format!("// vunit: .global\n{}", sv_testbench("tb_mod", "")),
+    );
+    let global_discovery = global.discover();
+    assert_eq!(names(&global_discovery), Vec::<&str>::new());
+    assert_eq!(
+        messages(&global_discovery.project_diagnostics),
+        ["error: file global attributes are not yet supported: .global"]
+    );
+}
+
+#[test]
+fn duplicate_module_tests_are_an_error() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/tb_mod.sv",
+        &sv_testbench(
+            "tb_mod",
+            "    `TEST_CASE(\"a\") begin end\n    `TEST_CASE(\"a\") begin end",
+        ),
+    );
+    let discovery = test.discover();
+    assert_eq!(names(&discovery), Vec::<&str>::new());
+    assert_eq!(
+        messages(&discovery.project_diagnostics),
+        ["error: duplicate test \"a\", previously defined on line 5"]
+    );
+}
+
+/// Test names in comments don't count, also when the comment is in a string literal, as
+/// upstream's scan isn't aware of strings.
+#[test]
+fn module_tests_in_comments_are_ignored() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/tb_mod.sv",
+        &sv_testbench(
+            "tb_mod",
+            "    // `TEST_CASE(\"line\") begin end\n    /* `TEST_CASE(\"block\")\n    \
+             `TEST_CASE(\"block 2\") */ `TEST_CASE(\"kept\") begin end\n    $display(\"// \
+             `TEST_CASE(\\\"in a string\\\")\");",
+        ),
+    );
+    let discovery = test.discover();
+    assert_eq!(discovery.project_diagnostics, []);
+    assert_eq!(names(&discovery), ["lib.tb_mod.kept"]);
+}
+
+/// A module with a `nested_runner_cfg` parameter, as `` `NESTED_TEST_SUITE `` declares, isn't a
+/// testbench; an interface or program with a `runner_cfg` parameter isn't either.
+#[test]
+fn only_modules_with_runner_cfg_are_testbenches() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/nested.sv",
+        "`define NESTED_TEST_SUITE parameter string nested_runner_cfg = \"\"; initial\nmodule \
+         nested;\n  `NESTED_TEST_SUITE begin\n    `TEST_CASE(\"n\") begin end\n  \
+         end\nendmodule\n",
+    );
+    test.add_sv(
+        "/src/others.sv",
+        "interface tb_if;\n  parameter string runner_cfg = \"\";\nendinterface\nprogram \
+         tb_prog;\n  parameter string runner_cfg = \"\";\nendprogram\nmacromodule tb_macro;\n  \
+         parameter string runner_cfg = \"\";\nendmodule\n",
+    );
+    let discovery = test.discover();
+    assert_eq!(names(&discovery), ["lib.tb_macro.all"]);
+    assert_eq!(
+        messages(&discovery.project_diagnostics),
+        [
+            "warning: interface tb_if has a parameter runner_cfg, but only modules are \
+             testbenches; it isn't run",
+            "warning: program tb_prog has a parameter runner_cfg, but only modules are \
+             testbenches; it isn't run",
+            "warning: found no tests or test suite (`TEST_SUITE)",
+        ]
+    );
+    assert_eq!(
+        discovery.project_diagnostics[0].range.unwrap().start,
+        Position::new(1, 11)
+    );
+}
+
+#[test]
+fn module_name_warnings() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/mods.sv",
+        "module tb_no_runner;\n  parameter int width = 1;\nendmodule\nmodule \
+         odd_name;\n  parameter string runner_cfg = \"\";\n  `TEST_SUITE begin end\nendmodule\n",
+    );
+    let discovery = test.discover();
+    assert_eq!(names(&discovery), ["lib.odd_name.all"]);
+    assert_eq!(
+        messages(&discovery.project_diagnostics),
+        [
+            "warning: module tb_no_runner matches the testbench name pattern ^(tb_.*)|(.*_tb)$ \
+             but has no parameter runner_cfg and will therefore not be run",
+            "warning: module odd_name has a parameter runner_cfg, but its name doesn't match the \
+             testbench name pattern ^(tb_.*)|(.*_tb)$",
+        ]
+    );
+    assert_eq!(
+        discovery.project_diagnostics[0].range.unwrap().start,
+        Position::new(1, 8)
+    );
+}
+
+/// A module with the name of an entity testbench of its library, which testcase names couldn't
+/// tell apart, is an error and isn't run.
+#[test]
+fn module_beside_an_entity_of_the_same_name() {
+    let mut test = TestProject::new();
+    test.add("/src/tb_same.vhd", &testbench("tb_same", ""));
+    let module = test.add_sv("/src/tb_same.sv", &sv_testbench("TB_Same", ""));
+    let configs = [TestConfigSpec {
+        target: "lib.tb_same".to_owned(),
+        generics: map(&[("unknown", "1")]),
+        ..TestConfigSpec::default()
+    }];
+    let discovery = discover(&test.project, &configs);
+    assert_eq!(names(&discovery), ["lib.tb_same.all"]);
+    assert!(!discovery.testbenches[0].is_module());
     assert_eq!(
         discovery.project_diagnostics,
-        [Diagnostic::warning(
-            "SystemVerilog testbench 'tb_x' isn't run: riSim doesn't run VUnit's SystemVerilog \
-             testbenches yet; use a VHDL testbench, or run a self-checking SystemVerilog top \
-             with risim run sv:TOP"
+        [Diagnostic::error(
+            "module TB_Same has the name of an entity testbench of library lib, which testcase \
+             names and patterns can't tell apart; it isn't run"
         )
-        .in_file(&test.project.file(tb).path)
+        .in_file(&test.project.file(module).path)
         .at(Some(Range {
-            start: Position::new(1, 8),
-            end: Position::new(1, 11)
+            start: Position::new(3, 8),
+            end: Position::new(3, 14),
         }))]
+    );
+    // The configuration targets the entity.
+    assert_eq!(
+        messages(&discovery.config_diagnostics),
+        [
+            "warning: generic 'unknown' set to value '1' not found in entity 'lib.tb_same'; \
+             possible values are [runner_cfg]"
+        ]
+    );
+}
+
+#[test]
+fn redefined_module_keeps_its_position() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/a.sv",
+        &sv_testbench("tb_a", "    `TEST_CASE(\"old\") begin end"),
+    );
+    test.add_sv("/src/b.sv", &sv_testbench("tb_b", ""));
+    test.add_sv(
+        "/src/a2.sv",
+        &sv_testbench("tb_a", "    `TEST_CASE(\"new\") begin end"),
+    );
+    let discovery = test.discover();
+    assert_eq!(names(&discovery), ["lib.tb_a.new", "lib.tb_b.all"]);
+    assert_eq!(discovery.runs[0].testcase.file, "/src/a2.sv");
+}
+
+/// A VHDL configuration on a module is a warning and ignored; generics are its parameters, by
+/// the module's words.
+#[test]
+fn configurations_of_modules() {
+    let mut test = TestProject::new();
+    test.add_sv(
+        "/src/tb_mod.sv",
+        &sv_testbench("tb_mod", "    `TEST_CASE(\"t\") begin end").replace(
+            "module tb_mod;",
+            "module tb_mod #(parameter int Width = 8);",
+        ),
+    );
+    let configs = [
+        TestConfigSpec {
+            target: "lib.tb_mod".to_owned(),
+            generics: map(&[("width", "16"), ("unknown", "1")]),
+            vhdl_configuration_name: Some("cfg".to_owned()),
+            ..TestConfigSpec::default()
+        },
+        TestConfigSpec {
+            target: "lib.tb_mod.t".to_owned(),
+            configurations: vec![ConfigurationSpec {
+                name: "named".to_owned(),
+                vhdl_configuration_name: Some("cfg2".to_owned()),
+                ..ConfigurationSpec::default()
+            }],
+            ..TestConfigSpec::default()
+        },
+    ];
+    let discovery = discover(&test.project, &configs);
+    assert_eq!(names(&discovery), ["lib.tb_mod.named.t"]);
+    let configuration = &discovery.runs[0].configuration;
+    assert_eq!(configuration.generics, map(&[("width", "16")]));
+    assert_eq!(configuration.vhdl_configuration_name, None);
+    assert_eq!(
+        messages(&discovery.config_diagnostics),
+        [
+            "warning: configuration target 'lib.tb_mod': the VHDL configuration 'cfg' is \
+             ignored, since the testbench is a module",
+            "warning: parameter 'unknown' set to value '1' not found in module 'lib.tb_mod'; \
+             possible values are [width, runner_cfg]",
+            "warning: configuration target 'lib.tb_mod.t': the VHDL configuration 'cfg2' is \
+             ignored, since the testbench is a module",
+        ]
     );
 }
