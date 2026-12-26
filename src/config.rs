@@ -54,10 +54,10 @@
 //! anywhere above the tables.
 //! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
 //! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
-//! `skipped-constructs`, `sv-evaluation-limits` (a table of limits, which a later layer replaces
-//! as a whole), `vunits` (a list of PSL verification units `[LIBRARY.]NAME`), `no-vunits`,
-//! `timeout`, `max-time`, `max-deltas`, `max-stack-size`, `max-call-depth`, `wave`,
-//! `wave-signals`, `wave-depth`, and `opt.<name>` of every simulation
+//! `skipped-constructs`, `program-finish`, `sv-evaluation-limits` (a table of limits, which a
+//! later layer replaces as a whole), `vunits` (a list of PSL verification units
+//! `[LIBRARY.]NAME`), `no-vunits`, `timeout`, `max-time`, `max-deltas`, `max-stack-size`,
+//! `max-call-depth`, `wave`, `wave-signals`, `wave-depth`, and `opt.<name>` of every simulation
 //! ([`SimOptions::run_options`]); the run options of a configuration go over them
 //! ([`SimOptions::overridden_by`]).
 //! The snapshot keys, the budgets, `max-stack-size`, `max-call-depth`, and the wave keys have the
@@ -174,8 +174,8 @@ pub struct ReadError {
 ///
 /// `check_run_options` checks the run options of its `[options]` table (`relaxed`,
 /// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`,
-/// `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, and the wave keys), one key at a
-/// time; a key that it rejects is an error and isn't applied.
+/// `program-finish`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, and the wave
+/// keys), one key at a time; a key that it rejects is an error and isn't applied.
 ///
 /// # Errors
 ///
@@ -223,7 +223,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 
 /// The keys of `[options]` that are project level only: the run options, `max-nesting-depth`,
 /// which only analysis takes, and `ieee-asserts`, which every simulation sets.
-const PROJECT_KEYS: [&str; 22] = [
+const PROJECT_KEYS: [&str; 23] = [
     "relaxed",
     MAX_NESTING_DEPTH,
     "opt-level",
@@ -234,6 +234,7 @@ const PROJECT_KEYS: [&str; 22] = [
     "snapshot-memory",
     "unbuffered-reads",
     SKIPPED_CONSTRUCTS,
+    PROGRAM_FINISH,
     SV_EVALUATION_LIMITS,
     VUNITS,
     "no-vunits",
@@ -271,6 +272,10 @@ const WAVE_PATH: &str = "wave-path";
 /// The run option of what riSim does with the SystemVerilog verification constructs that it
 /// skips, `"warn"` or `"error"`.
 const SKIPPED_CONSTRUCTS: &str = "skipped-constructs";
+
+/// The run option of whether the end of all SystemVerilog programs ends a simulation, `"always"`
+/// or `"sv-tops"`, only one whose tops are all SystemVerilog.
+const PROGRAM_FINISH: &str = "program-finish";
 
 /// The run option of the limits of riSim's constant evaluation of SystemVerilog elaboration, a
 /// table of [`SV_EVALUATION_LIMIT_NAMES`].
@@ -662,7 +667,12 @@ impl Parser<'_> {
                     key_span,
                 ),
                 SKIPPED_CONSTRUCTS => {
-                    self.skipped_constructs_option(key, entry, value_span, run_options);
+                    let modes = ["warn", "error"];
+                    self.mode_option(key, entry, modes, value_span, run_options);
+                },
+                PROGRAM_FINISH => {
+                    let modes = ["always", "sv-tops"];
+                    self.mode_option(key, entry, modes, value_span, run_options);
                 },
                 SV_EVALUATION_LIMITS => {
                     self.sv_evaluation_limits_option(key, entry, value_span, table, run_options);
@@ -847,30 +857,25 @@ impl Parser<'_> {
         self.run_option(key, names.into(), &what, span, run_options);
     }
 
-    /// Adds the key `key`, `skipped-constructs`, of `[options]` with the value `entry` at `span`
-    /// to `run_options` as the run option of the same name, if it is `"warn"` or `"error"` and
-    /// the check accepts it.
-    fn skipped_constructs_option(
+    /// Adds the key `key` of `[options]` with the value `entry` at `span` to `run_options` as the
+    /// run option of the same name, if it is one of the two modes `modes` and the check accepts
+    /// it.
+    fn mode_option(
         &mut self,
         key: String,
         entry: toml::Value,
+        modes: [&str; 2],
         span: Option<ops::Range<usize>>,
         run_options: &mut RunOptions,
     ) {
+        let what = format!("'{key}' in [options]");
         match entry {
-            toml::Value::String(mode) if mode == "warn" || mode == "error" => {
-                self.run_option(
-                    key,
-                    mode.into(),
-                    "'skipped-constructs' in [options]",
-                    span,
-                    run_options,
-                );
+            toml::Value::String(mode) if modes.contains(&mode.as_str()) => {
+                self.run_option(key, mode.into(), &what, span, run_options);
             },
             other => {
-                let message = format!(
-                    "'skipped-constructs' in [options] is \"warn\" or \"error\", not {other}"
-                );
+                let [first, second] = modes;
+                let message = format!("{what} is \"{first}\" or \"{second}\", not {other}");
                 self.diagnostic(Severity::Error, message, span);
             },
         }
@@ -1722,8 +1727,8 @@ files = []
                     "unknown option 'colour' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
-                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
+                     program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
+                     max-deltas, max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
                      ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
                      default-timescale, encoding, psl-comments",
                     Some(Position::new(2, 1))
@@ -1733,8 +1738,8 @@ files = []
                     "unknown option 'top' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
-                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
+                     program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
+                     max-deltas, max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
                      ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
                      default-timescale, encoding, psl-comments",
                     Some(Position::new(3, 1))
@@ -1832,12 +1837,12 @@ files = []
                 Severity::Error,
                 "unknown option 'libraries' in [options]; expected one of: relaxed, \
                  max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
-                 snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
-                 vunits, no-vunits, timeout, max-time, max-deltas, max-stack-size, \
-                 max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                 defines, compilation-unit, keywords, default-timescale, encoding, psl-comments; \
-                 keys after the [options] header belong to it, so put them above the header, or \
-                 write options = { … }",
+                 snapshot-memory, unbuffered-reads, skipped-constructs, program-finish, \
+                 sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
+                 max-stack-size, max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, \
+                 include-dirs, defines, compilation-unit, keywords, default-timescale, encoding, \
+                 psl-comments; keys after the [options] header belong to it, so put them above the \
+                 header, or write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -3247,6 +3252,52 @@ options = { psl-comments = true }
         );
     }
 
+    /// `program-finish` becomes the run option of the same name; another value or type is an error
+    /// at the value, and is left out.
+    #[test]
+    fn options_table_takes_program_finish() {
+        for mode in ["always", "sv-tops"] {
+            let config = parse_str(&format!("[options]\nprogram-finish = \"{mode}\"\n"));
+            assert_eq!(messages(&config), []);
+            assert_eq!(
+                config.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::from_iter([(
+                    "program-finish".to_owned(),
+                    mode.into()
+                )]))
+            );
+        }
+        for value in ["\"never\"", "true"] {
+            let wrong = parse_str(&format!("[options]\nprogram-finish = {value}\n"));
+            assert_eq!(
+                messages(&wrong),
+                [(
+                    Severity::Error,
+                    format!(
+                        "'program-finish' in [options] is \"always\" or \"sv-tops\", not {value}"
+                    )
+                    .as_str(),
+                    Some(Position::new(2, 18))
+                )]
+            );
+            assert_eq!(
+                wrong.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::new())
+            );
+        }
+        // A project-level key, as the other run options.
+        let library =
+            parse_str("[libraries.lib]\nfiles = []\noptions = { program-finish = \"sv-tops\" }\n");
+        assert_eq!(
+            messages(&library),
+            [(
+                Severity::Error,
+                "'program-finish' is a project option; set it in [options]",
+                Some(Position::new(3, 13))
+            )]
+        );
+    }
+
     /// `vunits`, a list of names, and `no-vunits`, a flag, become the run options of the same
     /// names; a `vunits` that isn't a list of strings is an error at the value, and is left out.
     #[test]
@@ -3428,8 +3479,8 @@ loops = "on"
                     "unknown option 'finish-after' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
-                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
+                     program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
+                     max-deltas, max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
                      ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
                      default-timescale, encoding, psl-comments",
                     Some(Position::new(3, 1))
