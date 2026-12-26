@@ -56,14 +56,14 @@
 //! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
 //! `skipped-constructs`, `sv-evaluation-limits` (a table of limits, which a later layer replaces
 //! as a whole), `vunits` (a list of PSL verification units `[LIBRARY.]NAME`), `no-vunits`,
-//! `timeout`, `max-time`, `max-deltas`, `max-stack-size`, `max-call-depth`, `wave`,
-//! `wave-signals`, `wave-depth`, and `opt.<name>` of every simulation
+//! `timeout`, `max-time`, `max-deltas`, `max-stack-size`, `max-call-depth`, `max-solver-steps`,
+//! `wave`, `wave-signals`, `wave-depth`, and `opt.<name>` of every simulation
 //! ([`SimOptions::run_options`]); the run options of a configuration go over them
 //! ([`SimOptions::overridden_by`]).
-//! The snapshot keys, the budgets, `max-stack-size`, `max-call-depth`, and the wave keys have the
-//! JSON types of their run options: `timeout` is a number of seconds, `max-time` a time as a
-//! string, `max-deltas`, `max-stack-size`, `max-call-depth`, and `wave-depth` integers, and
-//! `wave` a format, such as `"vcd"`.
+//! The snapshot keys, the budgets, `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the
+//! wave keys have the JSON types of their run options: `timeout` is a number of seconds,
+//! `max-time` a time as a string, `max-deltas`, `max-stack-size`, `max-call-depth`,
+//! `max-solver-steps`, and `wave-depth` integers, and `wave` a format, such as `"vcd"`.
 //! `wave-signals` is a string of comma-separated globs, or a list of globs, which becomes that
 //! string.
 //! `wave-path` is no key: every simulation with `wave` writes `wave.<format>` into its output
@@ -223,7 +223,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 
 /// The keys of `[options]` that are project level only: the run options, `max-nesting-depth`,
 /// which only analysis takes, and `ieee-asserts`, which every simulation sets.
-const PROJECT_KEYS: [&str; 22] = [
+const PROJECT_KEYS: [&str; 23] = [
     "relaxed",
     MAX_NESTING_DEPTH,
     "opt-level",
@@ -242,6 +242,7 @@ const PROJECT_KEYS: [&str; 22] = [
     "max-deltas",
     "max-stack-size",
     "max-call-depth",
+    "max-solver-steps",
     "wave",
     WAVE_SIGNALS,
     "wave-depth",
@@ -352,7 +353,7 @@ enum RunValue {
 impl RunValue {
     /// The type of the key `key`, one of `snapshots`, `snapshot-interval`, `snapshot-keep`,
     /// `snapshot-memory`, `timeout`, `max-time`, `max-deltas`, `max-stack-size`,
-    /// `max-call-depth`, `wave`, and `wave-depth`.
+    /// `max-call-depth`, `max-solver-steps`, `wave`, and `wave-depth`.
     fn of(key: &str) -> Self {
         match key {
             "snapshots" => Self::Text,
@@ -648,7 +649,7 @@ impl Parser<'_> {
                 },
                 "snapshots" | "snapshot-interval" | "snapshot-keep" | "snapshot-memory"
                 | "timeout" | "max-time" | "max-deltas" | "max-stack-size" | "max-call-depth"
-                | "wave" | "wave-depth" => {
+                | "max-solver-steps" | "wave" | "wave-depth" => {
                     self.typed_option(key, &entry, value_span, run_options);
                 },
                 WAVE_SIGNALS => self.wave_signals_option(key, entry, value_span, run_options),
@@ -770,9 +771,9 @@ impl Parser<'_> {
         depth
     }
 
-    /// Adds the snapshot, budget, `max-stack-size`, `max-call-depth`, or wave key `key` of
-    /// `[options]` with the value `entry` at `span` to `run_options` as the run option of the same
-    /// name, if it has the key's type ([`RunValue`]) and the check accepts it.
+    /// Adds the snapshot, budget, `max-stack-size`, `max-call-depth`, `max-solver-steps`, or wave
+    /// key `key` of `[options]` with the value `entry` at `span` to `run_options` as the run
+    /// option of the same name, if it has the key's type ([`RunValue`]) and the check accepts it.
     fn typed_option(
         &mut self,
         key: String,
@@ -1723,9 +1724,9 @@ files = []
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
-                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
-                     ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding, psl-comments",
+                     max-stack-size, max-call-depth, max-solver-steps, wave, wave-signals, \
+                     wave-depth, ieee-asserts, include-dirs, defines, compilation-unit, \
+                     keywords, default-timescale, encoding, psl-comments",
                     Some(Position::new(2, 1))
                 ),
                 (
@@ -1734,9 +1735,9 @@ files = []
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
-                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
-                     ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding, psl-comments",
+                     max-stack-size, max-call-depth, max-solver-steps, wave, wave-signals, \
+                     wave-depth, ieee-asserts, include-dirs, defines, compilation-unit, \
+                     keywords, default-timescale, encoding, psl-comments",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1834,8 +1835,8 @@ files = []
                  max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
                  snapshot-memory, unbuffered-reads, skipped-constructs, sv-evaluation-limits, \
                  vunits, no-vunits, timeout, max-time, max-deltas, max-stack-size, \
-                 max-call-depth, wave, wave-signals, wave-depth, ieee-asserts, include-dirs, \
-                 defines, compilation-unit, keywords, default-timescale, encoding, psl-comments; \
+                 max-call-depth, max-solver-steps, wave, wave-signals, wave-depth, ieee-asserts, \
+                 include-dirs, defines, compilation-unit, keywords, default-timescale, encoding, psl-comments; \
                  keys after the [options] header belong to it, so put them above the header, or \
                  write options = { … }",
                 Some(Position::new(3, 1))
@@ -2954,6 +2955,30 @@ wake-guards = "off"
         );
     }
 
+    /// `max-solver-steps` of `[options]` becomes the run option of the same name, an integer, as
+    /// `max-call-depth` does.
+    #[test]
+    fn options_table_takes_the_solver_steps() {
+        let config = parse_str("[options]\nmax-solver-steps = 50000000\n");
+        assert_eq!(messages(&config), []);
+        assert_eq!(
+            config.spec.unwrap().sim_options.run_options,
+            Some(RunOptions::from_iter([(
+                "max-solver-steps".to_owned(),
+                50_000_000.into()
+            )]))
+        );
+        let text = parse_str("[options]\nmax-solver-steps = \"many\"\n");
+        assert_eq!(
+            messages(&text),
+            [(
+                Severity::Error,
+                "'max-solver-steps' in [options] is an integer, not \"many\"",
+                Some(Position::new(2, 20))
+            )]
+        );
+    }
+
     /// `psl-comments` is a boolean of `[options]` and of a library's options, where it goes over
     /// the project's, and becomes `--psl-comments`; another value is an error at the value.
     #[test]
@@ -3429,9 +3454,9 @@ loops = "on"
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
-                     max-stack-size, max-call-depth, wave, wave-signals, wave-depth, \
-                     ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
-                     default-timescale, encoding, psl-comments",
+                     max-stack-size, max-call-depth, max-solver-steps, wave, wave-signals, \
+                     wave-depth, ieee-asserts, include-dirs, defines, compilation-unit, \
+                     keywords, default-timescale, encoding, psl-comments",
                     Some(Position::new(3, 1))
                 ),
                 (
