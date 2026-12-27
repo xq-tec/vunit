@@ -2062,6 +2062,7 @@ impl Project {
                 .filter(|&(unit, bound)| needed.contains(bound) && !needed.contains(unit))
                 .map(|&(unit, _)| unit)
                 .collect();
+            #[expect(clippy::iter_over_hash_type, reason = "the files are added to a set")]
             for &file in &needed {
                 let library = self.file(file).library;
                 if libraries.insert(library)
