@@ -53,8 +53,8 @@ pub struct RuntimeOptions {
     /// Checks the run options of the `[options]` table of `risim-config.toml` (`relaxed`,
     /// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`,
     /// `program-finish`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets,
-    /// `max-stack-size`, `max-call-depth`, and the wave keys), one key at a time; an error becomes
-    /// a configuration diagnostic, and the key is left out
+    /// `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the wave keys), one key at a
+    /// time; an error becomes a configuration diagnostic, and the key is left out
     /// ([`config::load`](crate::config::load)).
     ///
     /// `None` takes them unchecked, for the runner to check.
