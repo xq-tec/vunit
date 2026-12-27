@@ -93,7 +93,7 @@ version = "1.4"
   A run that exceeds one fails, and its digest's `end` names the budget.
 - `max-stack-size` is the run option of the same name, an integer: the most memory of the call stack of each process in MiB, beyond which a subprogram call is an error, such as a recursion without end.
 - `max-call-depth` is the run option of the same name, an integer: the most frames of recursive subprograms on the call stack of each process, beyond which a call is an error, such as one of a recursion without end.
-- `max-solver-steps` is the run option of the same name, an integer: the most steps of the constraint solver for one call of SystemVerilog's `randomize()`, beyond which the call is an error.
+- `max-solver-steps` is the run option of the same name, an integer: the most steps of the constraint solver for one call of SystemVerilog's `randomize()`, after which a call that has found no solution is an error.
 - `wave`, `wave-signals`, and `wave-depth` are the run options of the same name: `wave` is the format of a wave file of every run, such as `"vcd"`, `wave-signals` a string of comma-separated globs of signal paths or a list of globs, which becomes that string, and `wave-depth` an integer.
   Each run with `wave` writes `wave.<format>` into its test output directory (`simulator::wave_file`, the run option `wave-path`, which `[options]` can't set).
 - Each key `NAME` of `[options.opt]` (or `opt = { … }`) is the run option `opt.NAME`, with a string mode.
