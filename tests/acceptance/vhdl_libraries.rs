@@ -213,7 +213,6 @@ const AUTO_UNIT_SCALING: i64 = -1;
 const FULL_RESOLUTION: i64 = -1;
 
 /// The test vectors of `logging/run.py`: test, configuration, time, scaling and decimals.
-#[expect(clippy::too_many_lines, reason = "follows run.py")]
 fn sim_time_vectors() -> Vec<(&'static str, String, u64, i64, i64)> {
     let mut vectors = Vec::new();
     let mut add = |test: &'static str, name: String, time: u64, scaling: i64, decimals: i64| {
@@ -409,7 +408,6 @@ fn expected_time(test_time: u64, scaling: i64, n_decimals: i64) -> (i64, String)
 // verification_components
 // -------------------------------------------------------------------------------------------------
 
-#[expect(clippy::too_many_lines, reason = "follows run.py")]
 pub async fn verification_components() {
     let runtime = harness::runtime().await;
     let root = Root::new();

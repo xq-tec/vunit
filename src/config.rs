@@ -701,7 +701,6 @@ impl Parser<'_> {
     /// Reads `[options]` from `value`: its analysis options, its run options into `run_options`,
     /// those that the check accepts, `ieee-asserts` into `ieee_asserts`, and `vhdl-standard` into
     /// `vhdl_standard`.
-    #[expect(clippy::too_many_lines, reason = "one arm per key of `[options]`")]
     fn options(
         &mut self,
         value: Spanned<toml::Value>,
@@ -1216,7 +1215,6 @@ impl Parser<'_> {
     /// Reads the key `key` of [`SHARED_KEYS`], except `vhdl-standard`, which is no field of
     /// [`Options`], with the value `entry` of the options table at
     /// the key path `base` into `options`; an invalid value is an error and isn't applied.
-    #[expect(clippy::too_many_lines, reason = "one arm per key")]
     fn shared_option(
         &mut self,
         key: &str,
