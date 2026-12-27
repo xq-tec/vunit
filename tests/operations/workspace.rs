@@ -47,7 +47,6 @@ use crate::simulation_project;
 use crate::testbench;
 use crate::trial::trial;
 
-#[expect(clippy::too_many_lines, reason = "one entry per trial")]
 pub fn trials() -> Vec<Trial> {
     vec![
         trial(

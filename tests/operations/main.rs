@@ -1580,7 +1580,6 @@ fn simulation_project(workspace: &mut Workspace) {
     workspace.spec.add_library("lib", ["tb/*.vhd"]);
 }
 
-#[expect(clippy::too_many_lines, reason = "one scenario with many checks")]
 async fn simulates_and_records_results() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);

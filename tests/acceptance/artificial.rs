@@ -228,7 +228,6 @@ const ARTIFICIAL_VERILOG_EXPECTED: &[(&str, TestOutcome)] = {
 
 /// `tests/acceptance/artificial/vhdl/run.py` as a project spec, without hooks, test history,
 /// `scan_tests_from_file` and `add_package`.
-#[expect(clippy::too_many_lines, reason = "follows run.py function by function")]
 fn artificial_spec(spec: &mut ProjectSpec) {
     let root = harness::fixtures_dir().join("artificial/vhdl");
     // `tb_vunit_pkg` needs `add_package`, which isn't supported.
