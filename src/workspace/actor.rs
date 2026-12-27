@@ -23,7 +23,6 @@ use std::sync::MutexGuard;
 
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
-use rustc_hash::FxHashMap;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -203,7 +202,8 @@ pub(super) struct Actor {
     running_compile: Option<RunningCompile>,
     /// The operations waiting for the running compile, in request order.
     queued: VecDeque<Operation>,
-    simulations: FxHashMap<u64, RunningSimulation>,
+    /// The running simulations by ID, so in the order of their starts.
+    simulations: BTreeMap<u64, RunningSimulation>,
     next_simulation_id: u64,
     closing: Option<Closing>,
 
@@ -295,7 +295,7 @@ impl Actor {
             operations_cancel,
             running_compile: None,
             queued: VecDeque::new(),
-            simulations: FxHashMap::default(),
+            simulations: BTreeMap::new(),
             next_simulation_id: 0,
             closing: None,
             watcher,

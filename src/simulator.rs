@@ -780,7 +780,6 @@ mod tests {
     /// The options of a simulation are one JSON object: the runtime's defaults, the
     /// configuration's run options over them, and the simulation's own keys.
     #[test]
-    #[expect(clippy::too_many_lines, reason = "one command with many checks")]
     fn simulate_command() {
         let library_dirs = vec![
             Utf8PathBuf::from("/out/libraries/vunit_lib"),

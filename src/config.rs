@@ -583,7 +583,6 @@ impl Parser<'_> {
 
     /// Reads `[options]` from `value`: its analysis options, its run options into `run_options`,
     /// those that the check accepts, and `ieee-asserts` into `ieee_asserts`.
-    #[expect(clippy::too_many_lines, reason = "one arm per key of `[options]`")]
     fn options(
         &mut self,
         value: Spanned<toml::Value>,

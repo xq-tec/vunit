@@ -91,35 +91,12 @@ blake3 = "1.8"
 
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
-####################################################################################################
-# Lints that should be enabled from time to time to check if some cleaning up is needed.
-####################################################################################################
-
+# Reports the dependencies that only some targets of a package use.
 unused_crate_dependencies = "allow"
 
-####################################################################################################
-# Lints that are common to be globally overridden depending on the project's state or type
-####################################################################################################
-
-# Override these lints in your project until you plan to release your project to the public
-# They can be very noisy during development
 missing_docs = "warn"
 dead_code = "warn"
 
-####################################################################################################
-# Maintenance lints that are generally overridden, but can be used temporarily for clean-up and
-# maintenance
-####################################################################################################
-
-# generally too eager and suggests too big data types but helps to see whether there are missed
-# opportunities
-# missing_copy_implementations = "warn"
-
-####################################################################################################
-# Lints that should only be overridden for a small scope with a comment explaining the exception
-####################################################################################################
-
-absolute_paths_not_starting_with_crate = "warn"
 elided_lifetimes_in_paths = "warn"
 explicit_outlives_requirements = "warn"
 ffi_unwind_calls = "warn"
@@ -129,14 +106,9 @@ macro_use_extern_crate = "warn"
 meta_variable_misuse = "warn"
 missing_abi = "warn"
 non_ascii_idents = "warn"
-rust_2021_incompatible_closure_captures = "warn"
-rust_2021_incompatible_or_patterns = "warn"
-rust_2021_prefixes_incompatible_syntax = "warn"
-rust_2021_prelude_collisions = "warn"
 single_use_lifetimes = "warn"
 trivial_numeric_casts = "warn"
 unit_bindings = "warn"
-unsafe_op_in_unsafe_fn = "warn"
 unstable_features = "warn"
 unused_extern_crates = "warn"
 unused_import_braces = "warn"
@@ -149,6 +121,14 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 
+# Lints whose findings are practically always suppressed instead of fixed: a suppression that is
+# routine devalues the others.
+excessive_precision = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+unreadable_literal = "allow"
+
 # These lints don't always make the code clearer, and sometimes even make it worse
 assert_is_empty = "allow"
 bool_to_int_with_if = "allow"
@@ -159,41 +139,23 @@ redundant_else = "allow"
 struct_field_names = "allow"
 struct_excessive_bools = "allow"
 
-####################################################################################################
-# Lints that are common to be globally overridden depending on the project's state or type
-####################################################################################################
-
-# Override these lints in your project until you plan to release your project to the public
-# They can be very noisy during development
 missing_panics_doc = "warn"
 missing_errors_doc = "warn"
 
-# disable these lints until proper error handling has been implemented in your project
+# Errors are handled or propagated; a panic is for a violated invariant, with its reason.
 unwrap_used = "warn"
 panic = "warn"
 todo = "warn"
 unwrap_in_result = "warn"
-panic_in_result_fn = "warn"
 
-# libraries should not write to stdout/stderr in general, but use a proper logging mechanism
-# consider disabling these lints while your crate is still in development and for command line
-# application tools
+# Libraries log instead of writing to stdout and stderr; command line tools suppress these lints.
 print_stderr = "warn"
 print_stdout = "warn"
 
 needless_borrowed_reference = "warn"
 
-####################################################################################################
-# Maintenance lints that are generally overridden, but can be used temporarily for clean-up and
-# maintenance
-####################################################################################################
-
-# too many false positives but temporarily useful
+# A reader of an excerpt mistakes a reused name for the earlier binding.
 shadow_unrelated = "warn"
-
-####################################################################################################
-# Lints that should only be overridden for a small scope with a comment explaining the exception
-####################################################################################################
 
 absolute_paths = "warn"
 alloc_instead_of_core = "warn"
@@ -223,33 +185,36 @@ implicit_clone = "warn"
 infinite_loop = "warn"
 inline_asm_x86_att_syntax = "warn"
 inline_asm_x86_intel_syntax = "warn"
+# The order of a hash map must not reach results, output, or messages.
+iter_over_hash_type = "warn"
+large_futures = "warn"
 large_include_file = "warn"
 let_underscore_must_use = "warn"
 let_underscore_untyped = "warn"
 lossy_float_literal = "warn"
 map_err_ignore = "warn"
 mem_forget = "warn"
-min_ident_chars = "warn"
 mixed_read_write_in_expression = "warn"
 mod_module_files = "warn"
 modulo_arithmetic = "warn"
-multiple_inherent_impl = "warn"
 multiple_unsafe_ops_per_block = "warn"
 must_use_candidate = "allow"
 mutex_atomic = "warn"
+pathbuf_init_then_push = "warn"
 pub_without_shorthand = "warn"
 rc_buffer = "warn"
 rc_mutex = "warn"
 redundant_type_annotations = "warn"
 rest_pat_in_fully_bound_structs = "warn"
+same_length_and_capacity = "warn"
 same_name_method = "warn"
 semicolon_inside_block = "warn"
 shadow_same = "warn"
+str_to_string = "warn"
 string_add = "warn"
 string_lit_chars_any = "warn"
 string_slice = "warn"
 suspicious_xor_used_as_pow = "warn"
-tests_outside_test_module = "warn"
 try_err = "warn"
 undocumented_unsafe_blocks = "warn"
 unimplemented = "warn"
