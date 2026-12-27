@@ -41,8 +41,8 @@ A workspace is opened from a `risim-config.toml`:
 # The options of the project: relaxed analysis and elaboration, the IEEE assertions that
 # simulations report, the optimization preset, and rows or groups of optimizations over it, the
 # snapshots, the budgets of every run, and its wave file; then the options of SystemVerilog and
-# Verilog files, the encoding of all files, and PSL in the comments of VHDL files. Only tables
-# follow the header.
+# Verilog files, the encoding of all files, and PSL in the comments and the identifiers of the
+# conditional analysis of VHDL files. Only tables follow the header.
 [options]
 relaxed = true
 ieee-asserts = "warnings-off"
@@ -57,6 +57,7 @@ include-dirs = ["inc"]
 defines = { WIDTH = "8", DEBUG = true, "MAX(a,b)" = "((a)>(b)?(a):(b))" }
 encoding = "utf-8"
 psl-comments = true
+vhdl-defines = { BOARD = "arty", DEBUG_LEVEL = "2" }
 
 [options.opt]
 wake-guards = "off"
@@ -69,7 +70,7 @@ features = ["random", "verification_components"]
 # One table per library, with source globs relative to the workspace root, and its own options.
 [libraries.my_lib]
 files = ["src/**/*.vhd", "tb/*.vhd"]
-options = { defines = { DEBUG = false }, keywords = "1800-2017" }
+options = { defines = { DEBUG = false }, keywords = "1800-2017", vhdl-defines = { DEBUG_LEVEL = false } }
 
 # The riSim version that the `risim` launcher runs for the workspace; ignored here.
 [toolchain]
@@ -108,6 +109,12 @@ version = "1.4"
 - `encoding` is `"utf-8"` or `"latin-1"`, the encoding of the library's files of both languages and of their include files; by default, VHDL files are Latin-1 and the others UTF-8.
 - `psl-comments = true` is `--psl-comments` for analysis: in the library's VHDL files, a line comment that starts with the word `psl` contributes the rest of its line as source (hydrolyze's `doc/parsing.md`); `false` in a library turns the project's off.
   Verification units in such comments don't add their files to the compile set (see below).
+- `vhdl-defines` is a table of identifiers with strings, which the conditional analysis of the library's VHDL files compares, as in `` `if BOARD = "arty" then `` (IEEE 1076-2019 24.2): `--vhdl-define=NAME=VALUE` for analysis.
+  Names ignore case, an identifier without a definition is the empty string, and the standard identifiers (`VHDL_VERSION` and the `TOOL_*`, which come from `RuntimeOptions::tool_identifiers`) can't be defined.
+  The scan of the files evaluates the directives too (`vhdl_conditional`), so that design units and tests in excluded text aren't found.
+- `vhdl-standard` is the standard of the library's VHDL files, `"2008"` (the default) or `"2019"`: `--std` for analysis.
+  An element of `files` can also be a table, `{ path = "ip/*.vhd", vhdl-standard = "2008" }`, whose standard goes over the library's for the VHDL files that match, also for those that another pattern of the library collects (`--std-file`); two tables that give a file different standards are an error.
+  Until riSim's support of VHDL-2019 is complete, only builds with debug assertions take `"2019"` (`simulator::check_standard`).
 
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 
@@ -116,7 +123,7 @@ Another name is an error at its key.
 Two names that differ only in case are an error, also two extended ones such as `\Lib\` and `\lib\`, which VHDL tells apart: the dependency scan reads VHDL in lowercase.
 The library's directory under `risim-out/libraries/` and its archive have the file name that `risim analyze` gives the archive, such as `%E4lib` for `ÄLib` and `%5C%4Dy%20%4Cib%5C` for `\My Lib\`, and `risim analyze` and `risim-runner` get the name as configured.
 
-`[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines`, which merge by name, and where `false` removes the project's macro of that name.
+`[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines` and `vhdl-defines`, which merge by name, and where `false` removes the project's macro or identifier of that name.
 `relaxed`, `max-nesting-depth`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
@@ -125,8 +132,8 @@ A package is a SystemVerilog package of its name, else a VHDL package declared w
 An instantiated name adds a library only if that library is the only other one that defines the name, the library itself defines it neither as a SystemVerilog definition nor as an entity, and the other library's VHDL files don't name the library in a library clause, which would form a cycle; precompiled libraries, whose units aren't scanned, are named in `sv-libraries`.
 Libraries that depend on each other in a cycle, also through VHDL files that name SystemVerilog units of another library, are a project error, which names the uses that formed it, and nothing is compiled; an explicit list breaks a cycle through the derived libraries.
 Instead of upstream's `include_dirs` and `defines` per file (`add_source_file`), these options are per library, as `risim analyze` takes them per call.
-The builtin libraries take the project's `relaxed` only (`Options::for_builtins`), and keep the default nesting limit and no PSL comments, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
-`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, `psl-comments`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
+The builtin libraries take the project's `relaxed` (`Options::for_builtins`) and `vhdl-standard` only, and keep the default nesting limit, no PSL comments, and no `vhdl-defines`, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
+`Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, `psl-comments`, `vhdl-defines`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
 
 Unknown keys and wrong types in the options tables are configuration errors at their keys or values; the rest of the file still loads.
 The former list `options = ["-frelaxed"]` and the former `[run]` table are errors that give the new spelling, and nothing of them is applied.
@@ -143,6 +150,7 @@ use std::sync::Arc;
 
 use risim_vunit_frontend::{ProjectSource, Runtime, RuntimeOptions, SimulationRequest, ThreadBudget};
 use risim_vunit_frontend::threads::NoLeases;
+use risim_vunit_frontend::vhdl_conditional::ToolIdentifiers;
 
 let runtime = Runtime::new(RuntimeOptions {
     analyzer: "/path/to/risim".into(),
@@ -154,6 +162,8 @@ let runtime = Runtime::new(RuntimeOptions {
     max_parallel_compiles: parallelism,
     leases: Arc::new(NoLeases),
     lock_owner: owner,
+    // `TOOL_NAME` and the others, with the values that the analyzer gives them
+    tool_identifiers: ToolIdentifiers::default(),
 })
 .await?;
 let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -201,11 +211,11 @@ The runner names the format of the object in `--version` (`run options format N`
 
 The compile set is what the testbenches need, and every SystemVerilog and Verilog file, since the scan's names don't find every dependency of a SystemVerilog file, such as packages through `$unit` and macros.
 It also has the files of the PSL verification units that apply to it, although nothing depends on them (`Project::needed_files`): the units bound in their headers to an entity, or an architecture, of the compile set, unless every run sets `no-vunits`, the units that `vunits` of a run names, the `vmode default` of each library of the compile set, and what these need, such as the units that they inherit; the `use vunit` of a configuration makes its file depend on the units it names.
-The parser finds the units in the text without its comments (`vhdl_parser`), so a unit written in `-- psl` comments (`psl-comments`) is compiled only if its file is in the compile set for another reason.
+The parser finds the units in the text without its comments and without the text that conditional analysis excludes (`vhdl_parser`, `vhdl_conditional`), so a unit written in `-- psl` comments (`psl-comments`) is compiled only if its file is in the compile set for another reason.
 The consecutive files of one library that need compiling are analyzed by one `risim analyze`, with the library's arguments and `--prune`, which prints its reports as JSON lines (`--message-format=json`); a library's batches wait for the libraries of its `--sv-library` arguments, which leave out a library with neither files to compile nor a precompiled archive, since it has nothing for SystemVerilog to find, and for the libraries of the project that the library clauses of its VHDL files name, since analysis needs their archives even when no reference makes a file depend on theirs, as for a component bound to a SystemVerilog module.
 Each report goes to the file of its location, or, for one in an include file, to the file of the batch that includes it, while keeping its location; a file whose design units the call made obsolete is compiled again.
 With `--prune`, a file removes the design units that it no longer defines; and since `risim analyze` keeps the design units of a file that no call names, a compile first prunes the compiled files that were deleted and left the project, with one `--prune` call per library, while a file that left the project but still exists keeps its design units.
-A file is compiled again when its compile key changes, a hash of its contents, the contents of the files its includes found (or that they found none), its library's arguments, the simulator, and the keys of its dependencies.
+A file is compiled again when its compile key changes, a hash of its contents, the contents of the files its includes found (or that they found none), the standard of a VHDL file, its library's arguments, the simulator, and the keys of its dependencies.
 The SystemVerilog and Verilog files of a library with `compilation-unit = "library"` form one compile item, with one key: a change of one of them compiles all of them, in one call, in the order of collection.
 A VHDL file of the library that uses a package of that compilation unit and whose package one of its files imports joins the item, since one call orders their design units.
 A VHDL file that names a module (`entity lib.m`) or a SystemVerilog package (`use lib.p.all`, `lib.p.x`) of a library without a VHDL design unit of the name depends on the module's or package's file, matched by its spelling as `risim analyze` matches it, and a SystemVerilog file on the file of a VHDL package that it imports; so a change of a module's body compiles its VHDL users again, although `risim analyze` would keep them analyzed.

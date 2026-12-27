@@ -9,10 +9,11 @@
 //! module; tests and other embedders can build one directly.
 //!
 //! [`Options`] are the options of analysis, of the project and of each library: a library's key
-//! replaces the project's, except `defines`, which merge by name ([`Options::for_library`]).
+//! replaces the project's, except `defines` and `vhdl_defines`, which merge by name
+//! ([`Options::for_library`]).
 //! The builtin libraries take `relaxed` only ([`Options::for_builtins`]), and a library without
-//! SystemVerilog or Verilog files takes `relaxed`, `max_nesting_depth`, `psl_comments`, and
-//! `encoding` only ([`Options::without_sv_keys`]).
+//! SystemVerilog or Verilog files takes `relaxed`, `max_nesting_depth`, `psl_comments`,
+//! `vhdl_defines`, and `encoding` only ([`Options::without_sv_keys`]).
 //!
 //! AI NOTICE: Generated, minimally reviewed.
 
@@ -26,6 +27,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::diagnostics::Diagnostic;
 use crate::diagnostics::Range;
 use crate::simulator::RunOptions;
 use crate::simulator::overlay_run_options;
@@ -178,6 +180,9 @@ impl LibrarySpec {
 pub struct FilePattern {
     /// The pattern as written.
     pub pattern: String,
+    /// The standard of the VHDL files that the pattern matches, if it differs from their library's;
+    /// it also applies to the files that an earlier pattern of the library collects.
+    pub vhdl_standard: Option<VhdlStandard>,
     /// Where the pattern is written in the configuration file, for diagnostics.
     pub location: Option<PatternLocation>,
 }
@@ -187,7 +192,16 @@ impl FilePattern {
     pub fn new(pattern: impl Into<String>) -> Self {
         Self {
             pattern: pattern.into(),
+            vhdl_standard: None,
             location: None,
+        }
+    }
+
+    /// Returns `diagnostic`, a problem with the pattern, at the pattern's location.
+    pub(crate) fn locate(&self, diagnostic: Diagnostic) -> Diagnostic {
+        match &self.location {
+            Some(location) => diagnostic.in_file(&location.file).at(Some(location.range)),
+            None => diagnostic,
         }
     }
 }
@@ -205,9 +219,11 @@ pub struct PatternLocation {
 ///
 /// They hold what analysis needs; the run options of the same table, such as `opt-level`, are
 /// in [`SimOptions::run_options`].
-/// Apart from `relaxed`, `max_nesting_depth`, `psl_comments`, and `encoding`, they are options of
-/// SystemVerilog and Verilog files only, which reach `risim analyze` only for libraries with such
-/// files ([`Options::without_sv_keys`]).
+/// The standard of the VHDL files isn't among them ([`ProjectSpec::vhdl_standard`],
+/// [`LibrarySpec::Sources`], [`FilePattern::vhdl_standard`]), since files can differ in it.
+/// Apart from `relaxed`, `max_nesting_depth`, `psl_comments`, `vhdl_defines`, and `encoding`, they
+/// are options of SystemVerilog and Verilog files only, which reach `risim analyze` only for
+/// libraries with such files ([`Options::without_sv_keys`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     /// Relaxed analysis (`--relaxed`); project level only.
@@ -223,6 +239,12 @@ pub struct Options {
     /// `--psl-comments`); a library's goes over the project's, so `false` in a library turns the
     /// project's off.
     pub psl_comments: Option<bool>,
+    /// The identifiers that the conditional analysis of the VHDL files compares (`vhdl-defines`,
+    /// `--vhdl-define`), by their names in lowercase, since VHDL ignores their case; a library's
+    /// go over the project's by name, where `None` removes the project's.
+    ///
+    /// [`check_define`](crate::vhdl_conditional::check_define) says which are valid.
+    pub vhdl_defines: BTreeMap<String, Option<String>>,
     /// The directories that a quoted `` `include `` searches (`include-dirs`), in order; a
     /// library's replace the project's.
     pub include_dirs: Option<Vec<IncludeDir>>,
@@ -250,14 +272,16 @@ impl Options {
     /// without those of the defaults.
     ///
     /// The order is fixed, so that equal options give equal arguments: `--relaxed`,
-    /// `--max-nesting-depth`, `--psl-comments`, `--encoding`, `--keywords`, `--compilation-unit`,
-    /// `--default-timescale`, each include directory, each define by name (without the removed
-    /// ones), and each SystemVerilog library.
+    /// `--max-nesting-depth`, `--psl-comments`, each identifier of `vhdl_defines` by name,
+    /// `--encoding`, `--keywords`, `--compilation-unit`, `--default-timescale`, each include
+    /// directory, each define by name, and each SystemVerilog library.
+    /// The removed identifiers and defines are left out.
     pub fn analyze_args(&self) -> Vec<String> {
         let Self {
             relaxed,
             max_nesting_depth,
             psl_comments,
+            vhdl_defines,
             include_dirs,
             defines,
             compilation_unit,
@@ -275,6 +299,11 @@ impl Options {
         }
         if *psl_comments == Some(true) {
             args.push("--psl-comments".to_owned());
+        }
+        for (name, value) in vhdl_defines {
+            if let Some(value) = value {
+                args.push(format!("--vhdl-define={name}={value}"));
+            }
         }
         if let Some(encoding) = encoding {
             args.push(format!("--encoding={}", encoding.name()));
@@ -312,9 +341,9 @@ impl Options {
 
     /// The options of a library whose own options are `library`, with these as the project's.
     ///
-    /// A key of the library replaces the project's, also `psl_comments`, except `defines`, which
-    /// go over the project's by name, where [`Define::Removed`] drops the project's define of that
-    /// name.
+    /// A key of the library replaces the project's, also `psl_comments`, except `defines` and
+    /// `vhdl_defines`, which go over the project's by name, where [`Define::Removed`] and `None`
+    /// drop the project's of that name.
     /// `relaxed` and `max_nesting_depth` are the project's, and `sv_libraries` the library's, since
     /// each is set at one level only.
     #[must_use]
@@ -323,6 +352,7 @@ impl Options {
             relaxed: _,
             max_nesting_depth: _,
             psl_comments,
+            vhdl_defines,
             include_dirs,
             defines,
             compilation_unit,
@@ -342,10 +372,19 @@ impl Options {
                 },
             }
         }
+        let mut merged_vhdl = self.vhdl_defines.clone();
+        for (name, value) in vhdl_defines {
+            if value.is_some() {
+                merged_vhdl.insert(name.clone(), value.clone());
+            } else {
+                merged_vhdl.remove(name);
+            }
+        }
         Self {
             relaxed: self.relaxed,
             max_nesting_depth: self.max_nesting_depth,
             psl_comments: psl_comments.or(self.psl_comments),
+            vhdl_defines: merged_vhdl,
             include_dirs: include_dirs.clone().or_else(|| self.include_dirs.clone()),
             defines: merged,
             compilation_unit: compilation_unit.or(self.compilation_unit),
@@ -367,8 +406,8 @@ impl Options {
     }
 
     /// These options without the keys of SystemVerilog and Verilog files, such as `keywords`
-    /// and `default-timescale`: `relaxed`, `max_nesting_depth`, `psl_comments`, and `encoding`
-    /// only.
+    /// and `default-timescale`: `relaxed`, `max_nesting_depth`, `psl_comments`, `vhdl_defines`, and
+    /// `encoding` only.
     ///
     /// A library without such files is analyzed with these, so that its arguments, and with
     /// them its compile keys, don't depend on the other keys.
@@ -378,6 +417,7 @@ impl Options {
             relaxed: self.relaxed,
             max_nesting_depth: self.max_nesting_depth,
             psl_comments: self.psl_comments,
+            vhdl_defines: self.vhdl_defines.clone(),
             encoding: self.encoding,
             ..Self::default()
         }
@@ -855,12 +895,20 @@ mod tests {
         }
     }
 
+    fn vhdl_defines(defines: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+        defines
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.map(str::to_owned)))
+            .collect()
+    }
+
     /// Options with every key set, `library` level ones included.
     fn every_key() -> Options {
         Options {
             relaxed: true,
             max_nesting_depth: Some(1000),
             psl_comments: Some(true),
+            vhdl_defines: vhdl_defines(&[("board", Some("a b")), ("gone", None)]),
             include_dirs: Some(vec![IncludeDir::new("/inc/b"), IncludeDir::new("/inc/a")]),
             defines: BTreeMap::from([
                 ("WIDTH".to_owned(), Define::text("8")),
@@ -892,6 +940,7 @@ mod tests {
                 "--relaxed",
                 "--max-nesting-depth=1000",
                 "--psl-comments",
+                "--vhdl-define=board=a b",
                 "--encoding=latin-1",
                 "--keywords=1800-2017",
                 "--compilation-unit=library",
@@ -934,6 +983,11 @@ mod tests {
             relaxed: true,
             max_nesting_depth: Some(200),
             psl_comments: Some(true),
+            vhdl_defines: vhdl_defines(&[
+                ("board", Some("a")),
+                ("debug", Some("")),
+                ("keep", Some("1")),
+            ]),
             include_dirs: Some(vec![IncludeDir::new("project")]),
             defines: BTreeMap::from([
                 ("WIDTH".to_owned(), Define::text("8")),
@@ -951,6 +1005,7 @@ mod tests {
         assert_eq!(project.for_library(&Options::default()), project);
 
         let library = Options {
+            vhdl_defines: vhdl_defines(&[("board", Some("b")), ("debug", None), ("unknown", None)]),
             include_dirs: Some(vec![IncludeDir::new("library")]),
             defines: BTreeMap::from([
                 ("WIDTH".to_owned(), Define::text("16")),
@@ -969,6 +1024,7 @@ mod tests {
                 relaxed: true,
                 max_nesting_depth: Some(200),
                 psl_comments: Some(true),
+                vhdl_defines: vhdl_defines(&[("board", Some("b")), ("keep", Some("1"))]),
                 include_dirs: Some(vec![IncludeDir::new("library")]),
                 defines: BTreeMap::from([
                     ("WIDTH".to_owned(), Define::text("16")),
@@ -1012,6 +1068,7 @@ mod tests {
                 relaxed: true,
                 max_nesting_depth: Some(1000),
                 psl_comments: Some(true),
+                vhdl_defines: every_key().vhdl_defines,
                 encoding: Some(Encoding::Latin1),
                 ..Options::default()
             }
@@ -1022,6 +1079,7 @@ mod tests {
                 "--relaxed",
                 "--max-nesting-depth=1000",
                 "--psl-comments",
+                "--vhdl-define=board=a b",
                 "--encoding=latin-1"
             ]
         );

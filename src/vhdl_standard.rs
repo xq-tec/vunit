@@ -67,6 +67,16 @@ impl VhdlStandard {
         }
     }
 
+    /// The last two digits of the year, as `risim analyze --std` takes them.
+    pub const fn option_name(self) -> &'static str {
+        match self {
+            Self::Vhdl1993 => "93",
+            Self::Vhdl2002 => "02",
+            Self::Vhdl2008 => "08",
+            Self::Vhdl2019 => "19",
+        }
+    }
+
     /// Whether the standard has context declarations.
     pub fn supports_context(self) -> bool {
         self >= Self::Vhdl2008

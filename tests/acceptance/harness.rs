@@ -38,6 +38,7 @@ use risim_vunit_frontend::spec::ProjectSpec;
 use risim_vunit_frontend::spec::TestConfigSpec;
 use risim_vunit_frontend::threads::NoLeases;
 use risim_vunit_frontend::threads::ThreadBudget;
+use risim_vunit_frontend::vhdl_conditional::ToolIdentifiers;
 use tokio::sync::mpsc;
 
 /// The environment variable naming the risim-runner executable.
@@ -142,6 +143,7 @@ pub async fn runtime() -> Runtime {
         max_parallel_compiles: parallelism,
         leases: Arc::new(NoLeases),
         lock_owner: r#"{"acceptance": true}"#.to_owned(),
+        tool_identifiers: ToolIdentifiers::default(),
     })
     .await
     .expect("create the runtime")

@@ -86,6 +86,7 @@ use risim_vunit_frontend::threads::SimulationLimit;
 use risim_vunit_frontend::threads::ThreadBudget;
 use risim_vunit_frontend::threads::ThreadState;
 use risim_vunit_frontend::threads::WaitReason;
+use risim_vunit_frontend::vhdl_conditional::ToolIdentifiers;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -498,7 +499,13 @@ impl Workspace {
     ) -> Run {
         let loaded = {
             let mut cache = SOURCE_CACHE.lock().expect("cache lock");
-            sources::build_project(&self.root, &self.spec, &BUILTINS, &mut cache)
+            sources::build_project(
+                &self.root,
+                &self.spec,
+                &BUILTINS,
+                &ToolIdentifiers::default(),
+                &mut cache,
+            )
         };
         assert_eq!(loaded.config_diagnostics, [], "config diagnostics");
         let found = discovery::discover(&loaded.project, &self.spec.test_configs);
@@ -570,7 +577,13 @@ impl Workspace {
     ) -> SimRun {
         let loaded = {
             let mut cache = SOURCE_CACHE.lock().expect("cache lock");
-            sources::build_project(&self.root, &self.spec, &BUILTINS, &mut cache)
+            sources::build_project(
+                &self.root,
+                &self.spec,
+                &BUILTINS,
+                &ToolIdentifiers::default(),
+                &mut cache,
+            )
         };
         assert_eq!(loaded.config_diagnostics, [], "config diagnostics");
         let found = discovery::discover(&loaded.project, &self.spec.test_configs);

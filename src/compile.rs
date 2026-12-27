@@ -39,6 +39,8 @@
 //!   together. The VHDL files of the library in a dependency cycle with them, through views of
 //!   SystemVerilog packages in VHDL and of VHDL packages in SystemVerilog, join the item, since
 //!   one `risim analyze` orders their design units.
+//! - **Standards:** the VHDL files of a library can have different standards. They still compile in
+//!   one batch, since `risim analyze` takes the standard per file.
 //! - **Scheduling:** libraries that depend on each other are merged into scheduling units. A
 //!   unit starts once the units it depends on have finished, among them those of the libraries
 //!   that its `--sv-library` arguments and the library clauses of its VHDL files name, and units
@@ -314,6 +316,8 @@ pub struct PlannedFile {
     pub kind: FileKind,
     /// The standard of a VHDL file; the library's for any other.
     pub vhdl_standard: VhdlStandard,
+    /// The standard of the library, the default of its files.
+    library_standard: VhdlStandard,
     /// The compile item that the file is a member of, if its library's SystemVerilog and Verilog
     /// files form one compilation unit (`compilation-unit = "library"`), or if it is a VHDL file
     /// of the library in a dependency cycle with them.
@@ -394,16 +398,22 @@ impl CompilePlan {
             .map(|&index| self.files[index].path.as_path())
             .collect();
         // The standards were checked when the files were added.
-        let vhdl_standard = batch
+        let vhdl_files: Vec<&PlannedFile> = batch
             .iter()
             .map(|&index| &self.files[index])
-            .find(|member| member.kind == FileKind::Vhdl)
-            .map(|member| member.vhdl_standard);
+            .filter(|member| member.kind == FileKind::Vhdl)
+            .collect();
+        let file_standards: Vec<(&Utf8Path, VhdlStandard)> = vhdl_files
+            .iter()
+            .filter(|member| member.vhdl_standard != member.library_standard)
+            .map(|member| (member.path.as_path(), member.vhdl_standard))
+            .collect();
         simulator
             .compile_command(&CompileArgs {
                 library: &file.library,
                 library_dir: &file.library_dir,
-                vhdl_standard,
+                vhdl_standard: vhdl_files.first().map(|member| member.library_standard),
+                file_standards: &file_standards,
                 library_dirs: &self.library_dirs,
                 analyze_args: &file.analyze_args,
                 files: &paths,
@@ -463,7 +473,12 @@ impl CompilePlan {
             .iter()
             .map(|&id| project.file(id))
             .filter(|file| file.kind == FileKind::Vhdl)
-            .map(|file| file.vhdl_standard)
+            .flat_map(|file| {
+                [
+                    file.vhdl_standard,
+                    project.library(file.library).vhdl_standard,
+                ]
+            })
             .collect();
         plan.errors.extend(
             standards
@@ -523,6 +538,7 @@ impl CompilePlan {
             position += members.len();
             let file = project.file(id);
             let library = &project.library(file.library).name;
+            let library_standard = project.library(file.library).vhdl_standard;
             let library_args = Arc::clone(analyze_args.entry(file.library).or_insert_with(|| {
                 project
                     .analyze_args_searching(file.library, searched)
@@ -546,7 +562,6 @@ impl CompilePlan {
                     .map(|&member| KeyedFile::of(project.file(member)))
                     .collect(),
                 library,
-                vhdl_standard: file.vhdl_standard,
                 args: &library_args,
                 simulator_hash,
                 dependencies: dependencies
@@ -577,6 +592,7 @@ impl CompilePlan {
                     needs_compile,
                     kind: member_file.kind,
                     vhdl_standard: member_file.vhdl_standard,
+                    library_standard,
                     group,
                     output_file: input.layout.compile_output_file(library, &member_file.path),
                     library_dir: library_dir.clone(),
@@ -837,7 +853,6 @@ struct CompileKeyInput<'a> {
     /// The files compiled under the key: one, or the members of a group, in order.
     files: Vec<KeyedFile<'a>>,
     library: &'a str,
-    vhdl_standard: VhdlStandard,
     /// The `risim analyze` arguments of the files' library ([`Project::analyze_args`]).
     args: &'a [String],
     simulator_hash: [u8; 32],
@@ -847,6 +862,8 @@ struct CompileKeyInput<'a> {
 /// What a compile key takes from a file.
 struct KeyedFile<'a> {
     content_hash: ContentHash,
+    /// The standard of a VHDL file, `None` for any other.
+    vhdl_standard: Option<VhdlStandard>,
     /// Per include of a SystemVerilog or Verilog file, its spelling and the hash of the file it
     /// found, or `None` if it found none, so that creating the file changes the key.
     includes: Vec<(&'a str, Option<ContentHash>)>,
@@ -866,6 +883,7 @@ impl<'a> KeyedFile<'a> {
             .collect();
         Self {
             content_hash: file.content_hash,
+            vhdl_standard: (file.kind == FileKind::Vhdl).then_some(file.vhdl_standard),
             includes,
         }
     }
@@ -878,10 +896,14 @@ fn update_str(hasher: &mut blake3::Hasher, text: &str) {
 
 fn compile_key(input: &CompileKeyInput<'_>) -> CompileKey {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"risim-vunit compile key 2\0");
+    hasher.update(b"risim-vunit compile key 3\0");
     hasher.update(&(input.files.len() as u64).to_le_bytes());
     for file in &input.files {
         hasher.update(&file.content_hash.0);
+        update_str(
+            &mut hasher,
+            file.vhdl_standard.map_or("", VhdlStandard::vunit_name),
+        );
         hasher.update(&(file.includes.len() as u64).to_le_bytes());
         for &(spelling, hash) in &file.includes {
             update_str(&mut hasher, spelling);
@@ -902,7 +924,6 @@ fn compile_key(input: &CompileKeyInput<'_>) -> CompileKey {
         |name| name.key().to_owned(),
     );
     update_str(&mut hasher, &library);
-    update_str(&mut hasher, input.vhdl_standard.vunit_name());
     hasher.update(&(input.args.len() as u64).to_le_bytes());
     for arg in input.args {
         update_str(&mut hasher, arg);
@@ -1154,6 +1175,7 @@ async fn prune_library(
         library: name,
         library_dir: &layout.library_dir(name),
         vhdl_standard: None,
+        file_standards: &[],
         library_dirs: &library_dirs,
         analyze_args: &analyze_args,
         files: &files,

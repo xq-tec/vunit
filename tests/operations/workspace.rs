@@ -38,6 +38,7 @@ use risim_vunit_frontend::store::CompileState;
 use risim_vunit_frontend::store::OutputLock;
 use risim_vunit_frontend::threads::NoLeases;
 use risim_vunit_frontend::threads::ThreadBudget;
+use risim_vunit_frontend::vhdl_conditional::ToolIdentifiers;
 use risim_vunit_frontend::watch::OUTPUT_QUIET;
 use tokio::sync::mpsc;
 
@@ -196,6 +197,7 @@ async fn runtime_with_check(
         max_parallel_compiles: four,
         leases: Arc::new(NoLeases),
         lock_owner: LOCK_OWNER.to_owned(),
+        tool_identifiers: ToolIdentifiers::default(),
     })
     .await
     .expect("create the runtime")

@@ -186,8 +186,8 @@ pub enum DetectError {
 /// A command line can't be built.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CommandError {
-    /// Of VHDL, risim-runner supports VHDL-2008 only.
-    #[error("risim supports only VHDL-2008, not VHDL-{standard}")]
+    /// riSim doesn't support the VHDL standard ([`check_standard`]).
+    #[error("risim supports only {}, not VHDL-{standard}", supported_standards())]
     UnsupportedStandard {
         /// The standard.
         standard: VhdlStandard,
@@ -201,14 +201,30 @@ pub enum CommandError {
     },
 }
 
-/// Checks that risim-runner supports `standard`.
+/// Whether users can select VHDL-2019: only in builds with debug assertions, until riSim's support
+/// is complete.
+pub(crate) const fn vhdl_2019_available() -> bool {
+    cfg!(debug_assertions)
+}
+
+/// The standards that [`check_standard`] accepts, for messages.
+const fn supported_standards() -> &'static str {
+    if vhdl_2019_available() {
+        "VHDL-2008 and VHDL-2019"
+    } else {
+        "VHDL-2008"
+    }
+}
+
+/// Checks that riSim supports `standard`.
 ///
 /// # Errors
 ///
-/// Fails for every standard but VHDL-2008.
+/// Fails for every standard but VHDL-2008, and VHDL-2019 where it is available.
 pub const fn check_standard(standard: VhdlStandard) -> Result<(), CommandError> {
     match standard {
         VhdlStandard::Vhdl2008 => Ok(()),
+        VhdlStandard::Vhdl2019 if vhdl_2019_available() => Ok(()),
         VhdlStandard::Vhdl1993 | VhdlStandard::Vhdl2002 | VhdlStandard::Vhdl2019 => {
             Err(CommandError::UnsupportedStandard { standard })
         },
@@ -338,12 +354,18 @@ impl Simulator {
     /// and a file that doesn't exist all of them. `--prune` isn't one of
     /// [`Project::analyze_args`](crate::project::Project::analyze_args), so compile keys and the
     /// language server don't see it.
+    /// The standard of the library becomes `--std`, unless it is VHDL-2008, the default of
+    /// `risim analyze`, and each file with another one gets a `--std-file`.
     ///
     /// # Errors
     ///
-    /// Fails if the standard of the VHDL files isn't supported.
+    /// Fails if a standard of the VHDL files isn't supported.
     pub fn compile_command(&self, args: &CompileArgs<'_>) -> Result<Vec<String>, CommandError> {
-        if let Some(standard) = args.vhdl_standard {
+        for &standard in args
+            .vhdl_standard
+            .iter()
+            .chain(args.file_standards.iter().map(|(_, standard)| standard))
+        {
             check_standard(standard)?;
         }
         let mut command = vec![
@@ -357,6 +379,14 @@ impl Simulator {
         }
         command.push("--message-format=json".to_owned());
         command.push("--prune".to_owned());
+        if let Some(standard) = args.vhdl_standard
+            && standard != VhdlStandard::Vhdl2008
+        {
+            command.push(format!("--std={}", standard.option_name()));
+        }
+        for (file, standard) in args.file_standards {
+            command.push(format!("--std-file={}:{file}", standard.option_name()));
+        }
         command.extend(args.analyze_args.iter().cloned());
         command.extend(args.files.iter().map(ToString::to_string));
         Ok(command)
@@ -438,8 +468,11 @@ pub struct CompileArgs<'a> {
     pub library: &'a str,
     /// The directory of the library's archive.
     pub library_dir: &'a Utf8Path,
-    /// The standard of the VHDL files; `None` if there are only SystemVerilog and Verilog files.
+    /// The standard of the library, which its VHDL files have by default; `None` if there are only
+    /// SystemVerilog and Verilog files.
     pub vhdl_standard: Option<VhdlStandard>,
+    /// The VHDL files among `files` whose standard differs from the library's, with theirs.
+    pub file_standards: &'a [(&'a Utf8Path, VhdlStandard)],
     /// The directories of all libraries, passed with `-L`.
     pub library_dirs: &'a [Utf8PathBuf],
     /// The arguments of the library's options, [`Project::analyze_args`].
@@ -573,18 +606,22 @@ mod tests {
     }
 
     #[test]
-    fn only_vhdl_2008_is_supported() {
+    fn supported_standards_by_build() {
+        let mut unsupported = vec![VhdlStandard::Vhdl1993, VhdlStandard::Vhdl2002];
         assert_eq!(check_standard(VhdlStandard::Vhdl2008), Ok(()));
-        for standard in [
-            VhdlStandard::Vhdl1993,
-            VhdlStandard::Vhdl2002,
-            VhdlStandard::Vhdl2019,
-        ] {
+        let supported = if cfg!(debug_assertions) {
+            assert_eq!(check_standard(VhdlStandard::Vhdl2019), Ok(()));
+            "VHDL-2008 and VHDL-2019"
+        } else {
+            unsupported.push(VhdlStandard::Vhdl2019);
+            "VHDL-2008"
+        };
+        for standard in unsupported {
             let error = check_standard(standard).unwrap_err();
             assert_eq!(error, CommandError::UnsupportedStandard { standard });
             assert_eq!(
                 error.to_string(),
-                format!("risim supports only VHDL-2008, not VHDL-{standard}")
+                format!("risim supports only {supported}, not VHDL-{standard}")
             );
         }
     }
@@ -599,6 +636,7 @@ mod tests {
             library: "lib",
             library_dir: Utf8Path::new("/out/libraries/lib"),
             vhdl_standard: Some(VhdlStandard::Vhdl2008),
+            file_standards: &[],
             library_dirs: &library_dirs,
             analyze_args: &["--relaxed".to_owned()],
             files: &[Utf8Path::new("/src/a.vhd"), Utf8Path::new("/src/b.vhd")],
@@ -621,13 +659,15 @@ mod tests {
                 "/src/b.vhd",
             ]
         );
-        args.vhdl_standard = Some(VhdlStandard::Vhdl2019);
-        assert_eq!(
-            simulator().compile_command(&args),
-            Err(CommandError::UnsupportedStandard {
-                standard: VhdlStandard::Vhdl2019
-            })
-        );
+        let unsupported = Err(CommandError::UnsupportedStandard {
+            standard: VhdlStandard::Vhdl1993,
+        });
+        let file_standards = [(Utf8Path::new("/src/b.vhd"), VhdlStandard::Vhdl1993)];
+        args.file_standards = &file_standards;
+        assert_eq!(simulator().compile_command(&args), unsupported);
+        args.file_standards = &[];
+        args.vhdl_standard = Some(VhdlStandard::Vhdl1993);
+        assert_eq!(simulator().compile_command(&args), unsupported);
         // SystemVerilog and Verilog files have no VHDL standard.
         args.vhdl_standard = None;
         simulator().compile_command(&args).unwrap();

@@ -54,6 +54,7 @@ mod sync;
 mod test_support;
 pub mod threads;
 pub mod verilog_parser;
+pub mod vhdl_conditional;
 pub mod vhdl_parser;
 pub mod vhdl_standard;
 pub mod watch;
