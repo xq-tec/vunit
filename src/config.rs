@@ -9,7 +9,7 @@
 //! # simulations report, the optimization preset, and rows or groups of optimizations over it,
 //! # where dotted names are quoted, the snapshots, the budgets of every run, and its wave file;
 //! # then the options of SystemVerilog and Verilog files, the encoding of all files, and PSL in
-//! # the comments of VHDL files.
+//! # the comments and identifiers for the conditional analysis of VHDL files.
 //! # Only tables follow, since bare keys after the header would belong to `[options]`.
 //! [options]
 //! relaxed = true
@@ -30,6 +30,7 @@
 //! default-timescale = "1ns/1ps"
 //! encoding = "utf-8"
 //! psl-comments = true
+//! vhdl-defines = { BOARD = "arty", DEBUG_LEVEL = "2" }
 //!
 //! [options.opt]
 //! wake-guards = "off"
@@ -40,10 +41,16 @@
 //! features = ["random", "verification_components"]
 //!
 //! # One table per library, with source globs relative to the workspace root, and the library's
-//! # own options over the project's.
+//! # own options over the project's. A glob can also be a table with the standard of its files.
 //! [libraries.my_lib]
-//! files = ["src/**/*.vhd", "tb/*.vhd"]
-//! options = { defines = { DEBUG = false }, keywords = "1364-2005", psl-comments = false }
+//! files = ["src/**/*.vhd", "tb/*.vhd", { path = "ip/*.vhd", vhdl-standard = "2008" }]
+//!
+//! [libraries.my_lib.options]
+//! defines = { DEBUG = false }
+//! keywords = "1364-2005"
+//! psl-comments = false
+//! vhdl-defines = { DEBUG_LEVEL = false }
+//! vhdl-standard = "2008"
 //!
 //! # The riSim toolchain that the launcher runs for the workspace; ignored here.
 //! [toolchain]
@@ -75,9 +82,9 @@
 //! simulation reports ([`SimOptions::ieee_asserts`]), and is no run option either, since every
 //! simulation sets the run option of that name.
 //!
-//! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, `encoding`, and
-//! `psl-comments` can be set in `[libraries.NAME.options]` too, where they go over the project's
-//! ([`Options::for_library`]):
+//! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, `encoding`,
+//! `psl-comments`, `vhdl-standard`, and `vhdl-defines` can be set in `[libraries.NAME.options]`
+//! too, where they go over the project's ([`Options::for_library`]):
 //! - `include-dirs` is a list of directories relative to the workspace root;
 //! - `defines` is a table of macros by name, optionally with formal arguments (`"MAX(a,b)"`),
 //!   whose values are their texts, or `true` for an empty one; `false` in a library removes the
@@ -90,7 +97,19 @@
 //!   starts with the word `psl` contributes the rest of its line as source
 //!   ([`Options::psl_comments`]); `false` in a library turns the project's off; verification
 //!   units in such comments don't add their files to the compile set, since
-//!   [`crate::vhdl_parser`] doesn't read comments.
+//!   [`crate::vhdl_parser`] doesn't read comments;
+//! - `vhdl-standard`, `"2008"` or `"2019"`, is the standard of the VHDL files
+//!   ([`ProjectSpec::vhdl_standard`], [`LibrarySpec::Sources`]); a value that
+//!   [`simulator::check_standard`] rejects is an error, so VHDL-2019 is only available in builds
+//!   with debug assertions, until riSim's support is complete;
+//! - `vhdl-defines` is a table of the identifiers that the conditional analysis of the VHDL files
+//!   compares, whose values are strings ([`Options::vhdl_defines`], [`crate::vhdl_conditional`]);
+//!   `false` in a library removes the project's identifier, and is an error in `[options]`; names
+//!   ignore case, and the standard identifiers, such as `TOOL_NAME`, can't be defined.
+//!
+//! An element of `files` is a glob or a table `{ path = "…", vhdl-standard = "…" }`, whose standard
+//! goes over the library's for the VHDL files that match, also for those that another glob of the
+//! list collects ([`FilePattern::vhdl_standard`]).
 //!
 //! `sv-libraries`, a list of the project's libraries, is library level only, and the other keys
 //! of `[options]` are project level only.
@@ -132,6 +151,7 @@ use crate::diagnostics::LineIndex;
 use crate::diagnostics::Severity;
 use crate::library_name;
 use crate::project::LibraryNames;
+use crate::simulator;
 use crate::simulator::CheckRunOptions;
 use crate::simulator::RunOptions;
 use crate::spec::CompilationUnit;
@@ -149,6 +169,8 @@ use crate::spec::ProjectSpec;
 use crate::spec::SV_DIRECTIVES;
 use crate::spec::SimOptions;
 use crate::spec::TimeScale;
+use crate::vhdl_conditional;
+use crate::vhdl_standard::VhdlStandard;
 
 /// The result of reading a configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,7 +312,7 @@ const VUNITS: &str = "vunits";
 const SV_EVALUATION_LIMIT_NAMES: [&str; 4] = ["statements", "calls", "elements", "iterations"];
 
 /// The keys of `[options]` that a library can set too.
-const SHARED_KEYS: [&str; 7] = [
+const SHARED_KEYS: [&str; 9] = [
     "include-dirs",
     "defines",
     "compilation-unit",
@@ -298,7 +320,15 @@ const SHARED_KEYS: [&str; 7] = [
     "default-timescale",
     "encoding",
     "psl-comments",
+    VHDL_STANDARD,
+    VHDL_DEFINES,
 ];
+
+/// The standard of the VHDL files, `"2008"` or `"2019"`, also a key of the tables in `files`.
+const VHDL_STANDARD: &str = "vhdl-standard";
+
+/// The identifiers of the conditional analysis of the VHDL files, a table of strings.
+const VHDL_DEFINES: &str = "vhdl-defines";
 
 /// The key of `[libraries.NAME.options]` that is library level only.
 const SV_LIBRARIES: &str = "sv-libraries";
@@ -399,13 +429,25 @@ impl RunValue {
 
 #[derive(Deserialize)]
 struct RawLibrary {
-    files: Vec<Spanned<String>>,
+    /// Globs, or tables with a glob and the standard of its files.
+    files: Vec<Spanned<toml::Value>>,
     /// `[libraries.NAME.options]`.
     options: Option<Spanned<toml::Value>>,
 }
 
 /// A library of `sv-libraries`, with the span of its name.
 type ListedLibrary = (String, Option<ops::Range<usize>>);
+
+/// What the options table of a library sets.
+#[derive(Default)]
+struct LibraryOptions {
+    /// The options of analysis, without `sv-libraries`.
+    options: Options,
+    /// `vhdl-standard`.
+    vhdl_standard: Option<VhdlStandard>,
+    /// `sv-libraries`, unchecked.
+    sv_libraries: Option<Vec<ListedLibrary>>,
+}
 
 /// A step in the path of an ignored key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,31 +564,24 @@ impl Parser<'_> {
             let files = library
                 .files
                 .into_iter()
-                .map(|pattern| {
-                    let range = self.lines.range(pattern.span());
-                    FilePattern {
-                        pattern: pattern.into_inner(),
-                        location: Some(PatternLocation {
-                            file: self.path.to_owned(),
-                            range,
-                        }),
-                    }
-                })
+                .enumerate()
+                .filter_map(|(index, entry)| self.file_pattern(&name, index, entry, table))
                 .collect();
-            let options = match library.options {
-                Some(options) => {
-                    let (options, listed) = self.library_options(&name, options, table);
-                    if let Some(listed) = listed {
-                        sv_libraries.push((spec.libraries.len(), listed));
-                    }
-                    options
-                },
-                None => Options::default(),
-            };
+            let LibraryOptions {
+                options,
+                vhdl_standard,
+                sv_libraries: listed,
+            } = library
+                .options
+                .map(|options| self.library_options(&name, options, table))
+                .unwrap_or_default();
+            if let Some(listed) = listed {
+                sv_libraries.push((spec.libraries.len(), listed));
+            }
             spec.libraries.push(LibrarySpec::Sources {
                 name,
                 files,
-                vhdl_standard: None,
+                vhdl_standard,
                 options,
             });
         }
@@ -562,7 +597,13 @@ impl Parser<'_> {
         let mut run_options = RunOptions::new();
         let mut ieee_asserts = None;
         if let Some(options) = raw.options {
-            spec.options = self.options(options, table, &mut run_options, &mut ieee_asserts);
+            spec.options = self.options(
+                options,
+                table,
+                &mut run_options,
+                &mut ieee_asserts,
+                &mut spec.vhdl_standard,
+            );
         }
         if raw.run.is_some() {
             self.diagnostic(
@@ -581,14 +622,97 @@ impl Parser<'_> {
         spec
     }
 
+    /// Reads the element `index` of `files` of the library `library`, a glob, or a table with a
+    /// glob and the standard of its files; reports an invalid one and returns `None`.
+    ///
+    /// An invalid standard is an error too, but the glob still counts.
+    fn file_pattern(
+        &mut self,
+        library: &str,
+        index: usize,
+        entry: Spanned<toml::Value>,
+        table: &DeTable<'_>,
+    ) -> Option<FilePattern> {
+        const PATH: &str = "path";
+        let what = format!("an element of 'files' in [libraries.{library}]");
+        let mut base = key_path(&["libraries", library, "files"], &[]);
+        base.push(PathSegment::Index(index));
+        let path = |key: &str| {
+            let mut path = base.clone();
+            path.push(PathSegment::Key(key.to_owned()));
+            path
+        };
+        let span = entry.span();
+        let mut vhdl_standard = None;
+        let (pattern, span) = match entry.into_inner() {
+            toml::Value::String(pattern) => (pattern, span),
+            toml::Value::Table(mut keys) => {
+                let pattern = keys.remove(PATH);
+                for (key, value) in in_file_order(table, keys, path) {
+                    if key == VHDL_STANDARD {
+                        let what = format!("'{key}' of {what}");
+                        let value_span = value_span(table, &path(&key));
+                        vhdl_standard = self.vhdl_standard_option(&value, &what, value_span);
+                    } else {
+                        self.diagnostic(
+                            Severity::Warning,
+                            format!(
+                                "unknown key 'libraries.{library}.files.{index}.{key}' is ignored"
+                            ),
+                            key_span(table, &path(&key)),
+                        );
+                    }
+                }
+                let pattern_span = value_span(table, &path(PATH));
+                match pattern {
+                    Some(toml::Value::String(pattern)) => (pattern, pattern_span.unwrap_or(span)),
+                    Some(other) => {
+                        let message = format!("'{PATH}' of {what} is a string, not {other}");
+                        self.diagnostic(Severity::Error, message, pattern_span);
+                        return None;
+                    },
+                    None => {
+                        let message = format!(
+                            "{what} has no '{PATH}'; write {{ {PATH} = \"src/*.vhd\", … }}"
+                        );
+                        self.diagnostic(Severity::Error, message, Some(span));
+                        return None;
+                    },
+                }
+            },
+            other => {
+                // The table form only serves `vhdl-standard`.
+                let table_form = if simulator::vhdl_2019_available() {
+                    format!(", or a table with a '{PATH}'")
+                } else {
+                    String::new()
+                };
+                let message =
+                    format!("{what} is a pattern, such as \"src/*.vhd\"{table_form}, not {other}");
+                self.diagnostic(Severity::Error, message, Some(span));
+                return None;
+            },
+        };
+        Some(FilePattern {
+            pattern,
+            vhdl_standard,
+            location: Some(PatternLocation {
+                file: self.path.to_owned(),
+                range: self.lines.range(span),
+            }),
+        })
+    }
+
     /// Reads `[options]` from `value`: its analysis options, its run options into `run_options`,
-    /// those that the check accepts, and `ieee-asserts` into `ieee_asserts`.
+    /// those that the check accepts, `ieee-asserts` into `ieee_asserts`, and `vhdl-standard` into
+    /// `vhdl_standard`.
     fn options(
         &mut self,
         value: Spanned<toml::Value>,
         table: &DeTable<'_>,
         run_options: &mut RunOptions,
         ieee_asserts: &mut Option<IeeeAsserts>,
+        vhdl_standard: &mut VhdlStandard,
     ) -> Options {
         let mut options = Options::default();
         let span = value.span();
@@ -687,6 +811,12 @@ impl Parser<'_> {
                         value_span,
                     ),
                 },
+                VHDL_STANDARD => {
+                    let what = format!("'{key}' in [options]");
+                    if let Some(standard) = self.vhdl_standard_option(&entry, &what, value_span) {
+                        *vhdl_standard = standard;
+                    }
+                },
                 _ if SHARED_KEYS.contains(&key.as_str()) => {
                     self.shared_option(&key, entry, &["options"], table, &mut options);
                 },
@@ -753,6 +883,35 @@ impl Parser<'_> {
             self.diagnostic(Severity::Error, message, span);
         }
         mode
+    }
+
+    /// Returns the standard that `entry`, the value of `what`, a key `vhdl-standard`, at `span`
+    /// names, or reports it if it is none that riSim supports.
+    fn vhdl_standard_option(
+        &mut self,
+        entry: &toml::Value,
+        what: &str,
+        span: Option<ops::Range<usize>>,
+    ) -> Option<VhdlStandard> {
+        let standard = match entry.as_str() {
+            Some("2008") => Some(VhdlStandard::Vhdl2008),
+            Some("2019") => Some(VhdlStandard::Vhdl2019),
+            _ => None,
+        };
+        let message = match standard.map(simulator::check_standard) {
+            Some(Ok(())) => return standard,
+            Some(Err(error)) => format!("{what}: {error}"),
+            None => {
+                let expected = if simulator::vhdl_2019_available() {
+                    "\"2008\" or \"2019\""
+                } else {
+                    "\"2008\""
+                };
+                format!("{what} is {expected}, not {entry}")
+            },
+        };
+        self.diagnostic(Severity::Error, message, span);
+        None
     }
 
     /// Returns the value `entry` of `max-nesting-depth` in `[options]` at `span` if it is an
@@ -1005,9 +1164,8 @@ impl Parser<'_> {
         library: &str,
         value: Spanned<toml::Value>,
         table: &DeTable<'_>,
-    ) -> (Options, Option<Vec<ListedLibrary>>) {
-        let mut options = Options::default();
-        let mut listed = None;
+    ) -> LibraryOptions {
+        let mut result = LibraryOptions::default();
         let base = ["libraries", library, "options"];
         let path = |key: &str| key_path(&base, &[key]);
         let span = value.span();
@@ -1017,7 +1175,7 @@ impl Parser<'_> {
                 format!("`options` of library '{library}' is a table, such as options = {{}}"),
                 Some(span),
             );
-            return (options, listed);
+            return result;
         };
         let is_vunit_lib = library.eq_ignore_ascii_case(builtins::VUNIT_LIB);
         for (key, entry) in in_file_order(table, keys, path) {
@@ -1038,26 +1196,29 @@ impl Parser<'_> {
                     key_span,
                 );
             } else if key == SV_LIBRARIES {
-                listed = self.library_list(library, entry, table);
+                result.sv_libraries = self.library_list(library, entry, table);
+            } else if key == VHDL_STANDARD {
+                let what = format!("'{key}' in {}", table_name(&base));
+                let value_span = value_span(table, &path(&key));
+                result.vhdl_standard = self.vhdl_standard_option(&entry, &what, value_span);
             } else if SHARED_KEYS.contains(&key.as_str()) {
-                self.shared_option(&key, entry, &base, table, &mut options);
+                self.shared_option(&key, entry, &base, table, &mut result.options);
             } else {
                 let message = format!(
                     "unknown option '{key}' in [libraries.{library}.options]; expected one of: {}",
-                    SHARED_KEYS
-                        .iter()
-                        .chain([&SV_LIBRARIES])
-                        .copied()
+                    shared_keys()
+                        .chain([SV_LIBRARIES])
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
                 self.diagnostic(Severity::Error, message, key_span);
             }
         }
-        (options, listed)
+        result
     }
 
-    /// Reads the key `key` of [`SHARED_KEYS`] with the value `entry` of the options table at
+    /// Reads the key `key` of [`SHARED_KEYS`], except `vhdl-standard`, which is no field of
+    /// [`Options`], with the value `entry` of the options table at
     /// the key path `base` into `options`; an invalid value is an error and isn't applied.
     fn shared_option(
         &mut self,
@@ -1160,6 +1321,17 @@ impl Parser<'_> {
                     self.diagnostic(Severity::Error, message, value_span);
                 }
             },
+            VHDL_DEFINES => {
+                let toml::Value::Table(defines) = entry else {
+                    let message = format!(
+                        "{what} is a table of identifiers with strings, such as {{ BOARD = \
+                         \"arty\" }}, not {entry}"
+                    );
+                    self.diagnostic(Severity::Error, message, value_span);
+                    return;
+                };
+                self.vhdl_defines(defines, base, table, options);
+            },
             _ => unreachable!("'{key}' isn't a shared option"),
         }
     }
@@ -1226,6 +1398,73 @@ impl Parser<'_> {
                 },
             };
             options.defines.insert(name, define);
+        }
+    }
+
+    /// Reads the conditional analysis identifiers `vhdl-defines` of the options table at the key
+    /// path `base` into `options`.
+    ///
+    /// `false` removes the project's identifier of the name from a library, and is an error in
+    /// `[options]`.
+    fn vhdl_defines(
+        &mut self,
+        defines: toml::Table,
+        base: &[&str],
+        table: &DeTable<'_>,
+        options: &mut Options,
+    ) {
+        let in_project = base == ["options"];
+        let what = format!("'{VHDL_DEFINES}' in {}", table_name(base));
+        let path = |name: &str| key_path(base, &[VHDL_DEFINES, name]);
+        for (name, value) in in_file_order(table, defines, path) {
+            let key_span = key_span(table, &path(&name));
+            let value_span = value_span(table, &path(&name));
+            if let Err(error) = vhdl_conditional::check_define_name(&name) {
+                let message = format!("identifier '{name}' in {what}: {error}");
+                self.diagnostic(Severity::Error, message, key_span);
+                continue;
+            }
+            if options.vhdl_defines.contains_key(&name.to_lowercase()) {
+                let message = format!(
+                    "identifier '{name}' is defined twice in {what}, where case doesn't matter"
+                );
+                self.diagnostic(Severity::Error, message, key_span);
+                continue;
+            }
+            let value = match value {
+                toml::Value::String(value) => match vhdl_conditional::check_define(&name, &value) {
+                    Ok(()) => Some(value),
+                    Err(error) => {
+                        let message = format!("identifier '{name}' in {what}: {error}");
+                        self.diagnostic(Severity::Error, message, value_span);
+                        continue;
+                    },
+                },
+                toml::Value::Boolean(false) if !in_project => None,
+                toml::Value::Boolean(false) => {
+                    let message = format!(
+                        "identifier '{name}' in {what} is false, which only a library's \
+                         '{VHDL_DEFINES}' can be, to remove an identifier of [options]; leave it \
+                         out instead"
+                    );
+                    self.diagnostic(Severity::Error, message, value_span);
+                    continue;
+                },
+                other => {
+                    let hint = match other {
+                        toml::Value::Integer(_) | toml::Value::Boolean(_) => {
+                            format!("; write {name} = \"{other}\"")
+                        },
+                        _ => String::new(),
+                    };
+                    let message = format!(
+                        "the value of identifier '{name}' in {what} is a string, not {other}{hint}"
+                    );
+                    self.diagnostic(Severity::Error, message, value_span);
+                    continue;
+                },
+            };
+            options.vhdl_defines.insert(name.to_lowercase(), value);
         }
     }
 
@@ -1383,14 +1622,21 @@ fn nested_leaves<'value>(
     }
 }
 
+/// Returns the [`SHARED_KEYS`] for messages, without `vhdl-standard` where it has only one value.
+fn shared_keys() -> impl Iterator<Item = &'static str> {
+    SHARED_KEYS
+        .into_iter()
+        .filter(|&key| key != VHDL_STANDARD || simulator::vhdl_2019_available())
+}
+
 /// Returns the message of the unknown key `key` of `[options]`.
 fn unknown_project_option(key: &str) -> String {
     let mut message = format!(
         "unknown option '{key}' in [options]; expected one of: {}",
         PROJECT_KEYS
             .iter()
-            .chain(&SHARED_KEYS)
             .copied()
+            .chain(shared_keys())
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -1558,6 +1804,20 @@ mod tests {
 
     const PATH: &str = "/proj/risim-config.toml";
 
+    /// The part of a list of keys that names `vhdl-standard`: nothing in builds without VHDL-2019.
+    #[cfg(debug_assertions)]
+    macro_rules! vhdl_standard_key {
+        () => {
+            "vhdl-standard, "
+        };
+    }
+    #[cfg(not(debug_assertions))]
+    macro_rules! vhdl_standard_key {
+        () => {
+            ""
+        };
+    }
+
     fn parse_str(content: &str) -> Config {
         parse(Utf8Path::new(PATH), content, None)
     }
@@ -1724,24 +1984,32 @@ files = []
             [
                 (
                     Severity::Error,
-                    "unknown option 'colour' in [options]; expected one of: relaxed, \
+                    concat!(
+                        "unknown option 'colour' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding, psl-comments",
+                     compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
+                        vhdl_standard_key!(),
+                        "vhdl-defines"
+                    ),
                     Some(Position::new(2, 1))
                 ),
                 (
                     Severity::Error,
-                    "unknown option 'top' in [options]; expected one of: relaxed, \
+                    concat!(
+                        "unknown option 'top' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding, psl-comments",
+                     compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
+                        vhdl_standard_key!(),
+                        "vhdl-defines"
+                    ),
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -1835,14 +2103,18 @@ files = []
             messages(&after_header),
             [(
                 Severity::Error,
-                "unknown option 'libraries' in [options]; expected one of: relaxed, \
+                concat!(
+                    "unknown option 'libraries' in [options]; expected one of: relaxed, \
                  max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
                  snapshot-memory, unbuffered-reads, skipped-constructs, program-finish, \
                  sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
                  max-stack-size, max-call-depth, max-solver-steps, wave, wave-signals, wave-depth, \
                  ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
-                 default-timescale, encoding, psl-comments; keys after the [options] header belong to it, so put them above the \
-                 header, or write options = { … }",
+                 default-timescale, encoding, psl-comments, ",
+                    vhdl_standard_key!(),
+                    "vhdl-defines; keys after the [options] header belong to it, so put them \
+                     above the header, or write options = { … }"
+                ),
                 Some(Position::new(3, 1))
             )]
         );
@@ -1912,9 +2184,13 @@ options = 1
                 ),
                 (
                     Severity::Error,
-                    "unknown option 'include' in [libraries.lib.options]; expected one of: \
-                     include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                     encoding, psl-comments, sv-libraries",
+                    concat!(
+                        "unknown option 'include' in [libraries.lib.options]; expected one of: \
+                         include-dirs, defines, compilation-unit, keywords, default-timescale, \
+                         encoding, psl-comments, ",
+                        vhdl_standard_key!(),
+                        "vhdl-defines, sv-libraries"
+                    ),
                     Some(Position::new(8, 1))
                 ),
                 (
@@ -1990,6 +2266,7 @@ sv-libraries = ["A", "vunit_lib"]
                 relaxed: false,
                 max_nesting_depth: None,
                 psl_comments: None,
+                vhdl_defines: BTreeMap::new(),
                 include_dirs: Some(vec![
                     IncludeDir {
                         path: "inc".into(),
@@ -2026,6 +2303,7 @@ sv-libraries = ["A", "vunit_lib"]
                 relaxed: false,
                 max_nesting_depth: None,
                 psl_comments: None,
+                vhdl_defines: BTreeMap::new(),
                 include_dirs: Some(Vec::new()),
                 defines: BTreeMap::from([
                     ("WIDTH".to_owned(), Define::text("16")),
@@ -2047,6 +2325,273 @@ sv-libraries = ["A", "vunit_lib"]
         );
         // `vunit_lib` is known, also when the configuration doesn't name it.
         assert!(!library_names(&spec).contains(&"vunit_lib"));
+    }
+
+    /// `vhdl-defines` is valid in both tables, ignores the case of names, and `false` removes a
+    /// name from a library.
+    #[test]
+    fn vhdl_defines_are_valid_in_both_tables() {
+        let config = parse_str(
+            r#"
+[options]
+vhdl-defines = { Board = "arty", DEBUG = "", "\u00c4" = "x" }
+[libraries.a]
+files = []
+[libraries.b]
+files = []
+options = { vhdl-defines = { BOARD = "a=\"b\"", debug = false } }
+[libraries.vunit_lib]
+files = []
+options.vhdl-defines.X = "1"
+"#,
+        );
+        assert_eq!(
+            messages(&config),
+            [(
+                Severity::Error,
+                "'vhdl-defines' can't be set for library 'vunit_lib', whose files take the options \
+                 of VUnit's builtin library",
+                Some(Position::new(11, 9))
+            )]
+        );
+        let spec = config.spec.unwrap();
+        let defines = |options: &Options| -> Vec<(String, Option<String>)> {
+            options.vhdl_defines.clone().into_iter().collect()
+        };
+        let define = |name: &str, value: Option<&str>| (name.to_owned(), value.map(str::to_owned));
+        assert_eq!(
+            defines(&spec.options),
+            [
+                define("board", Some("arty")),
+                define("debug", Some("")),
+                define("\u{e4}", Some("x")),
+            ]
+        );
+        assert_eq!(defines(own_options(&spec, "a")), []);
+        assert_eq!(
+            defines(own_options(&spec, "b")),
+            [define("board", Some("a=\"b\"")), define("debug", None)]
+        );
+    }
+
+    #[test]
+    fn invalid_vhdl_defines() {
+        let config = parse_str(
+            r#"
+[options.vhdl-defines]
+1a = "x"
+entity = "x"
+tool_name = "x"
+WIDTH = 8
+GONE = false
+EURO = "\u20ac"
+A = "1"
+a = "2"
+[libraries.lib]
+files = []
+options = { vhdl-defines = "A=1" }
+"#,
+        );
+        assert_eq!(
+            messages(&config),
+            [
+                (
+                    Severity::Error,
+                    "'vhdl-defines' in [libraries.lib.options] is a table of identifiers with \
+                     strings, such as { BOARD = \"arty\" }, not \"A=1\"",
+                    Some(Position::new(13, 28))
+                ),
+                (
+                    Severity::Error,
+                    "identifier '1a' in 'vhdl-defines' in [options]: the name must be a VHDL \
+                     identifier and no reserved word",
+                    Some(Position::new(3, 1))
+                ),
+                (
+                    Severity::Error,
+                    "identifier 'entity' in 'vhdl-defines' in [options]: the name must be a VHDL \
+                     identifier and no reserved word",
+                    Some(Position::new(4, 1))
+                ),
+                (
+                    Severity::Error,
+                    "identifier 'tool_name' in 'vhdl-defines' in [options]: a standard identifier \
+                     can't be redefined",
+                    Some(Position::new(5, 1))
+                ),
+                (
+                    Severity::Error,
+                    "the value of identifier 'WIDTH' in 'vhdl-defines' in [options] is a string, \
+                     not 8; write WIDTH = \"8\"",
+                    Some(Position::new(6, 9))
+                ),
+                (
+                    Severity::Error,
+                    "identifier 'GONE' in 'vhdl-defines' in [options] is false, which only a \
+                     library's 'vhdl-defines' can be, to remove an identifier of [options]; leave \
+                     it out instead",
+                    Some(Position::new(7, 8))
+                ),
+                (
+                    Severity::Error,
+                    "identifier 'EURO' in 'vhdl-defines' in [options]: the value may only have \
+                     Latin-1 characters",
+                    Some(Position::new(8, 8))
+                ),
+                (
+                    Severity::Error,
+                    "identifier 'a' is defined twice in 'vhdl-defines' in [options], where case \
+                     doesn't matter",
+                    Some(Position::new(10, 1))
+                ),
+            ]
+        );
+    }
+
+    /// The standard at each level: the project, a library, and a pattern in both table forms.
+    #[test]
+    fn vhdl_standard_at_each_level() {
+        let new_name = if cfg!(debug_assertions) {
+            "2019"
+        } else {
+            "2008"
+        };
+        let content = r#"
+[options]
+vhdl-standard = "NEW"
+[libraries.a]
+files = ["a.vhd", { path = "b.vhd", vhdl-standard = "2008" }, { path = "c.vhd" }]
+[libraries.b]
+options = { vhdl-standard = "2008" }
+[[libraries.b.files]]
+path = "d.vhd"
+vhdl-standard = "NEW"
+"#
+        .replace("NEW", new_name);
+        let config = parse_str(&content);
+        assert_eq!(messages(&config), []);
+        let spec = config.spec.unwrap();
+        let new = if cfg!(debug_assertions) {
+            VhdlStandard::Vhdl2019
+        } else {
+            VhdlStandard::Vhdl2008
+        };
+        let old = VhdlStandard::Vhdl2008;
+        assert_eq!(spec.vhdl_standard, new);
+        let libraries: Vec<_> = spec
+            .libraries
+            .iter()
+            .map(|library| match library {
+                LibrarySpec::Sources {
+                    files,
+                    vhdl_standard,
+                    ..
+                } => {
+                    let files: Vec<_> = files
+                        .iter()
+                        .map(|file| {
+                            let start = file.location.as_ref().unwrap().range.start;
+                            (file.pattern.as_str(), file.vhdl_standard, start)
+                        })
+                        .collect();
+                    (*vhdl_standard, files)
+                },
+                LibrarySpec::External { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            libraries,
+            [
+                (
+                    None,
+                    vec![
+                        ("a.vhd", None, Position::new(5, 10)),
+                        ("b.vhd", Some(old), Position::new(5, 28)),
+                        ("c.vhd", None, Position::new(5, 72)),
+                    ]
+                ),
+                (Some(old), vec![("d.vhd", Some(new), Position::new(9, 8))]),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_vhdl_standards_and_files() {
+        let config = parse_str(
+            r#"
+[options]
+vhdl-standard = "93"
+[libraries.lib]
+files = [
+  { path = "a.vhd", vhdl-standard = 2008, colour = 1 },
+  { vhdl-standard = "2008" },
+  { path = 1 },
+  5,
+  "b.vhd",
+]
+options = { vhdl-standard = "2008a" }
+"#,
+        );
+        let (expected, table_form) = if cfg!(debug_assertions) {
+            ("\"2008\" or \"2019\"", ", or a table with a 'path'")
+        } else {
+            ("\"2008\"", "")
+        };
+        let element = "an element of 'files' in [libraries.lib]";
+        let actual = messages(&config);
+        let texts: Vec<_> = actual
+            .iter()
+            .map(|&(severity, message, start)| (severity, message.to_owned(), start.unwrap().line))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                (
+                    Severity::Error,
+                    format!("'vhdl-standard' of {element} is {expected}, not 2008"),
+                    6
+                ),
+                (
+                    Severity::Warning,
+                    "unknown key 'libraries.lib.files.0.colour' is ignored".to_owned(),
+                    6
+                ),
+                (
+                    Severity::Error,
+                    format!("{element} has no 'path'; write {{ path = \"src/*.vhd\", … }}"),
+                    7
+                ),
+                (
+                    Severity::Error,
+                    format!("'path' of {element} is a string, not 1"),
+                    8
+                ),
+                (
+                    Severity::Error,
+                    format!("{element} is a pattern, such as \"src/*.vhd\"{table_form}, not 5"),
+                    9
+                ),
+                (
+                    Severity::Error,
+                    format!(
+                        "'vhdl-standard' in [libraries.lib.options] is {expected}, not \"2008a\""
+                    ),
+                    12
+                ),
+                (
+                    Severity::Error,
+                    format!("'vhdl-standard' in [options] is {expected}, not \"93\""),
+                    3
+                ),
+            ]
+        );
+        // the valid patterns stay
+        let spec = config.spec.unwrap();
+        let LibrarySpec::Sources { files, .. } = &spec.libraries[0] else {
+            unreachable!();
+        };
+        let patterns: Vec<&str> = files.iter().map(|file| file.pattern.as_str()).collect();
+        assert_eq!(patterns, ["a.vhd", "b.vhd"]);
     }
 
     #[test]
@@ -3500,13 +4045,17 @@ loops = "on"
             [
                 (
                     Severity::Error,
-                    "unknown option 'finish-after' in [options]; expected one of: relaxed, \
+                    concat!(
+                        "unknown option 'finish-after' in [options]; expected one of: relaxed, \
                      max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding, psl-comments",
+                     compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
+                        vhdl_standard_key!(),
+                        "vhdl-defines"
+                    ),
                     Some(Position::new(3, 1))
                 ),
                 (

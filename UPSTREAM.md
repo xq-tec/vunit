@@ -59,6 +59,7 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
 | `spec`             | `ui/__init__.py`, `ui/library.py`, `ui/testbench.py` (setters only) | Programmatic `ProjectSpec` (libraries, options, configurations, features)                      |
 | `sources`          | `ui/common.py` (globs), `ostools.py` (file reading), `cached.py`    | Glob expansion, file kinds, content hashing, parse cache, SystemVerilog scan cache             |
 | `vhdl_parser`      | `vhdl_parser.py`                                                    | Regex-based design-unit/reference/generic extraction                                           |
+| `vhdl_conditional` | — (new)                                                             | Conditional analysis: blanks out directives and excluded text before the parser                |
 | `vhdl_standard`    | `vhdl_standard.py`                                                  | `VhdlStandard` and file-name tags (`2008p`, `93m`, …)                                          |
 | `project`          | `project.py`, `library.py`, `source_file.py`, `design_unit.py`      | Libraries, source files, design units, dependency extraction                                   |
 | `dependency_graph` | `dependency_graph.py`                                               | Graph, toposort, dependents/dependencies, cycle reporting                                      |
@@ -92,16 +93,18 @@ Rust modules are added as the frontend is implemented. Paths are relative to the
   The compile set includes the files of the verification units bound to its design units (unless every run sets `no-vunits`), of those that the run option `vunits` names, and of the default `vmode` of its libraries, although nothing depends on them; a verification unit depends on its binding's entity and architectures, the units it inherits, and its library's default `vmode`.
 - Recompilation uses compile keys instead of timestamps. Independent libraries compile in parallel and continue after unrelated failures.
 - Duplicate tests, invalid attributes, and testbenches with no or several architectures disable only the affected testbench instead of aborting. Configuration errors (duplicate or empty names, invalid attributes) skip only that configuration.
-- riSim analyses with its CLI (`risim analyze`) and simulates with its runner (`risim-runner run`); of VHDL, it supports VHDL-2008 only.
+- riSim analyses with its CLI (`risim analyze`) and simulates with its runner (`risim-runner run`); of VHDL, it supports VHDL-2008, and in builds with debug assertions VHDL-2019.
   The runner takes the options of a simulation as one JSON object; instead of the simulator flags of VUnit (`ghdl.elab_flags`, `ghdl.sim_flags`), a configuration sets run options, keys of that object (`SimOptions::run_options`), over those of the project by the layer rule of riSim's `risim-run-options`; `[options]` of `risim-config.toml` sets `relaxed`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `program-finish`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets `timeout`, `max-time`, and `max-deltas`, `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the wave keys `wave`, `wave-signals`, and `wave-depth`; a run with `wave` writes `wave.<format>` into its output directory, which its result names.
   Run options can't set the keys that every simulation sets (`SIMULATION_KEYS`), among them `paused`, which GUI mode sets; with GUI mode, they must not set `pause-after` or `websocket: disable` either, which the runner rejects.
   Among those keys is `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the random generators of processes and objects, and which riSim derives from the run's seed as `get_seed(runner_cfg, "$random")` does (the low 32 bits).
   The consecutive files of one library that need compiling are analysed by one process.
+- The directives of the conditional analysis (`` `if BOARD = "arty" then ``) decide which design units and tests a file has; upstream finds those of every branch.
+- The standard of a file can come from its pattern in `files`, and files of both standards in a library compile in one call.
 - Testcase patterns are case-insensitive on all platforms (Python's `fnmatch` is case-insensitive only on Windows).
 - Compile and simulation processes run with the workspace root as working directory.
 - Files that are independent of each other compile in the order they were added. VUnit sorts them by path. Both orders respect the dependencies.
 - An ambiguous direct entity instantiation is an error for the instantiating file instead of aborting. Dependency cycles are reported only when they involve files that a testbench needs.
-- Standards other than VHDL-2008 are checked among the VHDL files to compile, not among all files of the project.
+- Unsupported standards are checked among the VHDL files to compile, not among all files of the project.
 - Compiler warnings and notes in the files of VUnit and OSVVM themselves are dropped; errors are kept.
 - A compile that fails without a parsable error message gets an error diagnostic with the compiler output, even if it printed parsable warnings.
 - Library directories are `risim-out/libraries/<lowercase library name>`, each with the archive `<lowercase library name>.hlib`.

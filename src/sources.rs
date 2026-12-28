@@ -10,8 +10,10 @@
 //! - [`collect`] expands the file patterns of a [`ProjectSpec`], sorts the files by their
 //!   extension ([`FileKind`]), and adds the builtin libraries.
 //! - [`SourceCache`] reads, hashes and parses VHDL files, reusing earlier results while a file's
-//!   modification time and size, or its contents, stay the same; its [`SvScanCache`] scans
-//!   SystemVerilog and Verilog files with the `verilog_parser`, with their libraries' options.
+//!   modification time and size, or its contents, stay the same; a file with directives of the
+//!   conditional analysis is parsed for each of its [`ConditionalSettings`], without the text that
+//!   they exclude. Its [`SvScanCache`] scans SystemVerilog and Verilog files with the
+//!   `verilog_parser`, with their libraries' options.
 //! - [`build_project`] combines both into a [`Project`].
 //!
 //! AI NOTICE: Generated, minimally reviewed.
@@ -51,6 +53,9 @@ use crate::store;
 use crate::store::FileTime;
 use crate::verilog_parser::Defines;
 use crate::verilog_parser::KeywordSet;
+use crate::vhdl_conditional;
+use crate::vhdl_conditional::ConditionalSettings;
+use crate::vhdl_conditional::ToolIdentifiers;
 use crate::vhdl_parser::PARSER_VERSION;
 use crate::vhdl_parser::ParseError;
 use crate::vhdl_parser::VhdlDesignFile;
@@ -186,6 +191,8 @@ pub struct CollectedFile {
     pub path: Utf8PathBuf,
     /// The kind, a VHDL, SystemVerilog, or Verilog source.
     pub kind: FileKind,
+    /// The standard of a VHDL file if its pattern names one, else `None` for the library's.
+    pub vhdl_standard: Option<VhdlStandard>,
 }
 
 /// A library with its expanded source files.
@@ -193,7 +200,7 @@ pub struct CollectedFile {
 pub struct CollectedLibrary {
     /// The library name.
     pub name: String,
-    /// The standard of the library's VHDL files.
+    /// The standard of the library's VHDL files that don't have their own.
     pub vhdl_standard: VhdlStandard,
     /// For a precompiled library, its directory.
     pub external_path: Option<Utf8PathBuf>,
@@ -324,7 +331,11 @@ pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> 
             .filter_map(|file| {
                 let path = builtins_dir.join(file.rel_path);
                 let kind = FileKind::from_path(&path)?;
-                Some(CollectedFile { path, kind })
+                Some(CollectedFile {
+                    path,
+                    kind,
+                    vhdl_standard: None,
+                })
             })
             .collect();
         if library.name == builtins::VUNIT_LIB {
@@ -344,6 +355,10 @@ pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> 
 
 /// Expands the patterns `files` of a library, and returns its source files without duplicates.
 ///
+/// A file's place in the order comes from the first pattern that matches it, and its standard from
+/// any pattern with one; two patterns that give a file different standards are an error, and the
+/// first one counts.
+///
 /// Include files are left out silently; skipped files and files of unknown extensions get a
 /// warning in the project diagnostics of `collected`, and problems with patterns go to its
 /// configuration diagnostics.
@@ -353,15 +368,40 @@ fn collect_files(
     excluded: &Utf8Path,
     collected: &mut Collected,
 ) -> Vec<CollectedFile> {
-    let mut library_files = Vec::new();
-    let mut seen = FxHashSet::default();
+    let mut library_files: Vec<CollectedFile> = Vec::new();
+    // The index of each file in `library_files`, and the pattern that its standard comes from.
+    let mut indices: FxHashMap<Utf8PathBuf, usize> = FxHashMap::default();
+    let mut standards: FxHashMap<usize, &FilePattern> = FxHashMap::default();
     for pattern in files {
+        // One error per pair of patterns, which can share many files.
+        let mut contradicted: Vec<&str> = Vec::new();
         let paths = expand_pattern(root, pattern, excluded, &mut collected.config_diagnostics);
         for path in paths {
             match FileKind::from_path(&path) {
                 Some(kind @ (FileKind::Vhdl | FileKind::SystemVerilog | FileKind::Verilog)) => {
-                    if seen.insert(path.clone()) {
-                        library_files.push(CollectedFile { path, kind });
+                    let index = *indices.entry(path.clone()).or_insert_with(|| {
+                        library_files.push(CollectedFile {
+                            path,
+                            kind,
+                            vhdl_standard: None,
+                        });
+                        library_files.len() - 1
+                    });
+                    let (Some(standard), FileKind::Vhdl) = (pattern.vhdl_standard, kind) else {
+                        continue;
+                    };
+                    let file = &mut library_files[index];
+                    let earlier = *standards.entry(index).or_insert(pattern);
+                    let first = *file.vhdl_standard.get_or_insert(standard);
+                    if first != standard && !contradicted.contains(&earlier.pattern.as_str()) {
+                        contradicted.push(&earlier.pattern);
+                        collected
+                            .config_diagnostics
+                            .push(pattern.locate(Diagnostic::error(format!(
+                                "the patterns '{}' and '{}' give {} different VHDL standards, \
+                                 {first} and {standard}",
+                                earlier.pattern, pattern.pattern, file.path
+                            ))));
                     }
                 },
                 Some(FileKind::Header) => {},
@@ -452,14 +492,10 @@ fn expand_pattern(
     excluded: &Utf8Path,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Utf8PathBuf> {
-    let located = |diagnostic: Diagnostic| match &pattern.location {
-        Some(location) => diagnostic.in_file(&location.file).at(Some(location.range)),
-        None => diagnostic,
-    };
     match expand_glob(root, &pattern.pattern, excluded) {
         Ok(paths) => {
             if paths.is_empty() {
-                diagnostics.push(located(Diagnostic::warning(format!(
+                diagnostics.push(pattern.locate(Diagnostic::warning(format!(
                     "pattern '{}' doesn't match any file",
                     pattern.pattern
                 ))));
@@ -467,7 +503,7 @@ fn expand_pattern(
             paths
         },
         Err(error) => {
-            diagnostics.push(located(Diagnostic::error(format!(
+            diagnostics.push(pattern.locate(Diagnostic::error(format!(
                 "invalid pattern '{}': {error}",
                 pattern.pattern
             ))));
@@ -616,11 +652,29 @@ pub struct LoadedFile {
     pub design_file: Result<Arc<VhdlDesignFile>, ParseError>,
 }
 
+/// The parse result of a VHDL file, or why it can't be read.
+pub type LoadResult = Result<Arc<LoadedFile>, Arc<io::Error>>;
+
+/// What tells the parse results of a file apart: the hash of its [`ConditionalSettings`] if it has
+/// directives of the conditional analysis, else `None`, so that nearly all files have one result.
+type Variant = Option<ContentHash>;
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     modified: Option<SystemTime>,
     size: u64,
-    file: Arc<LoadedFile>,
+    content_hash: ContentHash,
+    /// The parse results of the contents.
+    variants: BTreeMap<Variant, Arc<LoadedFile>>,
+}
+
+impl CacheEntry {
+    /// The parse result for the settings with the hash `settings`.
+    fn variant(&self, settings: ContentHash) -> Option<&Arc<LoadedFile>> {
+        self.variants
+            .get(&None)
+            .or_else(|| self.variants.get(&Some(settings)))
+    }
 }
 
 /// A cache entry in `parse_cache.json`, as it is read.
@@ -629,7 +683,7 @@ struct PersistedEntry {
     modified: Option<FileTime>,
     size: u64,
     content_hash: ContentHash,
-    parsed: Result<VhdlDesignFile, ParseError>,
+    variants: Vec<(Variant, Result<VhdlDesignFile, ParseError>)>,
 }
 
 /// A cache entry in `parse_cache.json`, as it is written. Serializes like [`PersistedEntry`]
@@ -639,7 +693,7 @@ struct PersistedEntryRef<'cache> {
     modified: Option<FileTime>,
     size: u64,
     content_hash: ContentHash,
-    parsed: Result<&'cache VhdlDesignFile, &'cache ParseError>,
+    variants: Vec<(Variant, Result<&'cache VhdlDesignFile, &'cache ParseError>)>,
 }
 
 /// `parse_cache.json`, with `Files` mapping each path to its entry.
@@ -649,7 +703,7 @@ struct PersistedCache<Files> {
     files: Files,
 }
 
-const PARSE_CACHE_VERSION: u32 = 1;
+const PARSE_CACHE_VERSION: u32 = 2;
 
 /// Parse results of files, kept between loads of a project.
 ///
@@ -667,40 +721,59 @@ impl SourceCache {
         Self::default()
     }
 
-    /// Loads the VHDL files `paths` in parallel, reusing cached results where possible.
+    /// Loads the VHDL files `files`, each with the settings of its conditional analysis, in
+    /// parallel, reusing cached results where possible, and returns the results in the same order.
     ///
-    /// The cache keeps only the given paths afterwards.
+    /// A path may occur several times, as for a file of two libraries; it is read once.
+    /// The cache keeps only the given paths and settings afterwards.
     /// A file that can't be read keeps its entry, so that its parse result is reused if it comes
     /// back with the same contents, like the builtins extracted again into a recreated
     /// `risim-out/`.
-    pub fn load(
-        &mut self,
-        paths: &[Utf8PathBuf],
-    ) -> FxHashMap<Utf8PathBuf, io::Result<Arc<LoadedFile>>> {
-        let unique: FxHashSet<&Utf8PathBuf> = paths.iter().collect();
+    pub fn load(&mut self, files: &[(Utf8PathBuf, Arc<ConditionalSettings>)]) -> Vec<LoadResult> {
+        // Hashes the settings once each: the files of a library share them.
+        let mut hashes: Vec<(&Arc<ConditionalSettings>, ContentHash)> = Vec::new();
+        let mut settings_of: FxHashMap<&Utf8PathBuf, BTreeMap<ContentHash, &ConditionalSettings>> =
+            FxHashMap::default();
+        let mut requests = Vec::with_capacity(files.len());
+        for (path, settings) in files {
+            let known = hashes
+                .iter()
+                .find(|(other, _)| Arc::ptr_eq(other, settings))
+                .map(|&(_, hash)| hash);
+            let hash = known.unwrap_or_else(|| {
+                let hash = settings.hash();
+                hashes.push((settings, hash));
+                hash
+            });
+            settings_of.entry(path).or_default().insert(hash, settings);
+            requests.push((path, hash));
+        }
         let previous = &self.entries;
-        let results: Vec<(Utf8PathBuf, io::Result<CacheEntry>)> = unique
+        let results: FxHashMap<&Utf8PathBuf, Result<CacheEntry, Arc<io::Error>>> = settings_of
             .into_par_iter()
-            .map(|path| (path.clone(), load_file(path, previous.get(path))))
+            .map(|(path, settings)| {
+                let result = load_file(path, &settings, previous.get(path));
+                (path, result.map_err(Arc::new))
+            })
             .collect();
 
-        let mut entries = FxHashMap::default();
-        let mut loaded = FxHashMap::default();
-        for (path, result) in results {
-            match result {
-                Ok(entry) => {
-                    loaded.insert(path.clone(), Ok(Arc::clone(&entry.file)));
-                    entries.insert(path, entry);
+        let loaded = requests
+            .into_iter()
+            .map(|(path, settings)| match &results[path] {
+                Ok(entry) => match entry.variant(settings) {
+                    Some(file) => Ok(Arc::clone(file)),
+                    None => unreachable!("a file is parsed with all requested settings"),
                 },
-                Err(error) => {
-                    if let Some(previous) = previous.get(&path) {
-                        entries.insert(path.clone(), previous.clone());
-                    }
-                    loaded.insert(path, Err(error));
-                },
-            }
-        }
-        self.entries = entries;
+                Err(error) => Err(Arc::clone(error)),
+            })
+            .collect();
+        self.entries = results
+            .into_iter()
+            .filter_map(|(path, result)| {
+                let entry = result.ok().or_else(|| previous.get(path).cloned())?;
+                Some((path.clone(), entry))
+            })
+            .collect();
         loaded
     }
 
@@ -722,14 +795,23 @@ impl SourceCache {
             .files
             .into_iter()
             .map(|(file_path, entry)| {
-                let file = LoadedFile {
-                    content_hash: entry.content_hash,
-                    design_file: entry.parsed.map(Arc::new),
-                };
+                let content_hash = entry.content_hash;
+                let variants = entry
+                    .variants
+                    .into_iter()
+                    .map(|(variant, parsed)| {
+                        let file = LoadedFile {
+                            content_hash,
+                            design_file: parsed.map(Arc::new),
+                        };
+                        (variant, Arc::new(file))
+                    })
+                    .collect();
                 let entry = CacheEntry {
                     modified: entry.modified.map(FileTime::to_system_time),
                     size: entry.size,
-                    file: Arc::new(file),
+                    content_hash,
+                    variants,
                 };
                 (file_path, entry)
             })
@@ -753,8 +835,12 @@ impl SourceCache {
                 let persisted = PersistedEntryRef {
                     modified: entry.modified.and_then(FileTime::from_system_time),
                     size: entry.size,
-                    content_hash: entry.file.content_hash,
-                    parsed: entry.file.design_file.as_deref(),
+                    content_hash: entry.content_hash,
+                    variants: entry
+                        .variants
+                        .iter()
+                        .map(|(&variant, file)| (variant, file.design_file.as_deref()))
+                        .collect(),
                 };
                 (file_path, persisted)
             })
@@ -767,30 +853,56 @@ impl SourceCache {
     }
 }
 
-fn load_file(path: &Utf8Path, cached: Option<&CacheEntry>) -> io::Result<CacheEntry> {
+/// Reads the VHDL file `path` and parses it with each of `settings`, which are given by their
+/// hashes, unless `cached` has the result for the same contents.
+fn load_file(
+    path: &Utf8Path,
+    settings: &BTreeMap<ContentHash, &ConditionalSettings>,
+    cached: Option<&CacheEntry>,
+) -> io::Result<CacheEntry> {
     let metadata = fs::metadata(path)?;
     let modified = metadata.modified().ok();
     if let Some(cached) = cached
         && cached.modified.is_some()
         && cached.modified == modified
         && cached.size == metadata.len()
+        && settings.keys().all(|&hash| cached.variant(hash).is_some())
     {
-        return Ok(cached.clone());
+        let mut entry = cached.clone();
+        entry
+            .variants
+            .retain(|variant, _| variant.is_none_or(|hash| settings.contains_key(&hash)));
+        return Ok(entry);
     }
 
     let contents = fs::read(path)?;
     let content_hash = ContentHash::of(&contents);
-    let file = match cached {
-        Some(cached) if cached.file.content_hash == content_hash => Arc::clone(&cached.file),
-        _ => Arc::new(LoadedFile {
-            content_hash,
-            design_file: VhdlDesignFile::parse(&contents).map(Arc::new),
-        }),
+    let cached = cached.filter(|cached| cached.content_hash == content_hash);
+    let load = |variant: Variant, analyzed: &[u8]| {
+        let known = cached.and_then(|cached| cached.variants.get(&variant).cloned());
+        let file = known.unwrap_or_else(|| {
+            Arc::new(LoadedFile {
+                content_hash,
+                design_file: VhdlDesignFile::parse(analyzed).map(Arc::new),
+            })
+        });
+        (variant, file)
+    };
+    let variants = if vhdl_conditional::may_have_directives(&contents) {
+        settings
+            .iter()
+            .map(|(&hash, settings)| {
+                load(Some(hash), &vhdl_conditional::blanked(&contents, settings))
+            })
+            .collect()
+    } else {
+        BTreeMap::from([load(None, &contents)])
     };
     Ok(CacheEntry {
         modified,
         size: contents.len() as u64,
-        file,
+        content_hash,
+        variants,
     })
 }
 
@@ -810,26 +922,24 @@ pub struct LoadedProject {
 /// The SystemVerilog and Verilog files of a library are scanned with its options: those of a
 /// library whose files form one compilation unit in order, each with the macros that the
 /// previous one leaves, the others each on their own.
+/// The conditional analysis of the VHDL files takes the identifiers of their library's options,
+/// and those of the tool from `tool`.
 pub fn build_project(
     root: &Utf8Path,
     spec: &ProjectSpec,
     builtins_dir: &Utf8Path,
+    tool: &ToolIdentifiers,
     cache: &mut SourceCache,
 ) -> LoadedProject {
     let collected = collect(root, spec, builtins_dir);
-    let vhdl_paths: Vec<Utf8PathBuf> = collected
-        .libraries
-        .iter()
-        .flat_map(|library| &library.files)
-        .filter(|file| file.kind == FileKind::Vhdl)
-        .map(|file| file.path.clone())
-        .collect();
-    let loaded = cache.load(&vhdl_paths);
+    let mut loaded = load_vhdl_files(&collected.libraries, tool, cache);
     let mut scanned = scan_sv_files(&collected.libraries, &mut cache.sv);
 
     let mut project = Project::new();
     let mut config_diagnostics = collected.config_diagnostics;
     let mut project_diagnostics = collected.project_diagnostics;
+    // The files with a reported problem: a file in two libraries is read once, so its problems are
+    // reported once. It can fail to parse in one of them only, by its conditional analysis.
     let mut reported: FxHashSet<&Utf8Path> = FxHashSet::default();
     for (index, library) in collected.libraries.iter().enumerate() {
         let library_id = match project.add_library(
@@ -844,16 +954,19 @@ pub fn build_project(
             },
         };
         project.set_library_options(library_id, library.options.clone());
-        for CollectedFile { path, kind } in &library.files {
-            // A file in two libraries is read once, so report its problems once.
-            let first_time = reported.insert(path);
+        for CollectedFile {
+            path,
+            kind,
+            vhdl_standard,
+        } in &library.files
+        {
             let read_error = match kind {
-                FileKind::Vhdl => match loaded.get(path) {
+                FileKind::Vhdl => match loaded.remove(&(index, path.as_path())) {
                     Some(Ok(file)) => {
                         let design_file = match &file.design_file {
                             Ok(design_file) => Some(Arc::clone(design_file)),
                             Err(error) => {
-                                if first_time {
+                                if reported.insert(path) {
                                     project_diagnostics.push(
                                         Diagnostic::warning(format!("failed to parse: {error}"))
                                             .in_file(path),
@@ -865,7 +978,7 @@ pub fn build_project(
                         project.add_source_file(
                             library_id,
                             path,
-                            None,
+                            *vhdl_standard,
                             file.content_hash,
                             design_file,
                         );
@@ -891,7 +1004,7 @@ pub fn build_project(
                 },
             };
             if let Some(error) = read_error
-                && first_time
+                && reported.insert(path)
             {
                 project_diagnostics
                     .push(Diagnostic::error(format!("failed to read: {error}")).in_file(path));
@@ -905,6 +1018,32 @@ pub fn build_project(
         config_diagnostics,
         project_diagnostics,
     }
+}
+
+/// Loads the VHDL files of `libraries` with `cache`, and returns the results by the index of the
+/// library and the path.
+fn load_vhdl_files<'a>(
+    libraries: &'a [CollectedLibrary],
+    tool: &ToolIdentifiers,
+    cache: &mut SourceCache,
+) -> FxHashMap<(usize, &'a Utf8Path), LoadResult> {
+    let mut keys = Vec::new();
+    let mut files = Vec::new();
+    for (index, library) in libraries.iter().enumerate() {
+        let mut settings: BTreeMap<VhdlStandard, Arc<ConditionalSettings>> = BTreeMap::new();
+        for file in &library.files {
+            if file.kind != FileKind::Vhdl {
+                continue;
+            }
+            let standard = file.vhdl_standard.unwrap_or(library.vhdl_standard);
+            let settings = settings.entry(standard).or_insert_with(|| {
+                Arc::new(ConditionalSettings::new(standard, &library.options, tool))
+            });
+            keys.push((index, file.path.as_path()));
+            files.push((file.path.clone(), Arc::clone(settings)));
+        }
+    }
+    keys.into_iter().zip(cache.load(&files)).collect()
 }
 
 /// Scans the SystemVerilog and Verilog files of the source libraries of `libraries` with
@@ -1163,7 +1302,8 @@ mod tests {
             collected.libraries[2].files,
             [CollectedFile {
                 path: a_vhd,
-                kind: FileKind::Vhdl
+                kind: FileKind::Vhdl,
+                vhdl_standard: None,
             }]
         );
         assert!(
@@ -1317,7 +1457,8 @@ mod tests {
             collected.libraries[0].files.last(),
             Some(&CollectedFile {
                 path: tb,
-                kind: FileKind::Vhdl
+                kind: FileKind::Vhdl,
+                vhdl_standard: None,
             })
         );
     }
@@ -1473,22 +1614,28 @@ mod tests {
         );
     }
 
+    /// Loads the file `path` with the default settings.
+    fn load_one(cache: &mut SourceCache, path: &Utf8Path) -> LoadResult {
+        let files = [(path.to_owned(), Arc::new(ConditionalSettings::default()))];
+        cache.load(&files).remove(0)
+    }
+
     #[test]
     fn cache_reuses_unchanged_files() {
         let workspace = Workspace::new();
         let path = workspace.write("a.vhd", "entity a is end;");
         let mut cache = SourceCache::new();
-        let first = cache.load(std::slice::from_ref(&path));
-        let first = Arc::clone(first[&path].as_ref().unwrap());
-        let second = cache.load(std::slice::from_ref(&path));
-        assert!(Arc::ptr_eq(&first, second[&path].as_ref().unwrap()));
+        let first = load_one(&mut cache, &path);
+        let first = Arc::clone(first.as_ref().unwrap());
+        let second = load_one(&mut cache, &path);
+        assert!(Arc::ptr_eq(&first, second.as_ref().unwrap()));
 
         workspace.write("a.vhd", "entity b is end;");
         // Force a different modification time, in case the file system is coarse.
         let file = fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-        let third = cache.load(std::slice::from_ref(&path));
-        let third = third[&path].as_ref().unwrap();
+        let third = load_one(&mut cache, &path);
+        let third = third.as_ref().unwrap();
         assert_ne!(third.content_hash, first.content_hash);
         let design_file = third.design_file.as_ref().unwrap();
         assert_eq!(design_file.entities[0].identifier, "b");
@@ -1500,23 +1647,20 @@ mod tests {
         let good = workspace.write("good.vhd", "entity good is end;");
         let bad = workspace.write("bad.vhd", "entity bad is\n port (x : in bit;\nend;");
         let cache_file = workspace.root.join("parse_cache.json");
-        let paths = [good, bad.clone()];
+        let files = [good, bad].map(|path| (path, Arc::new(ConditionalSettings::default())));
         let mut cache = SourceCache::new();
-        let first = cache.load(&paths);
+        let first = cache.load(&files);
         cache.save(&cache_file).unwrap();
 
         let mut restored = SourceCache::load_persisted(&cache_file);
         assert_eq!(restored.entries.len(), 2);
-        let second = restored.load(&paths);
-        for path in &paths {
-            let (first, second) = (
-                first[path].as_ref().unwrap(),
-                second[path].as_ref().unwrap(),
-            );
-            assert_eq!(first.content_hash, second.content_hash);
-            assert_eq!(first.design_file, second.design_file);
+        let second = restored.load(&files);
+        for (original, loaded) in first.iter().zip(&second) {
+            let (original, loaded) = (original.as_ref().unwrap(), loaded.as_ref().unwrap());
+            assert_eq!(original.content_hash, loaded.content_hash);
+            assert_eq!(original.design_file, loaded.design_file);
         }
-        second[&bad]
+        second[1]
             .as_ref()
             .unwrap()
             .design_file
@@ -1541,8 +1685,8 @@ mod tests {
     fn cache_reports_missing_files() {
         let mut cache = SourceCache::new();
         let path = Utf8PathBuf::from("/nonexistent/a.vhd");
-        let loaded = cache.load(std::slice::from_ref(&path));
-        loaded[&path].as_ref().unwrap_err();
+        let loaded = load_one(&mut cache, &path);
+        loaded.as_ref().unwrap_err();
     }
 
     #[test]
@@ -1550,19 +1694,17 @@ mod tests {
         let workspace = Workspace::new();
         let path = workspace.write("a.vhd", "entity a is end;");
         let mut cache = SourceCache::new();
-        let first = cache.load(std::slice::from_ref(&path));
-        let first = Arc::clone(first[&path].as_ref().unwrap());
+        let first = load_one(&mut cache, &path);
+        let first = Arc::clone(first.as_ref().unwrap());
 
         fs::remove_file(&path).unwrap();
-        cache.load(std::slice::from_ref(&path))[&path]
-            .as_ref()
-            .unwrap_err();
+        load_one(&mut cache, &path).unwrap_err();
         // Written again with the same contents, but another modification time.
         workspace.write("a.vhd", "entity a is end;");
         let file = fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-        let again = cache.load(std::slice::from_ref(&path));
-        assert!(Arc::ptr_eq(&first, again[&path].as_ref().unwrap()));
+        let again = load_one(&mut cache, &path);
+        assert!(Arc::ptr_eq(&first, again.as_ref().unwrap()));
 
         // A path that isn't loaded any more is dropped.
         cache.load(&[]);
@@ -1585,6 +1727,7 @@ mod tests {
             &workspace.root,
             &spec,
             &builtins_dir,
+            &ToolIdentifiers::default(),
             &mut SourceCache::new(),
         );
 
@@ -1607,6 +1750,192 @@ mod tests {
         // Builtins are parsed too.
         let vunit_lib = project.find_library("vunit_lib").unwrap();
         assert!(project.library(vunit_lib).primary_unit("run_pkg").is_some());
+    }
+
+    /// The standard of a pattern applies to the files that it matches, whether another pattern of
+    /// the library collects them before or after, and only to VHDL files; two patterns that
+    /// disagree are an error at the later one, and the first counts.
+    #[test]
+    fn standards_of_patterns() {
+        let workspace = Workspace::new();
+        for path in ["src/a.vhd", "src/b.vhd", "src/c.sv", "ip/d.vhd"] {
+            workspace.write(path, "");
+        }
+        let pattern = |pattern: &str, vhdl_standard: Option<VhdlStandard>| FilePattern {
+            vhdl_standard,
+            ..FilePattern::new(pattern)
+        };
+        let collected = |patterns: Vec<FilePattern>| {
+            let mut spec = ProjectSpec::new();
+            spec.libraries.push(LibrarySpec::Sources {
+                name: "lib".to_owned(),
+                files: patterns,
+                vhdl_standard: None,
+                options: Options::default(),
+            });
+            let collected = collect(&workspace.root, &spec, Utf8Path::new("/builtins"));
+            let files: Vec<(String, Option<VhdlStandard>)> = collected
+                .libraries
+                .iter()
+                .find(|library| library.name == "lib")
+                .unwrap()
+                .files
+                .iter()
+                .map(|file| {
+                    (
+                        file.path.file_name().unwrap().to_owned(),
+                        file.vhdl_standard,
+                    )
+                })
+                .collect();
+            let messages: Vec<String> = collected
+                .config_diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect();
+            (files, messages)
+        };
+        let old = Some(VhdlStandard::Vhdl2008);
+        let new = Some(VhdlStandard::Vhdl2019);
+        let named = |files: &[(&str, Option<VhdlStandard>)]| {
+            files
+                .iter()
+                .map(|&(name, standard)| (name.to_owned(), standard))
+                .collect::<Vec<_>>()
+        };
+
+        let expected_after = named(&[("a.vhd", None), ("b.vhd", new), ("c.sv", None)]);
+        let after = collected(vec![pattern("src/*", None), pattern("src/b*", new)]);
+        assert_eq!(after, (expected_after, Vec::new()));
+        let before = collected(vec![pattern("src/b*", new), pattern("src/*", None)]);
+        let expected_before = named(&[("b.vhd", new), ("a.vhd", None), ("c.sv", None)]);
+        assert_eq!(before, (expected_before, Vec::new()));
+        let same = collected(vec![pattern("src/*", new), pattern("src/b*", new)]);
+        let expected = named(&[("a.vhd", new), ("b.vhd", new), ("c.sv", None)]);
+        assert_eq!(same, (expected.clone(), Vec::new()));
+
+        let (files, messages) = collected(vec![pattern("src/*", new), pattern("**/*.vhd", old)]);
+        assert_eq!(files, [expected, named(&[("d.vhd", old)])].concat());
+        let path = workspace.root.join("src/a.vhd");
+        assert_eq!(
+            messages,
+            [format!(
+                "the patterns 'src/*' and '**/*.vhd' give {path} different VHDL standards, 2019 \
+                 and 2008"
+            )]
+        );
+    }
+
+    /// The parse results of a file with directives depend on its settings, and the cache keeps
+    /// those of the last load, also on disk; other files have one result.
+    #[test]
+    fn cache_keeps_a_result_per_settings() {
+        let workspace = Workspace::new();
+        let conditional = workspace.write(
+            "conditional.vhd",
+            "`if BOARD = \"a\" then\nentity a is end;\n`else\nentity b is end;\n`end if\n",
+        );
+        let plain = workspace.write("plain.vhd", "entity plain is end;");
+        let settings = |board: &str| {
+            Arc::new(ConditionalSettings {
+                defines: BTreeMap::from([("board".to_owned(), board.to_owned())]),
+                ..ConditionalSettings::default()
+            })
+        };
+        let (on_a, on_b) = (settings("a"), settings("b"));
+        let files = [
+            (conditional.clone(), Arc::clone(&on_a)),
+            (plain.clone(), Arc::clone(&on_a)),
+            (conditional.clone(), Arc::clone(&on_b)),
+            (plain, on_b),
+        ];
+        let entities = |loaded: &[LoadResult]| -> Vec<String> {
+            loaded
+                .iter()
+                .map(|file| {
+                    let file = file.as_ref().unwrap().design_file.as_ref().unwrap();
+                    assert_eq!(file.entities.len(), 1);
+                    file.entities[0].identifier.clone()
+                })
+                .collect()
+        };
+        let mut cache = SourceCache::new();
+        let first = cache.load(&files);
+        assert_eq!(entities(&first), ["a", "plain", "b", "plain"]);
+        assert!(Arc::ptr_eq(
+            first[1].as_ref().unwrap(),
+            first[3].as_ref().unwrap()
+        ));
+        let cache_file = workspace.root.join("parse_cache.json");
+        cache.save(&cache_file).unwrap();
+        let mut restored = SourceCache::load_persisted(&cache_file);
+        assert_eq!(restored.entries[&conditional].variants.len(), 2);
+        assert_eq!(
+            entities(&restored.load(&files)),
+            ["a", "plain", "b", "plain"]
+        );
+
+        let again = cache.load(&files[..1]);
+        assert!(Arc::ptr_eq(
+            first[0].as_ref().unwrap(),
+            again[0].as_ref().unwrap()
+        ));
+        assert_eq!(cache.entries[&conditional].variants.len(), 1);
+        assert_eq!(entities(&cache.load(&files[2..3])), ["b"]);
+    }
+
+    /// A file of two libraries whose `vhdl-defines` differ has other design units in each, and the
+    /// tool's identifiers are those of the caller; one that fails to parse only in the second
+    /// library is reported, once.
+    #[test]
+    fn conditional_analysis_of_a_file_in_two_libraries() {
+        let workspace = Workspace::new();
+        workspace.write(
+            "src/e.vhd",
+            "`if BOARD = \"a\" and TOOL_NAME = \"tool\" then\nentity on_a is end entity;\n`else\n\
+             entity other is end entity;\n`end if\n",
+        );
+        let half_bad = workspace.write(
+            "src/half_bad.vhd",
+            "`if BOARD = \"a\" then\nentity good is end entity;\n`else\n\
+             entity bad is\n port (x : in bit;\nend;\n`end if\n",
+        );
+        let builtins_dir = builtins::extract(&workspace.root.join("risim-out/builtins")).unwrap();
+        let mut spec = ProjectSpec::new();
+        spec.options.vhdl_defines = BTreeMap::from([("board".to_owned(), Some("a".to_owned()))]);
+        for name in ["first", "second", "third"] {
+            spec.add_library(name, ["src/*.vhd"]);
+        }
+        for library in &mut spec.libraries[1..] {
+            let LibrarySpec::Sources { options, .. } = library else {
+                unreachable!();
+            };
+            options.vhdl_defines = BTreeMap::from([("board".to_owned(), None)]);
+        }
+        let tool = ToolIdentifiers {
+            name: "tool".to_owned(),
+            ..ToolIdentifiers::default()
+        };
+        let cache = &mut SourceCache::new();
+        let loaded = build_project(&workspace.root, &spec, &builtins_dir, &tool, cache);
+        assert_eq!(loaded.config_diagnostics, []);
+        let project = &loaded.project;
+        let has = |library: &str, unit: &str| {
+            let library = project.find_library(library).unwrap();
+            project.library(library).primary_unit(unit).is_some()
+        };
+        assert!(has("first", "on_a") && !has("first", "other"));
+        assert!(has("second", "other") && !has("second", "on_a"));
+        assert!(has("first", "good"));
+        let problems: Vec<_> = loaded
+            .project_diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.file.as_deref())
+            .collect();
+        assert_eq!(problems, [Some(half_bad.as_path())]);
+        let args = |library| project.analyze_args(project.find_library(library).unwrap());
+        assert_eq!(args("first"), ["--vhdl-define=board=a"]);
+        assert_eq!(args("second"), [""; 0]);
     }
 
     #[test]
@@ -1640,7 +1969,13 @@ mod tests {
             ..Options::default()
         };
         let mut cache = SourceCache::new();
-        let loaded = build_project(&workspace.root, &spec, &builtins_dir, &mut cache);
+        let loaded = build_project(
+            &workspace.root,
+            &spec,
+            &builtins_dir,
+            &ToolIdentifiers::default(),
+            &mut cache,
+        );
         assert_eq!(loaded.config_diagnostics, []);
         assert_eq!(loaded.project_diagnostics, []);
 
@@ -1680,7 +2015,13 @@ mod tests {
         );
 
         // A second build reuses the scans.
-        let again = build_project(&workspace.root, &spec, &builtins_dir, &mut cache);
+        let again = build_project(
+            &workspace.root,
+            &spec,
+            &builtins_dir,
+            &ToolIdentifiers::default(),
+            &mut cache,
+        );
         let path = workspace.root.join("rtl/b.sv");
         let sv_file = |built: &LoadedProject| {
             let model = &built.project;

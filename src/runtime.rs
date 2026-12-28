@@ -33,6 +33,7 @@ use crate::simulator::Simulator;
 use crate::threads::LeaseProvider;
 use crate::threads::SimulationLimit;
 use crate::threads::ThreadBudget;
+use crate::vhdl_conditional::ToolIdentifiers;
 use crate::workspace;
 use crate::workspace::OpenError;
 use crate::workspace::ProjectSource;
@@ -59,6 +60,10 @@ pub struct RuntimeOptions {
     ///
     /// `None` takes them unchecked, for the runner to check.
     pub check_run_options: Option<CheckRunOptions>,
+    /// The conditional analysis identifiers of VHDL that describe the tool, such as
+    /// `TOOL_VERSION`, with the values that the analyzer gives them, so that the scan of the VHDL
+    /// files sees the same text as the analysis ([`crate::vhdl_conditional`]).
+    pub tool_identifiers: ToolIdentifiers,
     /// The simulation threads of all workspaces together; a paused GUI simulation holds its
     /// threads.
     ///
@@ -94,6 +99,7 @@ struct Inner {
     simulator: Simulator,
     run_defaults: Arc<RunOptions>,
     check_run_options: Option<CheckRunOptions>,
+    tool_identifiers: ToolIdentifiers,
     lock_owner: String,
     threads: ThreadBudget,
     max_threads_per_test: NonZeroU32,
@@ -127,6 +133,7 @@ impl Runtime {
                 simulator,
                 run_defaults: Arc::new(options.run_defaults),
                 check_run_options: options.check_run_options,
+                tool_identifiers: options.tool_identifiers,
                 lock_owner: options.lock_owner,
                 threads: options.threads,
                 max_threads_per_test: options.max_threads_per_test,
@@ -150,6 +157,12 @@ impl Runtime {
     /// ([`RuntimeOptions::check_run_options`]).
     pub(crate) fn check_run_options(&self) -> Option<CheckRunOptions> {
         self.inner.check_run_options
+    }
+
+    /// The conditional analysis identifiers that describe the tool
+    /// ([`RuntimeOptions::tool_identifiers`]).
+    pub(crate) fn tool_identifiers(&self) -> &ToolIdentifiers {
+        &self.inner.tool_identifiers
     }
 
     /// The owner record of the workspace locks ([`RuntimeOptions::lock_owner`]).

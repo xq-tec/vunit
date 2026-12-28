@@ -88,6 +88,7 @@ use crate::store::TestCounts;
 use crate::store::TestOutcome;
 use crate::store::TestResult;
 use crate::threads::ThreadState;
+use crate::vhdl_conditional::ToolIdentifiers;
 
 /// Where the project of a workspace comes from.
 #[expect(
@@ -425,12 +426,15 @@ pub(crate) async fn open(
     let config = ProjectConfig::new(source, runtime.check_run_options());
     let prepare_root = root.clone();
     let owner = runtime.lock_owner().to_owned();
-    let opened = tokio::task::spawn_blocking(move || prepare(prepare_root, layout, config, &owner))
-        .await
-        .map_err(|error| OpenError::Io {
-            path: root.clone(),
-            source: io::Error::other(error),
-        })??;
+    let tool_identifiers = runtime.tool_identifiers().clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        prepare(prepare_root, layout, config, tool_identifiers, &owner)
+    })
+    .await
+    .map_err(|error| OpenError::Io {
+        path: root.clone(),
+        source: io::Error::other(error),
+    })??;
 
     let root: Arc<Utf8Path> = Arc::from(root.as_path());
     let (commands, command_receiver) = mpsc::unbounded_channel();
@@ -460,6 +464,7 @@ fn prepare(
     root: Utf8PathBuf,
     layout: OutputLayout,
     mut config: ProjectConfig,
+    tool_identifiers: ToolIdentifiers,
     owner: &str,
 ) -> Result<Opened, OpenError> {
     config.read()?;
@@ -476,7 +481,14 @@ fn prepare(
         },
     };
     let cache = SourceCache::load_persisted(&layout.parse_cache_file());
-    let mut loader = Loader::new(root, layout.clone(), config, builtins_dir, cache);
+    let mut loader = Loader::new(
+        root,
+        layout.clone(),
+        config,
+        builtins_dir,
+        tool_identifiers,
+        cache,
+    );
     let initial = loader.load(false);
     let compile_state = CompileState::load(&layout);
     let results = ResultStore::load(&layout);

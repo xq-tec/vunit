@@ -617,14 +617,14 @@ fn unsupported_standard_fails_the_command() {
     fixture.project = Project::new();
     fixture
         .project
-        .add_library("Lib", VhdlStandard::Vhdl2019, None)
+        .add_library("Lib", VhdlStandard::Vhdl1993, None)
         .unwrap();
-    fixture.add("/ws/tb_19.vhd", &testbench("tb_19", "", &[]));
+    fixture.add("/ws/tb_93.vhd", &testbench("tb_93", "", &[]));
     let plan = fixture.plan(&[("*", false)]);
     assert_eq!(
         plan.tests[0].command(&simulator(), "1", &RunOptions::new()),
         Err(CommandError::UnsupportedStandard {
-            standard: VhdlStandard::Vhdl2019
+            standard: VhdlStandard::Vhdl1993
         })
     );
 }

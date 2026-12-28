@@ -23,6 +23,7 @@ use crate::sources;
 use crate::sources::SourceCache;
 use crate::spec::ProjectSpec;
 use crate::store::OutputLayout;
+use crate::vhdl_conditional::ToolIdentifiers;
 use crate::watch;
 use crate::watch::WatchTargets;
 use crate::workspace::ProjectSource;
@@ -118,6 +119,8 @@ pub(super) struct Loader {
     /// The directory with the extracted builtins.
     builtins_dir: Utf8PathBuf,
     config: ProjectConfig,
+    /// The conditional analysis identifiers that describe the tool.
+    tool_identifiers: ToolIdentifiers,
     cache: SourceCache,
 }
 
@@ -128,6 +131,7 @@ impl Loader {
         layout: OutputLayout,
         config: ProjectConfig,
         builtins_dir: Utf8PathBuf,
+        tool_identifiers: ToolIdentifiers,
         cache: SourceCache,
     ) -> Self {
         Self {
@@ -135,6 +139,7 @@ impl Loader {
             layout,
             builtins_dir,
             config,
+            tool_identifiers,
             cache,
         }
     }
@@ -174,7 +179,13 @@ impl Loader {
                 watch_targets,
             };
         };
-        let loaded = sources::build_project(&self.root, spec, &self.builtins_dir, &mut self.cache);
+        let loaded = sources::build_project(
+            &self.root,
+            spec,
+            &self.builtins_dir,
+            &self.tool_identifiers,
+            &mut self.cache,
+        );
         let discovery = discovery::discover(&loaded.project, &spec.test_configs);
         config_diagnostics.extend(loaded.config_diagnostics);
         config_diagnostics.extend(discovery.config_diagnostics.iter().cloned());

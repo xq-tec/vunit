@@ -1084,3 +1084,77 @@ fn verification_units_in_comments_are_not_found() {
     let design_file = parse("-- vunit checks (fifo) {\n-- }\n");
     assert!(design_file.verification_units.is_empty());
 }
+
+/// The interface declarations of VHDL-2019 don't fail the file: mode view indications, unspecified
+/// types, and a `;` after the last one.
+#[test]
+fn ports_of_vhdl_2019() {
+    let entity = parse_single_entity(
+        "entity e is
+  generic (type t; n : natural := 1;);
+  port (
+    a : view v;
+    b : view lib.pkg.v of work.pkg.rec;
+    c : view (v) of rec_array(0 to 3);
+    signal d : view v of rec;
+    f : type is <>;
+    g : in type is (<>);
+    h : view (3 downto 0);
+    i : view;
+    j : out std_logic;
+  );
+end;
+",
+    );
+    let ports: Vec<_> = entity
+        .ports
+        .iter()
+        .map(|port| {
+            let subtype = &port.subtype_indication;
+            (
+                port.identifier.as_str(),
+                port.mode.as_deref(),
+                subtype.code.as_str(),
+                subtype.type_mark.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ports,
+        [
+            ("a", Some("view"), "v", "v"),
+            ("b", Some("view"), "work.pkg.rec", "work"),
+            ("c", Some("view"), "rec_array(0 to 3)", "rec_array"),
+            ("d", Some("view"), "rec", "rec"),
+            ("f", None, "type is <>", "type"),
+            ("g", Some("in"), "type is (<>)", "type"),
+            // `view` is a type of VHDL-2008
+            ("h", None, "view (3 downto 0)", "view"),
+            ("i", None, "view", "view"),
+            ("j", Some("out"), "std_logic", "std_logic"),
+        ]
+    );
+}
+
+/// In VHDL-2019, `end` closes a component declaration also without `component`.
+#[test]
+fn component_declarations_that_end_without_component() {
+    let design_file = parse(
+        "package p is
+  component c is
+    port (a : in bit);
+  end;
+  component d is
+  end d;
+  constant x : integer := 0;
+end package;
+",
+    );
+    assert_eq!(design_file.packages.len(), 1);
+    let names: Vec<_> = design_file
+        .component_declarations
+        .iter()
+        .map(|component| component.identifier.as_str())
+        .collect();
+    assert_eq!(names, ["c", "d"]);
+}

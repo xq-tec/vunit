@@ -24,6 +24,9 @@ use crate::test_support::add_sv;
 use crate::test_support::add_sv_including;
 use crate::test_support::add_vhdl;
 use crate::test_support::simulator;
+use crate::vhdl_conditional::ToolIdentifiers;
+#[cfg(debug_assertions)]
+use crate::vhdl_parser::VhdlDesignFile;
 
 struct Fixture {
     temp: TempRoot,
@@ -56,6 +59,26 @@ impl Fixture {
     fn add(&mut self, library: &str, name: &str, code: &str) -> FileId {
         let path = self.temp.root.join(name);
         add_vhdl(&mut self.project, library, &path, code)
+    }
+
+    #[cfg(debug_assertions)]
+    fn add_with_standard(
+        &mut self,
+        library: &str,
+        name: &str,
+        code: &str,
+        standard: VhdlStandard,
+    ) -> FileId {
+        let path = self.temp.root.join(name);
+        let library = self.project.find_library(library).unwrap();
+        let design_file = VhdlDesignFile::parse(code.as_bytes()).unwrap();
+        self.project.add_source_file(
+            library,
+            &path,
+            Some(standard),
+            ContentHash::of(code.as_bytes()),
+            Some(Arc::new(design_file)),
+        )
     }
 
     fn plan(&self, targets: &[FileId], state: &CompileState) -> CompilePlan {
@@ -667,6 +690,7 @@ fn vhdl_only_projects_have_no_sv_arguments() {
         &workspace.root,
         &spec,
         &builtins_dir,
+        &ToolIdentifiers::default(),
         &mut SourceCache::new(),
     );
     let project = &loaded.project;
@@ -863,7 +887,7 @@ fn standards_other_than_2008_are_errors() {
     fixture
         .library("lib")
         .library_with_standard("old", VhdlStandard::Vhdl1993)
-        .library_with_standard("new", VhdlStandard::Vhdl2019);
+        .library_with_standard("new", VhdlStandard::Vhdl2002);
     fixture.add("old", "old.vhd", "package old_pkg is end package;");
     fixture.add("new", "new.vhd", "package new_pkg is end package;");
     let user = fixture.add(
@@ -877,14 +901,112 @@ fn standards_other_than_2008_are_errors() {
         .iter()
         .map(|error| error.message.as_str())
         .collect();
+    let supported = if cfg!(debug_assertions) {
+        "VHDL-2008 and VHDL-2019"
+    } else {
+        "VHDL-2008"
+    };
     assert_eq!(
         messages,
         [
-            "risim supports only VHDL-2008, not VHDL-93",
-            "risim supports only VHDL-2008, not VHDL-2019",
+            format!("risim supports only {supported}, not VHDL-93"),
+            format!("risim supports only {supported}, not VHDL-2002"),
         ]
     );
     assert!(plan.files().is_empty());
+}
+
+/// VHDL files of both standards in a library compile in one call, which has the library's standard
+/// and that of each other file; a changed standard compiles the file again.
+#[cfg(debug_assertions)]
+#[test]
+fn a_library_mixes_standards() {
+    let mut fixture = Fixture::new();
+    fixture.library_with_standard("lib", VhdlStandard::Vhdl2019);
+    let old = fixture.add_with_standard("lib", "pkg.vhd", PKG, VhdlStandard::Vhdl2008);
+    let ent = fixture.add("lib", "ent.vhd", ENT);
+    let plan = fixture.plan(&[old, ent], &CompileState::default());
+    assert_eq!(plan.errors, []);
+    assert_eq!(names(&plan), ["pkg.vhd", "ent.vhd"]);
+    assert_eq!(plan.units(), [vec![0, 1]]);
+    let standards = |command: &[String]| -> Vec<String> {
+        command
+            .iter()
+            .filter(|argument| argument.starts_with("--std"))
+            .cloned()
+            .collect()
+    };
+    let old_file = format!("--std-file=08:{}", plan.files()[0].path);
+    assert_eq!(
+        standards(&plan.compile_command(&[0, 1])),
+        ["--std=19".to_owned(), old_file]
+    );
+    assert_eq!(standards(&plan.compile_command(&[1])), ["--std=19"]);
+    let state = compiled_state(&plan);
+    assert_eq!(fixture.plan(&[old, ent], &state).compile_count(), 0);
+
+    // the same files with the other standard for the package, on which the entity depends
+    fixture.project = Project::new();
+    fixture.library_with_standard("lib", VhdlStandard::Vhdl2019);
+    let new_pkg = fixture.add("lib", "pkg.vhd", PKG);
+    let new_ent = fixture.add("lib", "ent.vhd", ENT);
+    let changed = fixture.plan(&[new_pkg, new_ent], &state);
+    assert_eq!(changed.compile_count(), 2);
+    assert_ne!(changed.files()[0].compile_key, plan.files()[0].compile_key);
+}
+
+/// Files of both standards in a cycle with a SystemVerilog compilation unit compile in one call.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cycle_of_vhdl_and_sv_across_standards() {
+    let mut fixture = Fixture::new();
+    fixture.library("rtl");
+    let rtl = fixture.project.find_library("rtl").unwrap();
+    fixture.project.set_library_options(
+        rtl,
+        Options {
+            compilation_unit: Some(CompilationUnit::Library),
+            ..Options::default()
+        },
+    );
+    let sv = |into: &mut Fixture, name: &str, code: &str| {
+        let path = into.temp.root.join(name);
+        add_sv(&mut into.project, "rtl", &path, code)
+    };
+    let types = sv(&mut fixture, "types.sv", "package types_pkg;\nendpackage\n");
+    let old = fixture.add(
+        "rtl",
+        "old.vhd",
+        "use work.types_pkg.all;\npackage old is end package;",
+    );
+    let new = fixture.add_with_standard(
+        "rtl",
+        "new.vhd",
+        "use work.old.all;\npackage new_pkg is end package;",
+        VhdlStandard::Vhdl2019,
+    );
+    let user = sv(
+        &mut fixture,
+        "user.sv",
+        "module user;\n  import new_pkg::*;\nendmodule\n",
+    );
+    fixture.project.finish();
+    let plan = fixture.plan(&[types, old, new, user], &CompileState::default());
+    assert_eq!(plan.errors, []);
+    let groups: Vec<Option<usize>> = plan.files().iter().map(|file| file.group).collect();
+    assert_eq!(groups, [Some(0); 4]);
+    let command = plan.compile_command(&[0, 1, 2, 3]);
+    let new_file = plan
+        .files()
+        .iter()
+        .find(|file| file.path.file_name() == Some("new.vhd"))
+        .unwrap();
+    assert!(command.contains(&format!("--std-file=19:{}", new_file.path)));
+    assert!(
+        !command
+            .iter()
+            .any(|argument| argument.starts_with("--std="))
+    );
 }
 
 #[test]
@@ -1142,6 +1264,7 @@ fn vunit_plan(vunits: impl FnOnce(&Project, &Discovery) -> VunitSelection) -> Ve
         &workspace.root,
         &spec,
         &builtins_dir,
+        &ToolIdentifiers::default(),
         &mut SourceCache::new(),
     );
     let project = &loaded.project;
@@ -1219,6 +1342,7 @@ fn the_vunit_selection_takes_every_layer_of_run_options() {
         &workspace.root,
         &spec,
         &builtins_dir,
+        &ToolIdentifiers::default(),
         &mut SourceCache::new(),
     );
     let project = &loaded.project;

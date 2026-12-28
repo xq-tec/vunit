@@ -34,6 +34,9 @@
 //! 7.3.4), so that a file that holds only verification units still joins the compile set.
 //! Verification units in `-- psl` comments aren't found, since comments are blanked out.
 //!
+//! The parser doesn't know the directives of the conditional analysis: `sources` blanks them and
+//! the text that they exclude out first ([`vhdl_conditional`](crate::vhdl_conditional)).
+//!
 //! Not ported: parsing of enumeration, record and array types in packages. VUnit only uses
 //! them for com codec generation, which isn't supported.
 //!
@@ -217,9 +220,10 @@ pub struct VhdlComponentDeclaration {
 pub struct VhdlInterfaceElement {
     /// The lowercase name (all names, if the element declares several).
     pub identifier: String,
-    /// The mode (`in`, `out`, …), if given.
+    /// The mode (`in`, `out`, …), if given; `view` for a mode view indication of VHDL-2019.
     pub mode: Option<String>,
-    /// The subtype indication.
+    /// The subtype indication. For a mode view indication without one, it is the name of the view,
+    /// and for an unspecified type of VHDL-2019, the text from `type` on.
     pub subtype_indication: VhdlSubtypeIndication,
     /// The default value, if given.
     pub init_value: Option<String>,
@@ -335,7 +339,7 @@ pub struct ParseError(String);
 ///
 /// Persistent parse caches with another version are discarded, so increment it whenever the
 /// parser's results change.
-pub const PARSER_VERSION: u32 = 6;
+pub const PARSER_VERSION: u32 = 7;
 
 impl VhdlDesignFile {
     /// Parses the raw (Latin-1) contents of a VHDL file.
@@ -677,6 +681,19 @@ static SUBTYPE_INDICATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+/// A mode view indication (IEEE 1076-2019 6.5.2): `view v`, `view v of t`, or `view (v) of t`. In
+/// VHDL-2008, `view` can be the name of a type, also with a constraint.
+static MODE_VIEW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    python_regex(
+        concat!(
+            r"\Aview\b\s*(?:",
+            r"\([^()]*(?:\([^()]*\)[^()]*)*\)\s*of\b(?P<array_subtype>.*)",
+            r"|(?P<view>(?:<ID>)(?:\s*\.\s*(?:<ID>))*)\s*(?:\bof\b(?P<subtype>.*))?\z)",
+        ),
+        MULTILINE_DOTALL,
+    )
+});
+
 static CONTEXT_START_RE: LazyLock<Regex> =
     LazyLock::new(|| python_regex(r"\bcontext\s+(?P<id><ID>)\s+is", MULTILINE));
 
@@ -985,7 +1002,14 @@ fn parse_interface_element(
     }
     let rest = python_strip(&after_colon[first_end..]);
 
-    let (mode, subtype_code) = if is_mode(first) {
+    let (mode, subtype_code) = if let Some(view) = MODE_VIEW_RE.captures(after_colon) {
+        let subtype = view
+            .name("array_subtype")
+            .or_else(|| view.name("subtype"))
+            .or_else(|| view.name("view"));
+        let subtype = subtype.map_or(rest, |found| python_strip(found.as_bytes()));
+        (Some("view".to_owned()), subtype)
+    } else if is_mode(first) {
         if rest.is_empty() {
             return Err(error());
         }
