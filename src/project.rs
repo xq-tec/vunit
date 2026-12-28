@@ -19,15 +19,16 @@
 //! and primitives) and packages in name spaces of their own, which are case-sensitive
 //! (IEEE 1800 3.13), so an entity and a module of the same name coexist.
 //! Each library with such files searches other libraries for the packages it imports, the
-//! interfaces it uses, and the definitions and entities it instantiates: those of its
-//! `sv-libraries` option, or else those that [`Project::finish`] derives from the scans, and
-//! always `vunit_lib` last ([`Library::sv_dependencies`]).
+//! interfaces it uses, and the definitions, entities, and VHDL configurations it instantiates:
+//! those of its `sv-libraries` option, or else those that [`Project::finish`] derives from the
+//! scans, and always `vunit_lib` last ([`Library::sv_dependencies`]).
 //! An instance adds a library to the derived ones only if that library is the only other one
 //! that defines the name and the library itself doesn't, so that no library is picked
-//! arbitrarily and an instance of a unit of the library itself keeps binding to it.
+//! arbitrarily and an instance of a unit of the library itself keeps binding to it; a
+//! configuration counts only if nothing else has the name.
 //! Their analysis edges go to imported and referenced packages and used interfaces, searched as
-//! hydrolyze searches them; instances of other definitions and of VHDL entities are
-//! implementation edges only, searched as hydrolyze's binding searches them.
+//! hydrolyze searches them; instances of other definitions and of VHDL entities and
+//! configurations are implementation edges only, searched as hydrolyze's binding searches them.
 //!
 //! Each language sees units of the other through views that hydrolyze generates
 //! (`doc/mixed_language.md` MX3.6, MX10.1, MX10.3), which are analysis edges here: a VHDL entity
@@ -269,8 +270,8 @@ enum SvDependencyUse {
     PackageReference { file: FileId, package: String },
     /// The interface `interface` used in a file, as an instance or a port.
     Interface { file: FileId, interface: String },
-    /// An instance `name` in a file of a module, program, primitive, or VHDL entity that only
-    /// the other library defines.
+    /// An instance `name` in a file of a module, program, primitive, or VHDL entity or
+    /// configuration that only the other library defines.
     Instance { file: FileId, name: String },
     /// `vunit_lib`, which every library with SystemVerilog or Verilog files searches.
     VunitLib,
@@ -343,6 +344,8 @@ impl Library {
     /// entity (case-insensitive), and that library's VHDL files don't name this one in a
     /// library clause, which would form a cycle; precompiled libraries, whose units aren't
     /// scanned, don't count.
+    /// A VHDL configuration of the name (case-insensitive) counts likewise, but only if no
+    /// library, this one included, defines the name in one of these ways.
     /// In a project with SystemVerilog or Verilog files, `vunit_lib` comes last, also when the
     /// files use its packages, unless the option names it elsewhere; it isn't repeated.
     /// Empty for a library without SystemVerilog or Verilog files, and until
@@ -351,19 +354,28 @@ impl Library {
         self.sv_dependencies.iter().map(|&(library, _)| library)
     }
 
-    /// Whether the library defines a VHDL entity `name` (lowercase).
-    fn has_entity(&self, name: &str) -> bool {
+    /// The VHDL entity or configuration `name` (lowercase) of the library, to which an SV instance
+    /// of the name binds.
+    fn instantiable_unit(&self, name: &str) -> Option<PrimaryUnit> {
         self.primary_unit(name)
-            .is_some_and(|unit| unit.kind == UnitKind::Entity)
+            .filter(|unit| matches!(unit.kind, UnitKind::Entity | UnitKind::Configuration))
     }
 
-    /// Whether an SV instance `name` binds to a unit of the library: a definition of that name
-    /// other than an interface, or an entity whose name equals it case-insensitively.
-    fn has_instance_target(&self, name: &str) -> bool {
+    /// Whether the library has a primary unit of the kind `kind` whose name equals `name`
+    /// case-insensitively.
+    fn has_primary_unit(&self, kind: UnitKind, name: &str) -> bool {
+        self.primary_unit(&name.to_ascii_lowercase())
+            .is_some_and(|unit| unit.kind == kind)
+    }
+
+    /// Whether an SV instance `name` binds to a definition or an entity of the library: a
+    /// definition of that name other than an interface, or an entity whose name equals it
+    /// case-insensitively.
+    fn has_definition_or_entity(&self, name: &str) -> bool {
         matches!(
             self.sv_definitions.get(name),
             Some(&(kind, _)) if kind != SvDefinitionKind::Interface
-        ) || self.has_entity(&name.to_ascii_lowercase())
+        ) || self.has_primary_unit(UnitKind::Entity, name)
     }
 
     /// The file of the SystemVerilog unit `name` of `space`, which is case-sensitive.
@@ -943,7 +955,7 @@ impl Project {
                                 interface: name.clone(),
                             },
                         );
-                    } else if !own.has_entity(&name.to_ascii_lowercase())
+                    } else if !own.has_primary_unit(UnitKind::Entity, name)
                         && let Some(dependency) =
                             self.sv_instance_library(library, vunit_lib, &naming_libraries, name)
                     {
@@ -1005,10 +1017,13 @@ impl Project {
 
     /// The library that an SV instance `name` in `library` adds to the derived SystemVerilog
     /// dependencies ([`Self::sv_library_dependencies`]): the only library other than `library`
-    /// and `vunit_lib` that has a unit the instance can bind to, unless a library other than
-    /// `library` defines an interface `name`, or the library is among `naming_libraries`, those
-    /// whose VHDL files name `library` in a library clause, since the two libraries would then
-    /// depend on each other in a cycle, which hydrolyze can't load.
+    /// and `vunit_lib` that has a definition or an entity the instance can bind to, or if none
+    /// has and `library` has no configuration `name`, the only one with such a configuration,
+    /// so that a configuration makes no other unit of its name ambiguous.
+    /// It adds none if a library other than `library` defines an interface `name`, or if the
+    /// library is among `naming_libraries`, those whose VHDL files name `library` in a library
+    /// clause, since the two libraries would then depend on each other in a cycle, which
+    /// hydrolyze can't load.
     fn sv_instance_library(
         &self,
         library: LibraryId,
@@ -1025,11 +1040,22 @@ impl Project {
         }) {
             return None;
         }
-        let mut candidates = self.libraries().filter(|&(other, candidate)| {
-            other != library && Some(other) != vunit_lib && candidate.has_instance_target(name)
-        });
-        match (candidates.next(), candidates.next()) {
-            (Some((other, _)), None) if !naming_libraries.contains(&other) => Some(other),
+        let others = |defines: &dyn Fn(&Library) -> bool| -> Vec<LibraryId> {
+            self.libraries()
+                .filter(|&(other, candidate)| {
+                    other != library && Some(other) != vunit_lib && defines(candidate)
+                })
+                .map(|(other, _)| other)
+                .collect()
+        };
+        let configures =
+            |candidate: &Library| candidate.has_primary_unit(UnitKind::Configuration, name);
+        let mut candidates = others(&|candidate| candidate.has_definition_or_entity(name));
+        if candidates.is_empty() && !configures(self.library(library)) {
+            candidates = others(&configures);
+        }
+        match *candidates.as_slice() {
+            [other] if !naming_libraries.contains(&other) => Some(other),
             _ => None,
         }
     }
@@ -1694,8 +1720,9 @@ impl Project {
     /// The implementation dependencies of an SV file: for its instances
     /// (`_find_verilog_module_dependencies`), the first definition of each name, searched in the
     /// file's library and then in its SystemVerilog dependencies, in order, and the first VHDL
-    /// entity whose name equals it case-insensitively, searched the same way, with its
-    /// architectures; and the bodies of the VHDL packages that its imports and package references
+    /// entity or configuration whose name equals it case-insensitively, searched the same way, an
+    /// entity with its architectures, while the file of a configuration depends on those of its
+    /// entity itself; and the bodies of the VHDL packages that its imports and package references
     /// name ([`Self::vhdl_package_of_sv_name`]).
     ///
     /// These are the units that hydrolyze's binding searches, so an edge exists exactly where an
@@ -1720,20 +1747,14 @@ impl Project {
             {
                 result.push(definition);
             }
-            let entity = name.to_ascii_lowercase();
-            if let Some(library) =
-                search
-                    .iter()
-                    .map(|&library| self.library(library))
-                    .find(|library| {
-                        library
-                            .primary_unit(&entity)
-                            .is_some_and(|unit| unit.kind == UnitKind::Entity)
-                    })
-                && let Some(unit) = library.primary_unit(&entity)
-            {
+            let vhdl_name = name.to_ascii_lowercase();
+            if let Some((library, unit)) = search.iter().find_map(|&library| {
+                let library = self.library(library);
+                Some((library, library.instantiable_unit(&vhdl_name)?))
+            }) {
                 result.push(unit.file);
-                result.extend(library.architectures(&entity).iter().map(|&(_, id)| id));
+                // none for a configuration
+                result.extend(library.architectures(&vhdl_name).iter().map(|&(_, id)| id));
             }
         }
         result
