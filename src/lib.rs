@@ -71,6 +71,8 @@ pub use crate::runtime::RuntimeError;
 pub use crate::runtime::RuntimeOptions;
 pub use crate::store::CoverResult;
 pub use crate::store::PslResults;
+pub use crate::store::SkippedCount;
+pub use crate::store::SkippedResults;
 pub use crate::store::TestCounts;
 pub use crate::store::TestOutcome;
 pub use crate::store::TestResult;

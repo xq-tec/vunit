@@ -17,6 +17,7 @@ use crate::spec::ConfigurationSpec;
 use crate::spec::IeeeAsserts;
 use crate::spec::TestConfigSpec;
 use crate::store::CoverResult;
+use crate::store::SkippedCount;
 use crate::test_support::TempRoot;
 use crate::test_support::add_sv;
 use crate::test_support::add_vhdl;
@@ -697,6 +698,12 @@ const SUMMARY_EXAMPLE: &str = r#"{
   "psl": {
     "directives": 3, "failures": 1, "assumption_failures": 0, "restriction_failures": 0,
     "covers": [{"path": ":tb_fail:c_burst", "hits": 4}, {"path": ":tb_fail:c_wrap", "hits": 0}]
+  },
+  "skipped": {
+    "constructs": [
+      {"kind": "concurrent-assertion", "count": 12}, {"kind": "covergroup", "count": 1}
+    ],
+    "text": "12 concurrent assertions, 1 covergroup; they checked nothing"
   }
 }"#;
 
@@ -741,6 +748,22 @@ fn the_summary_example_is_read() {
             ],
         })
     );
+    assert_eq!(
+        read.skipped,
+        Some(SkippedResults {
+            constructs: vec![
+                SkippedCount {
+                    kind: "concurrent-assertion".to_owned(),
+                    count: 12,
+                },
+                SkippedCount {
+                    kind: "covergroup".to_owned(),
+                    count: 1,
+                },
+            ],
+            text: "12 concurrent assertions, 1 covergroup; they checked nothing".to_owned(),
+        })
+    );
 }
 
 #[test]
@@ -776,8 +799,8 @@ fn every_end_kind_is_read() {
         });
         let path = temp.write("run_summary.json", text.to_string());
         assert_eq!(
-            summary::read(&path).map(|read| (read.end, read.psl)),
-            Some((expected, None)),
+            summary::read(&path).map(|read| (read.end, read.psl, read.skipped)),
+            Some((expected, None, None)),
             "{text}"
         );
     }
