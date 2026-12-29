@@ -8,8 +8,6 @@
 //! everywhere without a simulator. The trial `real_risim_compiles_uart` uses the risim-runner
 //! named by `RISIM_RUNNER` and the analyzer named by `RISIM_ANALYZER`, and is ignored without
 //! either; the end-to-end tests with risim-runner are in the `acceptance` target.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 mod fake_risim;
 #[path = "../common/trial.rs"]

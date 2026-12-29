@@ -4,8 +4,6 @@
 
 //! Tests ported from `tests/unit/test_test_suites.py`, adapted to one test per simulation, and
 //! tests of the simulation plan.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use serde_json::Value;
 use serde_json::json;

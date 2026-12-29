@@ -2,25 +2,32 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Token-level scanning of SystemVerilog and Verilog files for design elements and references.
+//! Scanning SystemVerilog and Verilog files for design elements, references, and tests.
 //!
-//! A port of `vunit/parsing/verilog/` (`tokenizer.py`, `tokens.py`, `preprocess.py`, and
-//! `parser.py`), without its parse cache.
-//! Like VUnit, the scanner doesn't parse SystemVerilog: a lexer splits the bytes of a file into
-//! tokens, a preprocessor handles macros, conditional compilation, and includes on the tokens,
-//! and finders look for short token patterns, such as `module name` or `name name` for an
-//! instance.
-//! Its results order the compilation; a mistake costs a recompile, since hydrolyze orders the
-//! design units within a call and reports the real errors.
+//! This is a port of `vunit/parsing/verilog/` (`tokenizer.py`, `tokens.py`, `preprocess.py`, and
+//! `parser.py`).
+//! In this module and its submodules, *upstream* is this Python code of VUnit.
 //!
-//! The deviations from upstream are documented in the modules: the lexer and the keyword sets
-//! in `tokenizer`, the include search and directives in `preprocessor`, and the definitions and
-//! references in `parser`.
-//! Beyond upstream, [`scan`] returns the macros defined at the end of the file, so that a
-//! library that is one compilation unit carries them into its next file, and the test markers
-//! of VUnit's testbenches, which upstream's `test/bench.py` scans for.
+//! Like upstream, the scanner doesn't parse the files.
+//! It works in three steps:
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! 1. The lexer in `tokenizer` splits the bytes of a file into tokens.
+//! 2. The `preprocessor` handles macros, conditional compilation, and includes on these tokens.
+//! 3. The *finders* in `parser` look for short token patterns, such as `module name`, or
+//!    `name name` for an instance.
+//!
+//! The dependencies that it finds determine the compile order.
+//! They don't have to be exact: hydrolyze itself orders the design units that are compiled
+//! together, and reports the real errors.
+//!
+//! [`scan`] also returns two results that upstream's parser doesn't have:
+//!
+//! - the macros that are defined at the end of the file, because in a library that is one
+//!   compilation unit, the next file starts with them
+//! - the test markers of VUnit's testbenches, which upstream searches in `test/bench.py`
+//!
+//! Each submodule lists its other deviations from upstream.
+//! The parse cache of upstream is replaced by `sources::sv_scan`.
 
 mod parser;
 mod preprocessor;
@@ -46,42 +53,48 @@ use crate::diagnostics::LineIndex;
 use crate::discovery;
 use crate::discovery::TestScan;
 
-/// The input of [`scan`]: a file, its contents, and its options.
+/// The input of [`scan`].
 #[derive(Debug, Clone, Copy)]
 pub struct ScanInput<'a> {
-    /// The path of the file, which also locates quoted includes.
+    /// The path of the file, whose directory is also the first one that a quoted include searches.
     pub path: &'a Utf8Path,
     /// The contents of the file.
     pub contents: &'a [u8],
-    /// The include directories, searched in order after the directory of the including file.
+    /// The include directories, which are searched in order after the directory of the including
+    /// file.
     pub include_dirs: &'a [Utf8PathBuf],
-    /// The macros defined at the start of the file: those of the options, and in a library that
-    /// is one compilation unit, those carried from the previous file.
+    /// The macros that are defined at the start of the file.
+    ///
+    /// These are the macros of the options or, in a library that is one compilation unit, those at
+    /// the end of the previous file.
     pub defines: &'a Defines,
-    /// The keywords of the file.
+    /// The set of keywords that the file is scanned with.
     pub keywords: KeywordSet,
 }
 
-/// The design elements and references found in a SystemVerilog or Verilog file.
+/// The design elements, references, and tests that were found in a SystemVerilog or Verilog file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SvDesignFile {
-    /// The definitions: modules, macromodules, interfaces, programs, and primitives.
-    ///
-    /// Nested definitions are ignored.
+    /// The modules, macromodules, interfaces, programs, and primitives, without nested ones.
     pub definitions: Vec<SvDefinition>,
     /// The packages.
     pub packages: Vec<SvName>,
-    /// The imported packages, `p` of `import p::…`, in order.
+    /// The names of the imported packages in order, that is, `p` of `import p::…`.
     pub imports: Vec<String>,
-    /// The package references, `p` of `p::x`, in order.
+    /// The names of the packages in other references in order, that is, `p` of `p::x`.
     pub package_references: Vec<String>,
-    /// The instantiated or port types, `m` of `m name` and `m #`, and `i` of `i.modport name`,
-    /// in order: instances of definitions and interface ports, among others.
+    /// The names that are used like the definition of an instance or of an interface port, in
+    /// order.
+    ///
+    /// These are `m` of `m name` and `m #`, and `i` of `i.modport name`.
+    /// Such patterns also match other code, for example a variable whose type is a `typedef`.
     pub instances: Vec<String>,
-    /// The `` `include `` directives, flattened, in include order.
+    /// The `` `include `` directives in the order in which they are processed, including those in
+    /// include files.
     pub includes: Vec<SvInclude>,
-    /// The test markers of VUnit's SystemVerilog testbenches in the file's own bytes
-    /// (`discovery::scan_sv_tests`); includes aren't scanned, as upstream doesn't.
+    /// The test markers of VUnit's SystemVerilog testbenches, found by `discovery::scan_sv_tests`.
+    ///
+    /// Like upstream, this considers only the file itself and not its include files.
     pub tests: TestScan,
 }
 
@@ -92,12 +105,13 @@ pub struct SvDefinition {
     pub name: String,
     /// The kind of definition.
     pub kind: SvDefinitionKind,
-    /// The parameters declared with `parameter` in the definition, in order.
+    /// The parameters that are declared with the keyword `parameter` in the definition, in order.
     pub parameters: Vec<SvParameter>,
-    /// The bytes of the name in the file, if the file spells it itself, not an include or a
-    /// macro.
+    /// The byte range of the name in the file.
+    ///
+    /// It is `None` if the name comes from an include file or a macro.
     pub name_range: Option<Range<usize>>,
-    /// The lines and columns of [`name_range`](Self::name_range), for diagnostics.
+    /// The lines and columns of [`name_range`](Self::name_range), which diagnostics need.
     pub name_location: Option<diagnostics::Range>,
 }
 
@@ -106,8 +120,10 @@ pub struct SvDefinition {
 pub struct SvParameter {
     /// The name.
     pub name: String,
-    /// Whether the parameter is declared `parameter string NAME`, with no other token between
-    /// `parameter` and the name, and without unpacked dimensions after it.
+    /// Whether the parameter is declared exactly as `parameter string NAME`.
+    ///
+    /// This excludes declarations with other tokens before the name, and arrays, which have
+    /// unpacked dimensions after the name.
     pub string: bool,
 }
 
@@ -138,34 +154,38 @@ impl fmt::Display for SvDefinitionKind {
     }
 }
 
-/// A named design element other than a definition: a package.
+/// The name of a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SvName {
     /// The name.
     pub name: String,
-    /// The bytes of the name in the file, if the file spells it itself, not an include or a
-    /// macro.
+    /// The byte range of the name in the file.
+    ///
+    /// It is `None` if the name comes from an include file or a macro.
     pub name_range: Option<Range<usize>>,
-    /// The lines and columns of [`name_range`](Self::name_range), for diagnostics.
+    /// The lines and columns of [`name_range`](Self::name_range), which diagnostics need.
     pub name_location: Option<diagnostics::Range>,
 }
 
 /// An `` `include `` directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SvInclude {
-    /// The file name as the directive spells it, without quotes.
+    /// The file name in the directive, without quotes.
     pub spelling: String,
-    /// The file found, or `None` if none was.
+    /// The path of the include file, or `None` if it wasn't found.
     pub path: Option<Utf8PathBuf>,
 }
 
-/// Scans a SystemVerilog or Verilog file, and returns what it finds and the macros defined at
-/// its end.
+/// Scans a SystemVerilog or Verilog file, and returns the results and the macros that are defined
+/// at its end.
 ///
-/// `file_reader` reads included files; a quoted `` `include `` searches the directory of the
-/// including file, then the include directories of `input`, and takes the first file that
-/// `file_reader` reads.
-/// Problems, such as a missing include file or a malformed directive, are logged at debug level.
+/// `file_reader` reads the include files.
+/// A quoted `` `include `` tries the directory of the including file first, and then the include
+/// directories of `input`.
+/// The first file that `file_reader` can read is used.
+///
+/// Problems, such as a missing include file or a malformed directive, are only logged at debug
+/// level.
 pub fn scan(
     input: &ScanInput<'_>,
     file_reader: impl FnMut(&Utf8Path) -> io::Result<Arc<[u8]>>,
@@ -183,7 +203,7 @@ pub fn scan(
     (design_file, defines)
 }
 
-/// Scans a file like [`scan`], and returns its problems instead of logging them.
+/// Works like [`scan`], but returns the problems instead of logging them.
 fn scan_with_problems(
     input: &ScanInput<'_>,
     file_reader: impl FnMut(&Utf8Path) -> io::Result<Arc<[u8]>>,

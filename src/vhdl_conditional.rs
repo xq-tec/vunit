@@ -2,26 +2,39 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Conditional analysis of VHDL files: the directives `` `if ``, `` `elsif ``, `` `else ``, and
-//! `` `end `` (IEEE 1076-2019 24.2), which work in the files of every standard.
+//! Conditional analysis of VHDL files.
 //!
-//! [`blanked`] replaces the directives and the text that they exclude by spaces, so that
-//! [`crate::vhdl_parser`] finds only the design units and tests that riSim analyzes, at their
-//! offsets.
-//! The result depends on the file's [`ConditionalSettings`].
+//! The directives `` `if ``, `` `elsif ``, `` `else ``, and `` `end `` exclude parts of a file
+//! (IEEE 1076-2019 24.2).
+//! Only VHDL-2019 defines them, but riSim supports them in the files of every standard.
+//! In this module, LRM clauses are those of VHDL-2019.
 //!
-//! It follows riSim's analyzer, hydrolyze, on which this crate doesn't depend; riSim's tests check
-//! that the two agree:
-//! - a directive in a comment, a string literal, or a protected envelope is none, but excluded text
-//!   is searched for directives line by line, whatever it contains;
-//! - an identifier that isn't defined is the empty string, and a condition with a mistake is false;
-//! - a directive counts also if other text precedes it on its line, which the analyzer reports.
+//! [`blanked`] replaces the directives and the excluded text by spaces.
+//! [`crate::vhdl_parser`] then finds only the design units and tests that riSim analyzes, and their
+//! offsets are still correct.
+//! The result depends on the [`ConditionalSettings`] of the file.
 //!
-//! Mistakes aren't reported here, since the analyzer does.
-//! One difference is left: the text of a `-- psl` comment is a comment here, also with the option
-//! `psl-comments`, so a `/*` in it doesn't start one that hides directives.
+//! # Agreement with hydrolyze
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! This module must exclude the same text as hydrolyze, riSim's analyzer.
+//! The code is separate because this crate doesn't depend on hydrolyze, but a test in `risim-lsp`
+//! compares the two.
+//! The following rules matter most:
+//!
+//! - In ordinary text, a directive doesn't count if it is in a comment, a string literal, or a
+//!   protected envelope.
+//! - In excluded text, a directive counts whenever it is at the start of a line, whatever the text
+//!   around it is.
+//! - An identifier that isn't defined has the empty string as its value.
+//! - A condition with a mistake is false.
+//! - A directive also counts if other text precedes it on its line, although this is an error.
+//!
+//! Mistakes aren't reported here, because hydrolyze reports them.
+//!
+//! There is one known difference.
+//! With the option `psl-comments`, hydrolyze reads the text of a `-- psl` comment, so a `/*` in it
+//! starts a comment that can hide directives.
+//! This module treats a `-- psl` comment like any other comment.
 
 #![expect(
     clippy::string_slice,
@@ -42,7 +55,8 @@ use crate::spec::Encoding;
 use crate::spec::Options;
 use crate::vhdl_standard::VhdlStandard;
 
-/// The standard conditional analysis identifiers (24.2.2), which only the tool defines.
+/// The names of the standard conditional analysis identifiers, which only the tool can define (LRM
+/// 24.2.2).
 pub const STANDARD_IDENTIFIERS: [&str; 6] = [
     "VHDL_VERSION",
     "TOOL_TYPE",
@@ -52,10 +66,10 @@ pub const STANDARD_IDENTIFIERS: [&str; 6] = [
     "TOOL_VERSION",
 ];
 
-/// The reserved words of VHDL-2008 and VHDL-2019 (15.10), in lowercase and sorted.
+/// The reserved words of VHDL-2008 and VHDL-2019 together, in lowercase and sorted (LRM 15.10).
 ///
-/// VHDL-2008 alone reserves `assume_guarantee` and `restrict_guarantee`, and VHDL-2019 alone
-/// `private`, `view`, and `vpkg`.
+/// Only VHDL-2008 reserves `assume_guarantee` and `restrict_guarantee`.
+/// Only VHDL-2019 reserves `private`, `view`, and `vpkg`.
 pub const RESERVED_WORDS: [&str; 118] = [
     "abs",
     "access",
@@ -177,11 +191,13 @@ pub const RESERVED_WORDS: [&str; 118] = [
     "xor",
 ];
 
-/// The deepest nesting of parentheses in a condition, as in hydrolyze.
+/// The maximum nesting depth of parentheses in a condition, which is the same as in hydrolyze.
 const MAX_CONDITION_DEPTH: u32 = 64;
 
-/// The values of the standard conditional analysis identifiers that describe the tool (24.2.2),
-/// which the application sets; `VHDL_VERSION` follows from the standard of the file.
+/// The values of the standard conditional analysis identifiers that describe the tool (LRM 24.2.2).
+///
+/// The application sets them.
+/// The remaining standard identifier, `VHDL_VERSION`, follows from the standard of the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolIdentifiers {
     /// `TOOL_TYPE`.
@@ -196,22 +212,23 @@ pub struct ToolIdentifiers {
     pub version: String,
 }
 
-/// What decides which text of a VHDL file its directives exclude.
+/// The settings that determine which text the directives of a VHDL file exclude.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConditionalSettings {
-    /// The standard of the file, whose year is `VHDL_VERSION`.
+    /// The standard of the file, which determines the value of `VHDL_VERSION`.
     pub standard: VhdlStandard,
-    /// The encoding of the file; by default Latin-1.
+    /// The encoding of the file, or `None` for the default, Latin-1.
     pub encoding: Option<Encoding>,
-    /// The values of the user's identifiers, by their names in lowercase.
+    /// The values of the identifiers that the user defines, by their names in lowercase.
     pub defines: BTreeMap<String, String>,
-    /// The other standard identifiers.
+    /// The values of the identifiers that describe the tool.
     pub tool: ToolIdentifiers,
 }
 
 impl ConditionalSettings {
-    /// The settings of a file with the standard `standard` in a library with the effective options
-    /// `options`.
+    /// Creates the settings for a file of the standard `standard`.
+    ///
+    /// `options` are the effective options of its library.
     pub fn new(standard: VhdlStandard, options: &Options, tool: &ToolIdentifiers) -> Self {
         Self {
             standard,
@@ -225,7 +242,9 @@ impl ConditionalSettings {
         }
     }
 
-    /// The hash of the settings, which tells the parse results of a file with directives apart.
+    /// Returns a hash of all settings.
+    ///
+    /// The parse results of a file with directives are stored separately for each hash.
     pub fn hash(&self) -> ContentHash {
         let Self {
             standard,
@@ -257,7 +276,9 @@ impl ConditionalSettings {
         ContentHash::of(&text)
     }
 
-    /// The value of the identifier `name`, in any case; an undefined one is the empty string.
+    /// Returns the value of the identifier `name`, whose case doesn't matter.
+    ///
+    /// The value of an undefined identifier is the empty string.
     fn value(&self, name: &str) -> &str {
         let [version, tool_type, vendor, tool_name, edition, tool_version] = STANDARD_IDENTIFIERS;
         let standard = [
@@ -285,25 +306,25 @@ impl ConditionalSettings {
     }
 }
 
-/// Why [`check_define`] rejects a definition of `vhdl-defines`.
+/// The reason why [`check_define`] rejects a definition in the option `vhdl-defines`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DefineError {
-    /// The name is no basic identifier, or a word that VHDL-2008 reserves.
+    /// The name isn't a basic identifier, or it is a reserved word of VHDL-2008.
     #[error("the name must be a VHDL identifier and no reserved word")]
     InvalidName,
     /// The name is one of the [`STANDARD_IDENTIFIERS`].
     #[error("a standard identifier can't be redefined")]
     StandardIdentifier,
-    /// The value has a character outside of Latin-1.
+    /// The value contains a character outside of Latin-1.
     #[error("the value may only have Latin-1 characters")]
     InvalidValue,
 }
 
-/// Checks the name of a conditional analysis identifier that a user defines.
+/// Checks the name of a conditional analysis identifier that a user wants to define.
 ///
 /// # Errors
 ///
-/// Fails if `name` is no basic identifier, is a word that VHDL-2008 reserves, or is one of the
+/// Fails if `name` isn't a basic identifier, if VHDL-2008 reserves it, or if it is one of the
 /// [`STANDARD_IDENTIFIERS`].
 pub fn check_define_name(name: &str) -> Result<(), DefineError> {
     if !is_conditional_identifier(name, VhdlStandard::Vhdl2008) {
@@ -318,13 +339,14 @@ pub fn check_define_name(name: &str) -> Result<(), DefineError> {
     Ok(())
 }
 
-/// Checks the definition of the conditional analysis identifier `name` as `value` by a user, as
-/// `risim analyze --vhdl-define` does.
+/// Checks whether a user may define the conditional analysis identifier `name` as `value`.
+///
+/// `risim analyze --vhdl-define` applies the same rules.
 ///
 /// # Errors
 ///
-/// Fails like [`check_define_name`], and if `value` has a character that the type `CHARACTER`
-/// lacks.
+/// Fails if [`check_define_name`] rejects the name, or if `value` contains a character that the
+/// type `CHARACTER` doesn't have.
 pub fn check_define(name: &str, value: &str) -> Result<(), DefineError> {
     check_define_name(name)?;
     if value.chars().any(|character| character > '\u{ff}') {
@@ -342,16 +364,18 @@ static DIRECTIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// Whether `contents` may have directives of the conditional analysis, so that [`blanked`] changes
-/// them and depends on the settings; `false` for nearly all files.
+/// Returns `false` if `contents` certainly has no directives of the conditional analysis.
+///
+/// This is the case for nearly all files.
+/// [`blanked`] then returns the contents unchanged, whatever the settings are.
 pub fn may_have_directives(contents: &[u8]) -> bool {
     DIRECTIVE_RE.is_match(contents)
 }
 
-/// Returns the contents of a VHDL file with its conditional analysis directives and the text that
-/// they exclude under `settings` replaced by spaces.
+/// Returns the contents of a VHDL file without its directives and the text that they exclude.
 ///
-/// Line separators stay, and so do all offsets.
+/// These parts are replaced by spaces, except for line feeds and carriage returns.
+/// All offsets therefore stay the same.
 pub fn blanked<'contents>(
     contents: &'contents [u8],
     settings: &ConditionalSettings,
@@ -359,7 +383,8 @@ pub fn blanked<'contents>(
     if !may_have_directives(contents) {
         return Cow::Borrowed(contents);
     }
-    // The analyzer rejects a file that isn't valid in its encoding.
+    // If the file isn't valid UTF-8, the encoding doesn't matter, because hydrolyze rejects the
+    // file.
     let utf8 = (settings.encoding == Some(Encoding::Utf8))
         .then(|| str::from_utf8(contents).ok())
         .flatten();
@@ -368,7 +393,7 @@ pub fn blanked<'contents>(
         Cow::Borrowed,
     );
     let mut result = contents.to_vec();
-    // The offset in the text up to which is counted, and the offset of it in the contents.
+    // `counted` is an offset in `text`, and `offset` is the corresponding offset in `contents`.
     let (mut counted, mut offset) = (0, 0);
     let mut contents_offset = |position: usize| {
         let part = &text[counted..position];
@@ -392,16 +417,17 @@ pub fn blanked<'contents>(
     Cow::Owned(result)
 }
 
-/// Returns the ranges of the directives of `text` and of the text that they exclude, in order.
+/// Returns the ranges of the directives in `text` and of the text that they exclude, in order.
 ///
-/// The loop finds the directives as hydrolyze's lexer does, for which it reads just enough of the
-/// other lexical elements: what can contain a `` ` ``, a quotation mark, or the start of a comment.
+/// The function must find the same directives as hydrolyze's lexer.
+/// It therefore also reads the other lexical elements, but only as precisely as needed to recognize
+/// those that can contain a `` ` ``, a quotation mark, or the start of a comment.
 fn hidden_ranges(text: &str, settings: &ConditionalSettings) -> Vec<Range<usize>> {
     let mut hidden = Vec::new();
     let mut open: Vec<OpenIf> = Vec::new();
     let mut position = 0;
-    // Whether an apostrophe starts an attribute or a qualified expression here, not a character
-    // literal.
+    // Whether an apostrophe at this position starts an attribute name or a qualified expression,
+    // and not a character literal.
     let mut after_name = false;
     let mut after_apostrophe = false;
     while let Some(character) = text[position..].chars().next() {
@@ -435,7 +461,8 @@ fn hidden_ranges(text: &str, settings: &ConditionalSettings) -> Vec<Range<usize>
                     .unwrap_or(rest.len());
                 digits + usize::from(rest[digits..].starts_with(['e', 'E']))
             },
-            // The digits of a based literal are no name.
+            // Skip the digits of a based literal, because they can be letters, which would look
+            // like a name.
             '#' => {
                 after_name = false;
                 let digits = 1 + rest[1..]
@@ -485,7 +512,7 @@ fn hidden_ranges(text: &str, settings: &ConditionalSettings) -> Vec<Range<usize>
     hidden
 }
 
-/// A directive that decides which text is excluded.
+/// A directive of the conditional analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Directive {
     /// `` `if ``.
@@ -496,21 +523,21 @@ enum Directive {
     Else,
     /// `` `end ``.
     End,
-    /// `` `warning `` or `` `error ``, which only report.
+    /// `` `warning `` or `` `error ``, which only report a message.
     Message,
 }
 
-/// An `` `if `` whose `` `end `` hasn't been read yet.
+/// An `` `if `` whose `` `end `` hasn't been reached yet.
 #[derive(Debug, Clone, Copy)]
 struct OpenIf {
-    /// Whether one of its branches so far is included.
+    /// Whether one of the branches so far was included.
     taken: bool,
-    /// Whether its `` `else `` was read.
+    /// Whether the `` `else `` was reached.
     in_else: bool,
 }
 
 impl Directive {
-    /// Returns the directive at the start of `text`, and the text after its word.
+    /// Returns the directive at the start of `text`, and the text after the directive's word.
     fn read(text: &str) -> Option<(Self, &str)> {
         let rest = text.strip_prefix('`')?;
         let (word, rest) = rest.split_at(word_length(rest));
@@ -527,8 +554,10 @@ impl Directive {
         .map(|(_, directive)| (directive, rest))
     }
 
-    /// Evaluates the directive, whose line is `line`, with the open `` `if ``s `open`, and returns
-    /// whether the text after it is excluded.
+    /// Evaluates the directive on the line `line`, and returns whether the text after it is
+    /// excluded.
+    ///
+    /// `open` contains the `` `if ``s that are open, and is updated.
     fn excludes(self, line: &str, settings: &ConditionalSettings, open: &mut Vec<OpenIf>) -> bool {
         let holds = || {
             Self::read(line)
@@ -545,7 +574,7 @@ impl Directive {
                 !taken
             },
             Self::Elsif | Self::Else => {
-                // Without an `if`, it is only an error.
+                // Without an open `if`, the directive is an error, and it excludes nothing.
                 let Some(branches) = open.last_mut() else {
                     return false;
                 };
@@ -585,7 +614,9 @@ enum Token<'line> {
     End,
 }
 
-/// A recursive descent parser and evaluator of a condition; `None` is a mistake in it.
+/// A recursive descent parser that also evaluates a condition.
+///
+/// Its methods return `None` if the condition has a mistake.
 struct Condition<'line> {
     /// The text after the current token.
     rest: &'line str,
@@ -595,7 +626,7 @@ struct Condition<'line> {
 }
 
 impl<'line> Condition<'line> {
-    /// Evaluates `text`, a condition and `then`.
+    /// Evaluates `text`, which must consist of a condition and the word `then`.
     fn evaluate(text: &'line str, settings: &'line ConditionalSettings) -> Option<bool> {
         let mut condition = Self {
             rest: text,
@@ -611,7 +642,7 @@ impl<'line> Condition<'line> {
         (condition.token == Token::End).then_some(value)
     }
 
-    /// Reads relations joined by one logical operator.
+    /// Reads one relation, or several relations that are joined by the same logical operator.
     fn expression(&mut self, depth: u32) -> Option<bool> {
         let mut value = self.relation(depth)?;
         let mut first = None;
@@ -636,7 +667,7 @@ impl<'line> Condition<'line> {
         Some(value)
     }
 
-    /// Reads a relation, or a condition in parentheses with an optional `not`.
+    /// Reads a relation, or a condition in parentheses that may follow a `not`.
     fn relation(&mut self, depth: u32) -> Option<bool> {
         if self.at_word("not") {
             self.advance();
@@ -657,8 +688,10 @@ impl<'line> Condition<'line> {
             return None;
         };
         self.advance();
-        // The code points of Latin-1 are the positions of `CHARACTER`, UTF-8 keeps their order,
-        // and a prefix is less, as in 9.2.3.
+        // Comparing the strings gives the order that LRM 9.2.3 requires.
+        // In Latin-1, the code points are the positions of `CHARACTER`, and UTF-8 keeps the order
+        // of code points.
+        // A string is also less than a longer string that starts with it.
         let ordering = self.settings.value(name).cmp(text.as_str());
         Some(match relation {
             "=" => ordering.is_eq(),
@@ -684,12 +717,12 @@ impl<'line> Condition<'line> {
         Some(value)
     }
 
-    /// Whether the current token is the word `word`, in any case.
+    /// Returns `true` if the current token is the word `word`, whose case doesn't matter.
     const fn at_word(&self, word: &str) -> bool {
         matches!(self.token, Token::Word(other) if other.eq_ignore_ascii_case(word))
     }
 
-    /// Reads the next token, after white space and delimited comments.
+    /// Reads the next token, and skips white space and delimited comments before it.
     fn advance(&mut self) {
         let mut rest = self.rest.trim_start_matches(is_blank);
         while let Some((_, after)) = rest
@@ -703,7 +736,7 @@ impl<'line> Condition<'line> {
             Some(_) if rest.starts_with("--") => (Token::End, rest.len()),
             Some('(') => (Token::Left, 1),
             Some(')') => (Token::Right, 1),
-            // A character outside of Latin-1, which UTF-8 files can have, is a mistake too.
+            // In a UTF-8 file, a character outside of Latin-1 is a mistake too.
             Some('"') => delimited_length(rest, '"')
                 .filter(|&length| rest[..length].chars().all(is_graphic))
                 .map_or((Token::Other, rest.len()), |length| {
@@ -727,11 +760,13 @@ impl<'line> Condition<'line> {
     }
 }
 
-/// Returns the length of the excluded text at the start of `text`, which starts at the start of a
-/// line: up to the directive that ends its branch, or up to the end of the text.
+/// Returns the length of the excluded text at the start of `text`, which must be the start of a
+/// line.
 ///
-/// Only the lines that start with a directive count, whatever they are in, since 24.2.1 excludes
-/// lines; those between a nested `` `if `` and its `` `end `` are excluded too.
+/// The excluded text ends at the directive that ends the branch, or at the end of `text`.
+/// Only directives at the start of a line are considered, even if they are in a comment or a string
+/// literal, because LRM 24.2.1 excludes whole lines.
+/// The text between a nested `` `if `` and its `` `end `` is excluded as well.
 fn excluded_length(text: &str) -> usize {
     let mut depth = 0_u32;
     find_line(text, |line| {
@@ -747,15 +782,17 @@ fn excluded_length(text: &str) -> usize {
     })
 }
 
-/// Whether the tool directive with the text `directive` after its `` ` `` starts a protected
-/// envelope, whose content is no VHDL.
+/// Returns `true` if a tool directive starts a protected envelope, whose content isn't VHDL.
+///
+/// `directive` is the text after the `` ` ``.
 fn begins_envelope(directive: &str) -> bool {
     let (word, payload) = directive.split_at(word_length(directive));
     word.eq_ignore_ascii_case("protect") && starts_with_word(payload, "begin_protected")
 }
 
-/// Returns the length of the content of a protected envelope at the start of `text`, up to the
-/// directive that ends it, or up to the end of the text.
+/// Returns the length of the content of a protected envelope at the start of `text`.
+///
+/// The content ends at the directive that ends the envelope, or at the end of `text`.
 fn envelope_length(text: &str) -> usize {
     find_line(text, |line| {
         line.strip_prefix('`')
@@ -766,8 +803,11 @@ fn envelope_length(text: &str) -> usize {
     })
 }
 
-/// Returns the offset of the first line of `text`, without its leading white space, for which
-/// `matches` holds, or the length of `text`.
+/// Returns the offset of the first line of `text` for which `matches` returns `true`.
+///
+/// Leading white space of the line is skipped, both in the offset and in the argument of `matches`.
+/// This argument contains the rest of `text`, not only the line.
+/// If there is no such line, the result is the length of `text`.
 fn find_line(text: &str, mut matches: impl FnMut(&str) -> bool) -> usize {
     let mut start = 0;
     loop {
@@ -783,14 +823,17 @@ fn find_line(text: &str, mut matches: impl FnMut(&str) -> bool) -> usize {
     }
 }
 
-/// Whether `text`, after leading white space, starts with the word `word`, in any case.
+/// Returns `true` if `text` starts with the word `word`, after optional white space and in any
+/// case.
 fn starts_with_word(text: &str, word: &str) -> bool {
     let text = text.trim_start_matches(is_blank);
     text[..word_length(text)].eq_ignore_ascii_case(word)
 }
 
-/// Returns the length of the string literal or extended identifier at the start of `text`, which
-/// starts with its `delimiter`, or `None` if it isn't closed before a control character.
+/// Returns the length of the string literal or extended identifier at the start of `text`.
+///
+/// `text` must start with `delimiter`.
+/// The result is `None` if there is no closing delimiter before the next control character.
 fn delimited_length(text: &str, delimiter: char) -> Option<usize> {
     let mut characters = text.char_indices().skip(1).peekable();
     while let Some((index, character)) = characters.next() {
@@ -805,12 +848,12 @@ fn delimited_length(text: &str, delimiter: char) -> Option<usize> {
     None
 }
 
-/// Returns the length of the line at the start of `text`, without its end.
+/// Returns the length of the line at the start of `text`, without its line separator.
 fn line_length(text: &str) -> usize {
     text.find(is_end_of_line).unwrap_or(text.len())
 }
 
-/// Returns the length of the line separator at the start of `text`, or 0.
+/// Returns the length of the line separator at the start of `text`, or 0 if there is none.
 fn separator_length(text: &str) -> usize {
     if text.starts_with("\r\n") {
         2
@@ -819,13 +862,15 @@ fn separator_length(text: &str) -> usize {
     }
 }
 
-/// Returns the length of the characters of a basic identifier at the start of `text`.
+/// Returns the length of the word at the start of `text`.
+///
+/// A word consists of letters, digits, and underlines.
 fn word_length(text: &str) -> usize {
     text.find(|character| !is_word_character(character))
         .unwrap_or(text.len())
 }
 
-/// Whether `name` is a basic identifier (15.4.2) that `standard` doesn't reserve.
+/// Returns `true` if `name` is a basic identifier (LRM 15.4.2) that `standard` doesn't reserve.
 fn is_conditional_identifier(name: &str, standard: VhdlStandard) -> bool {
     name.starts_with(is_letter)
         && name.chars().all(is_word_character)
@@ -834,8 +879,9 @@ fn is_conditional_identifier(name: &str, standard: VhdlStandard) -> bool {
         && !is_reserved(name, standard)
 }
 
-/// Whether `standard` reserves `word`, in any case (15.10); the standards before VHDL-2008 count
-/// as VHDL-2008.
+/// Returns `true` if `standard` reserves `word` (LRM 15.10), whose case doesn't matter.
+///
+/// Standards before VHDL-2008 are treated like VHDL-2008.
 fn is_reserved(word: &str, standard: VhdlStandard) -> bool {
     let word = word.to_ascii_lowercase();
     let is_2019 = standard == VhdlStandard::Vhdl2019;
@@ -846,7 +892,7 @@ fn is_reserved(word: &str, standard: VhdlStandard) -> bool {
     }
 }
 
-/// Whether `character` is a letter of a basic identifier.
+/// Returns `true` if `character` is a letter that a basic identifier can contain.
 const fn is_letter(character: char) -> bool {
     matches!(
         character,
@@ -854,28 +900,29 @@ const fn is_letter(character: char) -> bool {
     )
 }
 
-/// Whether `character` is a letter, a digit, or an underline.
+/// Returns `true` if `character` is a letter, a digit, or an underline.
 const fn is_word_character(character: char) -> bool {
     is_letter(character) || matches!(character, '0'..='9' | '_')
 }
 
-/// Whether `character` is white space within a line.
+/// Returns `true` if `character` is white space within a line.
 const fn is_blank(character: char) -> bool {
     matches!(character, '\t' | ' ' | '\u{a0}')
 }
 
-/// Whether `character` ends a line, as VT and FF do too (15.3).
+/// Returns `true` if `character` ends a line, which includes vertical tab and form feed (LRM 15.3).
 const fn is_end_of_line(character: char) -> bool {
     matches!(character, '\n' | '\r' | '\u{b}' | '\u{c}')
 }
 
-/// Whether `character` is a control character, which ends a string literal without its closing
-/// quotation mark.
+/// Returns `true` if `character` is a control character.
+///
+/// String literals and extended identifiers can't contain one, so it ends an unclosed one.
 const fn is_control(character: char) -> bool {
     matches!(character, '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}')
 }
 
-/// Whether `character` is a graphic character (15.2).
+/// Returns `true` if `character` is a graphic character (LRM 15.2).
 const fn is_graphic(character: char) -> bool {
     matches!(character, '\u{20}'..='\u{7e}' | '\u{a0}'..='\u{ff}')
 }
@@ -884,7 +931,7 @@ const fn is_graphic(character: char) -> bool {
 mod tests {
     use super::*;
 
-    /// The settings with the identifiers `defines`, and a tool with the name `riSim`.
+    /// Returns settings with the identifiers `defines`, for a tool with the name `riSim`.
     fn settings(defines: &[(&str, &str)]) -> ConditionalSettings {
         ConditionalSettings {
             defines: defines
@@ -899,7 +946,7 @@ mod tests {
         }
     }
 
-    /// The words of `text` that remain, separated by spaces.
+    /// Returns the words of `text` that aren't excluded, separated by spaces.
     fn remaining(text: &str) -> String {
         let blanked = blanked(
             text.as_bytes(),
@@ -910,7 +957,7 @@ mod tests {
         blanked.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// Whether `condition` holds.
+    /// Returns `true` if `condition` holds.
     fn holds(condition: &str) -> bool {
         match remaining(&format!("`if {condition}\nyes\n`else\nno\n`end if\n")).as_str() {
             "yes" => true,
@@ -941,7 +988,7 @@ mod tests {
         for condition in [
             "BOARD = \"b\" then",
             "BOARD <= \"A\" then",
-            // mistakes
+            // Conditions with mistakes.
             "BOARD = \"a\"",
             "BOARD = \"a\" then more",
             "BOARD = \"a then",
@@ -989,7 +1036,7 @@ mod tests {
 9
 ";
         assert_eq!(remaining(text), "0 4 5 8 9");
-        // stray directives and a missing `end`
+        // Directives without an `if`, and an `if` without its `end`.
         assert_eq!(remaining("`else\n1\n`end if\n2\n"), "1 2");
         assert_eq!(remaining("1\n`if BOARD = \"b\" then\n2\n"), "1");
         assert_eq!(
@@ -998,7 +1045,8 @@ mod tests {
         );
     }
 
-    /// Directives count only where the lexer sees one, but excluded text isn't read as VHDL.
+    /// Directives in comments, literals, and protected envelopes don't count, but in excluded text
+    /// they do.
     #[test]
     fn directives_in_other_lexical_elements() {
         let excluding = "\n`if BOARD = \"b\" then\nexcluded\n`end if\ny";
@@ -1023,7 +1071,7 @@ mod tests {
         assert!(hidden(
             "`protect begin_protected\n/* \"\n`protect end_protected"
         ));
-        // An unclosed string in excluded text, and a directive in a comment there.
+        // Excluded text can contain an unclosed string literal and the start of a comment.
         assert_eq!(
             remaining("`if BOARD = \"b\" then\n\" /*\n`else\n1\n`end if\n"),
             "1"
@@ -1034,7 +1082,7 @@ mod tests {
         );
     }
 
-    /// Every separator of lines ends a directive, and line feeds and carriage returns stay.
+    /// Every line separator ends a directive, and line feeds and carriage returns are preserved.
     #[test]
     fn line_separators() {
         for separator in ["\n", "\r\n", "\r", "\u{b}", "\u{c}"] {
@@ -1045,7 +1093,8 @@ mod tests {
         assert_eq!(&*blanked, b"                \r\n  \n    \nc");
     }
 
-    /// The offsets are those of the contents in both encodings, which also decide what a value is.
+    /// In both encodings, the offsets are those of the contents, and the values are decoded
+    /// correctly.
     #[test]
     fn encodings() {
         let latin1_settings = settings(&[("A", "\u{e4}")]);
@@ -1068,7 +1117,7 @@ mod tests {
             ..latin1_settings
         };
         assert_eq!(kept(text.as_bytes(), &utf8_settings), b"xz");
-        // A character outside of Latin-1 is a mistake in the condition.
+        // A character outside of Latin-1 is a mistake in a condition.
         let beyond = "`if A /= \"\u{3b1}\" then\nx\n`else\ny\n`end if\nz";
         assert_eq!(kept(beyond.as_bytes(), &utf8_settings), b"yz");
     }
@@ -1087,7 +1136,7 @@ mod tests {
     fn definitions() {
         assert!(RESERVED_WORDS.is_sorted());
         assert_eq!(check_define("Board_1", "a = \"b\""), Ok(()));
-        // a reserved word of VHDL-2019 only
+        // Only VHDL-2019 reserves this word.
         assert_eq!(check_define("view", ""), Ok(()));
         for name in [
             "", "1a", "_a", "a_", "a__b", "a b", "\\a\\", "Entity", "\u{3b1}",

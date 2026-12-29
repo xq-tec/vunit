@@ -40,8 +40,6 @@
 //!   A workspace closed without its directory saves nothing.
 //!
 //! [`OUTPUT_QUIET`]: crate::watch::OUTPUT_QUIET
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 mod actor;
 mod loader;

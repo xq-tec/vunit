@@ -2,10 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Loading the project of a workspace: reading the configuration, collecting and parsing the
-//! sources, and discovering the testcases.
+//! Loading the project of a workspace.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! [`Loader::load`] reads the configuration, collects and parses the sources, and discovers the
+//! testcases.
 
 use std::sync::Arc;
 
@@ -44,7 +44,7 @@ pub(super) struct Model {
 pub(super) struct Loaded {
     /// The project, or `None` if the configuration never had a valid specification.
     pub model: Option<Arc<Model>>,
-    /// Problems with the configuration file, the specification and the test configurations.
+    /// Problems with the configuration file, the specification, and the test configurations.
     pub config_diagnostics: Vec<Diagnostic>,
     /// Problems with source files and testbenches.
     pub project_diagnostics: Vec<Diagnostic>,
@@ -52,7 +52,7 @@ pub(super) struct Loaded {
     pub watch_targets: WatchTargets,
 }
 
-/// The configuration of a project: where it comes from, and the last valid specification.
+/// The configuration of a project: where it comes from, and its last valid specification.
 #[derive(Debug)]
 pub(super) struct ProjectConfig {
     config_file: Option<Utf8PathBuf>,
@@ -60,15 +60,15 @@ pub(super) struct ProjectConfig {
     spec: Option<ProjectSpec>,
     /// The problems found when the configuration file was last read.
     config_file_diagnostics: Vec<Diagnostic>,
-    /// The check of the run options of the configuration file.
+    /// The check for the run options in the configuration file.
     check_run_options: Option<CheckRunOptions>,
 }
 
 impl ProjectConfig {
-    /// Creates a configuration from `source`, whose configuration file's run options
-    /// `check_run_options` checks.
+    /// Creates a configuration from `source`, without reading the configuration file yet.
     ///
-    /// The configuration file path, if any, is absolute. A configuration file isn't read yet.
+    /// The path of the configuration file, if there is one, must be absolute.
+    /// `check_run_options` checks the run options in the file.
     pub(super) fn new(source: ProjectSource, check_run_options: Option<CheckRunOptions>) -> Self {
         let (config_file, spec) = match source {
             ProjectSource::ConfigFile(path) => (Some(path), None),
@@ -84,11 +84,12 @@ impl ProjectConfig {
 
     /// Reads the configuration file, if there is one.
     ///
-    /// A valid specification replaces the previous one; otherwise the previous one stays.
+    /// A valid specification replaces the previous one.
+    /// If the file has no valid specification, the previous one stays.
     ///
     /// # Errors
     ///
-    /// Fails if the file can't be read; the problem is also kept as a diagnostic.
+    /// Fails if the file can't be read; the error is also kept as a diagnostic.
     pub(super) fn read(&mut self) -> Result<(), config::ReadError> {
         let Some(path) = &self.config_file else {
             return Ok(());
@@ -110,8 +111,10 @@ impl ProjectConfig {
     }
 }
 
-/// Loads the project of a workspace again and again, keeping the parse results of unchanged
-/// files.
+/// Loads the project of a workspace.
+///
+/// The workspace loads its project again after every change, so the loader keeps the parse results
+/// of unchanged files.
 #[derive(Debug)]
 pub(super) struct Loader {
     root: Utf8PathBuf,
@@ -119,13 +122,13 @@ pub(super) struct Loader {
     /// The directory with the extracted builtins.
     builtins_dir: Utf8PathBuf,
     config: ProjectConfig,
-    /// The conditional analysis identifiers that describe the tool.
+    /// The identifiers of the conditional analysis that describe the tool.
     tool_identifiers: ToolIdentifiers,
     cache: SourceCache,
 }
 
 impl Loader {
-    /// A loader for the project of `config`, starting with the parse results in `cache`.
+    /// Creates a loader for the project of `config` that starts with the parse results in `cache`.
     pub(super) const fn new(
         root: Utf8PathBuf,
         layout: OutputLayout,
@@ -154,7 +157,9 @@ impl Loader {
         self.config.config_file.as_deref()
     }
 
-    /// Loads the project, reading the configuration file again first if `read_config`.
+    /// Loads the project.
+    ///
+    /// If `read_config` is set, it first reads the configuration file again.
     pub(super) fn load(&mut self, read_config: bool) -> Loaded {
         if read_config && let Err(error) = self.config.read() {
             tracing::debug!(

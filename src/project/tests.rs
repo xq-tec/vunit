@@ -7,8 +7,6 @@
 //! VUnit checks dependencies by marking a file as recompiled and checking which files then
 //! need recompilation. Here, `assert_compiles` checks the dependency graph and the compile
 //! order directly. Recompilation tests belong to the `compile` module.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use super::*;
 use crate::diagnostics::Position;

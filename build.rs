@@ -2,13 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Generates the table of builtin VUnit and OSVVM files that the crate embeds.
+//! Generates the table of the VUnit and OSVVM files that the crate embeds.
 //!
-//! The table lists every file the `builtins` module can select, with its path relative to the
-//! `vunit/` directory and its contents. `BUILTINS_HASH` identifies the whole set, so extracted
-//! copies can be reused as long as the sources don't change.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! The table contains every built-in file that the `builtins` module can select, with its contents
+//! and its path relative to the `vunit/` directory.
+//! `BUILTINS_HASH` identifies the whole set, so that extracted copies can be reused as long as the
+//! sources don't change.
 
 use std::env;
 use std::fmt::Write as _;
@@ -26,7 +25,7 @@ fn main() {
     let mut rel_paths = Vec::new();
     collect_files(&vunit_dir, "vhdl", &mut rel_paths, |rel_path| {
         let parts: Vec<&str> = rel_path.split('/').collect();
-        // vhdl/*.vhd, vhdl/osvvm/*.vhd and vhdl/*/src/**/*.vhd
+        // vhdl/*.vhd, vhdl/osvvm/*.vhd, and vhdl/*/src/**/*.vhd
         matches!(
             parts.as_slice(),
             [_, _] | [_, "osvvm", _] | [_, _, "src", ..]
@@ -50,7 +49,8 @@ fn main() {
     for rel_path in &rel_paths {
         let path = vunit_dir.join(rel_path);
         let contents = fs::read(&path).expect("builtin file is readable");
-        // Lengths delimit the entries, so moving bytes between a path and contents changes the hash.
+        // The lengths separate the entries: without them, moving bytes from a path to the contents
+        // wouldn't change the hash.
         hasher.update(&(rel_path.len() as u64).to_le_bytes());
         hasher.update(rel_path.as_bytes());
         hasher.update(&(contents.len() as u64).to_le_bytes());
@@ -76,8 +76,9 @@ fn main() {
     fs::write(out_dir.join("builtin_files.rs"), generated).expect("OUT_DIR is writable");
 }
 
-/// Adds the files below `vunit_dir/sub_dir` that `select` accepts, as `/`-separated paths
-/// relative to `vunit_dir`.
+/// Adds the files below `vunit_dir/sub_dir` that `select` accepts to `rel_paths`.
+///
+/// The paths are relative to `vunit_dir` and use `/` as the separator.
 fn collect_files(
     vunit_dir: &Path,
     sub_dir: &str,

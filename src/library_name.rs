@@ -2,33 +2,37 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Library names, and the archive file names that `risim analyze` gives them.
+//! Library names, and the names of the archive files that belong to them.
 //!
-//! A library name is a VHDL basic or extended identifier (IEEE 1076-2008 15.4) in the form that
-//! `risim analyze --work` reads, such as `lib` or `\My Lib\`.
+//! A library name is written as in `risim analyze --work`: as a VHDL basic or extended identifier
+//! (LRM 15.4), such as `lib` or `\My Lib\`.
 //!
-//! This is a copy of the reader and the encoding of risim-analyze (`library_name` and
-//! `archive_stem` in `risim_analyze::libraries`), since this crate builds without riSim's
-//! crates; a test in risim-lsp, which depends on both, keeps them equal.
+//! - A *basic identifier* consists of Latin-1 letters, digits, and single underlines between them,
+//!   and starts with a letter. Its case doesn't matter.
+//! - An *extended identifier* is enclosed in backslashes, and may contain any graphic Latin-1
+//!   character. A backslash in it is doubled. Its case matters.
 //!
-//! - A basic identifier is a Latin-1 letter, then Latin-1 letters and digits, which single
-//!   underlines may separate; it compares case-insensitively.
-//! - An extended identifier is written between backslashes, with inner backslashes doubled, and
-//!   has graphic Latin-1 characters only; it compares exactly.
-//! - The [key](LibraryName::key) of a name is equal for equal names: a basic identifier in
-//!   lowercase, an extended one as written.
-//! - The [file stem](LibraryName::file_stem) of the archive is the key with every character other
-//!   than an ASCII lowercase letter, a digit, or `_` written as `%XX`, its Latin-1 code in
-//!   uppercase hexadecimal: `ÄLib` is `%E4lib`, and `\My Lib\` is `%5C%4Dy%20%4Cib%5C`.
-//! - The [scan key](LibraryName::scan_key) is the name as the dependency scan of
-//!   [`vhdl_parser`](crate::vhdl_parser) sees it in a library clause, which lowercases the whole
-//!   VHDL text, so it can't tell `\Lib\` from `\lib\`.
+//! A name has three derived forms:
+//!
+//! - The [key](LibraryName::key) identifies the library: equal names have equal keys. It is a basic
+//!   identifier in lowercase, or an extended identifier as written.
+//! - The [file stem](LibraryName::file_stem) is the name of the archive file without its extension.
+//!   It is the key, in which every character other than an ASCII lowercase letter, a digit, or `_`
+//!   is written as `%XX`, its Latin-1 code in uppercase hexadecimal. For example, `ÄLib` becomes
+//!   `%E4lib`, and `\My Lib\` becomes `%5C%4Dy%20%4Cib%5C`.
+//! - The [scan key](LibraryName::scan_key) is the name as [`vhdl_parser`](crate::vhdl_parser) finds
+//!   it in a library clause. The parser converts the whole VHDL text to lowercase, so it can't
+//!   distinguish `\Lib\` from `\lib\`.
+//!
+//! The rules are those of `library_name` and `archive_stem` in `risim_analyze::libraries`.
+//! They are implemented again here because this crate doesn't depend on riSim's crates.
+//! A test in `risim-lsp`, which depends on both, checks that they agree.
 
 use std::fmt::Write as _;
 
 use thiserror::Error;
 
-/// The longest file name of an archive, in bytes, which common file systems allow.
+/// The maximum length of a file name in bytes on common file systems.
 const MAX_FILE_NAME: usize = 255;
 
 /// The extension of an archive file.
@@ -39,13 +43,13 @@ const ARCHIVE_EXTENSION: &str = "hlib";
 pub struct LibraryName {
     /// The name as written.
     written: String,
-    /// The key: a basic identifier in lowercase, an extended one as written.
+    /// The [key](LibraryName::key).
     key: String,
-    /// The Latin-1 lowercase form of the name as written.
+    /// The [scan key](LibraryName::scan_key).
     scan_key: String,
 }
 
-/// A text is no library name.
+/// The reason why a text isn't a valid library name.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LibraryNameError {
     /// The text is neither a basic nor an extended identifier.
@@ -64,12 +68,13 @@ pub enum LibraryNameError {
     },
 }
 
-/// Parses `text` as a library name, a basic or an extended identifier.
+/// Parses `text` as a library name.
 ///
 /// # Errors
 ///
-/// Fails if `text` is no identifier, or if the file name of its archive would be longer than 255
-/// bytes, as `risim analyze` does.
+/// Fails if `text` is neither a basic nor an extended identifier, or if the file name of its
+/// archive would be longer than 255 bytes.
+/// `risim analyze` rejects the same names.
 pub fn parse(text: &str) -> Result<LibraryName, LibraryNameError> {
     let key = if let Some(inner) = text
         .strip_prefix('\\')
@@ -109,18 +114,20 @@ pub fn parse(text: &str) -> Result<LibraryName, LibraryNameError> {
 }
 
 impl LibraryName {
-    /// The name as written.
+    /// Returns the name as written.
     pub fn written(&self) -> &str {
         &self.written
     }
 
-    /// The key, which is equal for equal names: a basic identifier in lowercase, an extended one
-    /// as written.
+    /// Returns the key, which identifies the library.
+    ///
+    /// It is a basic identifier in lowercase, or an extended identifier as written.
     pub fn key(&self) -> &str {
         &self.key
     }
 
-    /// The stem of the archive file, `<stem>.hlib`, and the name of the library's directory.
+    /// Returns the name of the archive file without `.hlib`, which is also the name of the
+    /// library's directory.
     pub fn file_stem(&self) -> String {
         let mut stem = String::with_capacity(self.key.len());
         for character in self.key.chars() {
@@ -133,15 +140,18 @@ impl LibraryName {
         stem
     }
 
-    /// The name as the dependency scan sees it in a library clause: the name as written, with its
-    /// Latin-1 letters in lowercase, backslashes included.
+    /// Returns the name as the dependency scan finds it in a library clause.
+    ///
+    /// It is the name as written, including backslashes, with its Latin-1 letters in lowercase.
     pub fn scan_key(&self) -> &str {
         &self.scan_key
     }
 }
 
-/// Returns `true` if `text` is a basic identifier: a Latin-1 letter, then letters and digits,
-/// each underline between two of them.
+/// Returns whether `text` is a basic identifier.
+///
+/// It must start with a Latin-1 letter, and continue with letters, digits, and single underlines
+/// between them.
 fn is_basic_identifier(text: &str) -> bool {
     let letter = |character: char| {
         character.is_ascii_alphabetic()
@@ -168,8 +178,10 @@ fn is_basic_identifier(text: &str) -> bool {
     !underline
 }
 
-/// Returns `text` with its Latin-1 uppercase letters in lowercase: `A` to `Z`, and `À` to `Þ`
-/// without `×`; `ß` and `ÿ` have no uppercase form.
+/// Returns `text` with its Latin-1 uppercase letters in lowercase.
+///
+/// These are `A` to `Z`, and `À` to `Þ` without `×`.
+/// The letters `ß` and `ÿ` have no uppercase form in Latin-1.
 pub(crate) fn lowercase_latin1(text: &str) -> String {
     text.chars()
         .map(|character| match character {
@@ -204,7 +216,7 @@ mod tests {
             assert_eq!(name.scan_key(), scan_key, "{text}");
             assert_eq!(name.file_stem(), stem, "{text}");
         }
-        // equal names have equal keys, and names that differ only in case equal scan keys
+        // Equal names have equal keys, and names that differ only in case have equal scan keys.
         assert_eq!(parse("LIB").unwrap().key(), parse("lib").unwrap().key());
         assert_ne!(
             parse(r"\Lib\").unwrap().key(),
@@ -217,8 +229,8 @@ mod tests {
         assert_ne!(parse(r"\lib\").unwrap().key(), parse("lib").unwrap().key());
     }
 
-    /// Checks that texts that are no identifiers, and names whose archive file name would be too
-    /// long, are rejected.
+    /// Checks that a text is rejected if it isn't an identifier, or if the file name of its archive
+    /// would be too long.
     #[test]
     fn invalid_names() {
         for text in [

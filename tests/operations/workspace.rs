@@ -2,10 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Integration tests of workspaces: opening, request merging, cancellation, testcase locks,
-//! watching, the lock and crash recovery. They use the fake simulator like the other trials.
+//! Integration tests of workspaces, which use the fake simulator.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! They cover the opening of workspaces, the merging and canceling of requests, testcase locks,
+//! watching, the lock of the output directory, and the recovery from a crash.
 
 use std::fs;
 use std::io;
@@ -164,21 +164,21 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 const CONFIG: &str = "risim-config.toml";
 
-/// The owner record of the tests' runtime.
+/// The owner record that the runtime of the tests writes when it locks an output directory.
 const LOCK_OWNER: &str = r#"{"test": true}"#;
 
-/// A runtime with the fake risim-runner.
+/// Creates a runtime with the fake risim-runner.
 async fn runtime() -> Runtime {
     runtime_with_defaults(RunOptions::new()).await
 }
 
-/// A runtime with the fake risim-runner and the run options `run_defaults` of every simulation.
+/// Creates a runtime like [`runtime`] whose simulations all have the run options `run_defaults`.
 async fn runtime_with_defaults(run_defaults: RunOptions) -> Runtime {
     runtime_with_check(run_defaults, None).await
 }
 
-/// A runtime with the fake risim-runner, the run options `run_defaults` of every simulation, and
-/// the check `check_run_options` of the configuration's run options.
+/// Creates a runtime like [`runtime_with_defaults`] that checks the run options of a configuration
+/// with `check_run_options`.
 async fn runtime_with_check(
     run_defaults: RunOptions,
     check_run_options: Option<CheckRunOptions>,
@@ -263,7 +263,7 @@ impl Session {
             .kind
     }
 
-    /// Collects events up to and including the first one satisfying `done`.
+    /// Collects events up to and including the first one for which `done` returns true.
     async fn until(
         &mut self,
         done: impl Fn(&WorkspaceEventKind) -> bool,
@@ -279,7 +279,7 @@ impl Session {
         }
     }
 
-    /// Collects events up to the end of the operation tagged `name` (see `WorkspaceEventKind`).
+    /// Collects events up to the end of the operation tagged `name`; see [`WorkspaceEventKind`].
     async fn operation(&mut self, name: &str) -> Vec<WorkspaceEventKind> {
         self.until(|event| match event {
             WorkspaceEventKind::SimulationFinished { tags, .. } => has_tag(tags, name),
@@ -301,7 +301,8 @@ fn tags_text(tags: &[RequestTag]) -> String {
         .join(",")
 }
 
-/// The operation events as text, without testcase and diagnostic changes and thread states.
+/// Returns the events as text, without changes of testcases and diagnostics, and without thread
+/// states.
 fn summary(events: &[WorkspaceEventKind]) -> Vec<String> {
     events
         .iter()
@@ -372,7 +373,7 @@ fn simulation_log(fixture: &Workspace) -> Vec<String> {
         .collect()
 }
 
-/// The largest number of processes running at once in `log`, by their start and end lines.
+/// Returns the largest number of processes that ran at once, by their start and end lines in `log`.
 fn max_running(log: &[String], start: &str, end: &str) -> usize {
     let mut running = 0_usize;
     let mut max = 0;
@@ -391,7 +392,7 @@ fn lock_contents(fixture: &Workspace) -> String {
     fs::read_to_string(fixture.layout.lock_file()).expect("read the lock file")
 }
 
-/// Whether the workspace holds `risim-out/` with its builtins.
+/// Whether the workspace has locked `risim-out/`, and the builtins in it are complete.
 fn output_is_open(fixture: &Workspace) -> bool {
     let builtins = fixture.layout.builtins_root().join(builtins::hash());
     fs::read_to_string(fixture.layout.owner_file()).is_ok_and(|owner| owner == LOCK_OWNER)
@@ -400,7 +401,7 @@ fn output_is_open(fixture: &Workspace) -> bool {
         && builtins::is_complete(&builtins)
 }
 
-/// The summary of compiling both files of the simulation project, tagged `name`.
+/// Returns the summary of a compile, tagged `name`, of both files of the simulation project.
 fn full_compile(name: &str) -> Vec<String> {
     vec![
         format!("compile_started {name} 2"),
@@ -410,7 +411,7 @@ fn full_compile(name: &str) -> Vec<String> {
     ]
 }
 
-/// Waits until `line` appears in the fake simulator log.
+/// Waits until `line` appears in the log of the fake simulator.
 async fn wait_for_log_line(fixture: &Workspace, line: &str) {
     let path = fixture.root.join(crate::fake_risim::LOG);
     let deadline = Instant::now() + TIMEOUT;
@@ -468,7 +469,7 @@ async fn workspace_compiles_and_simulates_with_events() {
             "simulation_started s [lib.tb_tests.fail, really; lib.tb_tests.pass; lib.tb_tests.slow]",
         ]
     );
-    // Tests run concurrently, so their events interleave.
+    // Tests run concurrently, so the order of their events varies.
     let mut tests = events[5..events.len() - 1].to_vec();
     tests.sort();
     assert_eq!(
@@ -579,8 +580,7 @@ async fn workspace_merges_requests_while_compiling() {
     session.handle.close().await;
 }
 
-/// Simulates whose requests have different run options queue one behind the other instead of
-/// merging, and each runs with its own options.
+/// Simulate operations with different run options don't merge, and each runs with its own options.
 async fn workspace_queues_simulates_with_other_options() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -596,9 +596,9 @@ async fn workspace_queues_simulates_with_other_options() {
             .collect()
     };
 
-    // `d` runs another testcase, so that each run writes its own `options.json`. The simulations of
-    // `b,c` and `d` may then overlap and end in either order, and so may `d`'s compile and the
-    // simulation of `b,c`.
+    // `d` runs another testcase, so that each run writes an `options.json` of its own.
+    // The operations may overlap: `d` can compile and simulate while `b,c` still simulates, and
+    // either of them can end first.
     session.handle.compile(tag("a"), None);
     session
         .handle
@@ -669,8 +669,11 @@ async fn workspace_limits_threads_per_request() {
     assert!(max_running(&limited, "start ", "end ") > 1, "{limited:#?}");
 }
 
-/// Compiles two independent libraries and simulates three testcases with `max_parallel` and
-/// `threads` in a new workspace, every process taking 300 ms; returns the log of the processes.
+/// Runs a simulate operation with the given limits in a new workspace, and returns the log of its
+/// processes.
+///
+/// It compiles two independent libraries and simulates three testcases, and every process takes at
+/// least 300 ms.
 async fn limited_run(
     max_parallel: Option<NonZeroUsize>,
     threads: Option<NonZeroU32>,
@@ -738,7 +741,7 @@ async fn workspace_cancel_all() {
     );
     assert!(started.elapsed() < Duration::from_secs(10));
 
-    // Hanging simulations; the other tests may finish before the cancel.
+    // The simulation of one test hangs; the other tests may finish before the cancellation.
     fixture.write("tb/tb_implicit.vhd", &testbench("tb_implicit", ""));
     fixture.sim_directive("lib.tb_tests.slow", "hang");
     session
@@ -797,17 +800,18 @@ async fn workspace_cancels_one_request() {
         .until(|event| matches!(event, WorkspaceEventKind::FileCompiling { .. }))
         .await;
 
-    // Cancelling a request of the queued operation ends only that request.
+    // Canceling a request of the queued operation ends only that request.
     session.handle.cancel(RequestTag("c".to_owned()));
     assert_eq!(
         summary(&session.operation("c").await),
         ["compile_finished c false Some([\"*\", \"lib.tb_tests.slow\"])"]
     );
 
-    // Cancelling the only request of the running compile cancels it; the queued operation
-    // starts. `FileCompiling` is sent before the process reads the file, so wait until the
-    // hang directive has been taken: replacing the source earlier lets this compile continue
-    // into the next file.
+    // Canceling the only request of the running compile cancels it, and the queued operation
+    // starts.
+    // `FileCompiling` is sent before the process reads the file.
+    // The test therefore waits until the process hangs: if it replaced the file earlier, this
+    // compile would continue with the next file.
     wait_for_log_line(&fixture, "hang").await;
     fixture.write("tb/tb_implicit.vhd", &testbench("tb_implicit", ""));
     fixture.sim_directive("lib.tb_tests.slow", "hang");
@@ -829,7 +833,7 @@ async fn workspace_cancels_one_request() {
         "{started:#?}"
     );
 
-    // A request that shares the simulation with another one ends, and the simulation goes on.
+    // Another request shares the simulation, so only the canceled request ends.
     session.handle.cancel(RequestTag("e".to_owned()));
     let detached = session.operation("e").await;
     assert!(
@@ -843,7 +847,7 @@ async fn workspace_cancels_one_request() {
         "{detached:#?}"
     );
 
-    // Cancelling the last request cancels the simulation.
+    // Canceling the last request cancels the simulation.
     session.handle.cancel(RequestTag("b".to_owned()));
     let cancelled = session.operation("b").await;
     for event in &cancelled {
@@ -865,7 +869,7 @@ async fn workspace_cancels_one_request() {
         "{finished}"
     );
 
-    // A request of another client isn't affected.
+    // Canceling a request with an unknown tag, such as one of another client, changes nothing.
     fixture.write(crate::fake_risim::SIM_DIRECTIVES, "");
     fixture.sim_directive("lib.tb_tests.slow", "sleep 300");
     session
@@ -960,8 +964,8 @@ async fn workspace_keeps_diagnostics_of_files_not_compiled() {
     session.operation("a").await;
     assert_eq!(compile_messages(&session), ["broken"]);
 
-    // tb_implicit compiles first and hangs; the cancel keeps tb_tests from starting, and its
-    // error stays.
+    // `tb_implicit` is compiled first and hangs.
+    // The cancellation keeps `tb_tests` from being compiled, so its error stays.
     fixture.write(
         "tb/tb_implicit.vhd",
         &format!("-- fake: hang\n{}", testbench("tb_implicit", "")),
@@ -974,7 +978,7 @@ async fn workspace_keeps_diagnostics_of_files_not_compiled() {
     session.operation("b").await;
     assert_eq!(compile_messages(&session), ["broken"]);
 
-    // A compile that can't be planned keeps all of them.
+    // A compile that can't be planned keeps all compile diagnostics.
     fixture.write("tb/tb_implicit.vhd", &testbench("tb_implicit", ""));
     fixture.write(
         "tb/tb_tests.vhd",
@@ -1024,7 +1028,7 @@ async fn workspace_runs_a_testcase_once_at_a_time() {
         .handle
         .simulate(requests(&["lib.tb_tests.slow"]), tag("second"), None, None);
     let events = summary(&session.operation("second").await);
-    // The lock is released when the test finishes, before its simulation reports the end.
+    // The testcase lock is released when the test finishes, before its operation reports the end.
     let first_finished = events
         .iter()
         .position(|event| event == "test_finished lib.tb_tests.slow Passed")
@@ -1133,11 +1137,12 @@ async fn workspace_recovers_from_a_crash() {
 
     assert_eq!(compiled_files("a").await, 2);
     assert_eq!(compiled_files("b").await, 0);
-    // A PID in the lock file means that its owner crashed. The state saved after its last
-    // compile matches the libraries, so nothing is compiled again…
+    // A PID in the lock file means that the owner crashed.
+    // The state that it saved after its last compile matches the libraries, so nothing is compiled
+    // again.
     fs::write(fixture.layout.lock_file(), "12345\n").expect("write the lock file");
     assert_eq!(compiled_files("c").await, 0);
-    // …unless it crashed while compiling: then everything is compiled again.
+    // If the owner crashed while it compiled, everything is compiled again.
     let mut state = CompileState::load(&fixture.layout);
     state.compiling = true;
     state.save(&fixture.layout).expect("save the compile state");
@@ -1145,11 +1150,11 @@ async fn workspace_recovers_from_a_crash() {
     assert_eq!(compiled_files("d").await, 2);
 }
 
-/// Deletes the directory `path` like `rm -rf`, and again while that fails because files were
-/// created in it meanwhile.
+/// Deletes the directory `path` like `rm -rf`, and tries again if files were created in it
+/// meanwhile.
 ///
-/// A save that started before the workspace noticed the deletion, such as that of the parse
-/// cache after a compile, still writes its file.
+/// That can happen when a save started before the workspace noticed the deletion.
+/// An example is the save of the parse cache after a compile.
 async fn delete(path: &Utf8Path) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -1169,14 +1174,16 @@ async fn delete(path: &Utf8Path) {
     }
 }
 
-/// Waits until a workspace that lost `risim-out/` would have repaired it in the background, if
-/// it did that.
+/// Waits long enough that a workspace would have repaired a lost `risim-out/` in the background.
+///
+/// Tests use it to check that the workspace doesn't do that.
 async fn wait_past_the_quiet_period() {
     tokio::time::sleep(OUTPUT_QUIET + Duration::from_millis(500)).await;
 }
 
-/// A deleted `risim-out/` is locked again, with its builtins, by the next operation, which
-/// compiles everything again.
+/// After `risim-out/` was deleted, the next operation opens it again and compiles everything again.
+///
+/// To open the directory, the operation locks it and extracts the builtins into it.
 async fn workspace_reopens_a_deleted_output_directory() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1188,7 +1195,8 @@ async fn workspace_reopens_a_deleted_output_directory() {
     session.operation("a").await;
     assert_eq!(session.handle.snapshot().results.len(), 1);
 
-    // Deleted while the workspace is idle: nothing is written until the next operation.
+    // The directory is deleted while the workspace is idle.
+    // Nothing is written until the next operation.
     delete(fixture.layout.root()).await;
     wait_past_the_quiet_period().await;
     assert!(!fixture.layout.root().exists());
@@ -1198,8 +1206,8 @@ async fn workspace_reopens_a_deleted_output_directory() {
     // The results went with the directory.
     assert!(session.handle.snapshot().results.is_empty());
 
-    // Deleted right before a request, as with `rm -rf risim-out && risim compile`: the request
-    // waits until the directory is quiet, and opens it again.
+    // The directory is deleted right before a request, as with `rm -rf risim-out && risim compile`.
+    // The request waits until the directory is quiet, and then opens it again.
     delete(fixture.layout.root()).await;
     session.handle.compile(tag("c"), None);
     assert_eq!(summary(&session.operation("c").await), full_compile("c"));
@@ -1213,7 +1221,7 @@ async fn workspace_reopens_a_deleted_output_directory() {
     session.handle.close().await;
     assert_eq!(lock_contents(&fixture), "");
     assert!(!fixture.layout.owner_file().exists());
-    // The state saved on close matches the libraries.
+    // The state that was saved on closing matches the libraries.
     let mut reopened = open(&runtime, &fixture, spec_source(&fixture)).await;
     reopened.handle.compile(tag("e"), None);
     assert_eq!(
@@ -1223,13 +1231,13 @@ async fn workspace_reopens_a_deleted_output_directory() {
     reopened.handle.close().await;
 }
 
-/// Deletes `risim-out/` and creates an empty one, as another process may.
+/// Deletes `risim-out/` and creates an empty one, as another process might do.
 async fn replace_output(fixture: &Workspace) {
     delete(fixture.layout.root()).await;
     fs::create_dir_all(fixture.layout.root()).expect("create risim-out");
 }
 
-/// The files in the directory `path`.
+/// Returns the names of the entries of the directory `path`.
 fn entries(path: &Utf8Path) -> Vec<String> {
     fs::read_dir(path)
         .expect("read the directory")
@@ -1243,8 +1251,10 @@ fn entries(path: &Utf8Path) -> Vec<String> {
         .collect()
 }
 
-/// A compile running when `risim-out/` is replaced is cancelled, and writes nothing into the
-/// new directory; the queued request runs once the directory is open again.
+/// A compile is canceled if `risim-out/` is replaced while it runs, and writes nothing into the
+/// new directory.
+///
+/// The next request opens the new directory and compiles everything.
 async fn workspace_cancels_a_compile_when_the_output_directory_goes() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1264,7 +1274,7 @@ async fn workspace_cancels_a_compile_when_the_output_directory_goes() {
     replace_output(&fixture).await;
     let cancelled = session.operation("a").await;
     assert_eq!(summary(&cancelled), ["compile_finished a false None"]);
-    // The cancelled compile saved neither its state nor the parse cache.
+    // The canceled compile saved neither its state nor the parse cache.
     wait_past_the_quiet_period().await;
     assert_eq!(entries(fixture.layout.root()), Vec::<String>::new());
 
@@ -1282,7 +1292,7 @@ async fn workspace_cancels_a_compile_when_the_output_directory_goes() {
         )
     });
     assert!(explained, "{events:#?}");
-    // The warning goes with the next compile.
+    // The next compile removes the warning.
     session.handle.compile(tag("c"), None);
     session.operation("c").await;
     assert!(
@@ -1297,8 +1307,10 @@ async fn workspace_cancels_a_compile_when_the_output_directory_goes() {
     session.handle.close().await;
 }
 
-/// A request queued behind a compile that the deletion of `risim-out/` cancels runs once the
-/// directory is open again.
+/// If the deletion of `risim-out/` cancels a compile, the request that is queued behind it still
+/// runs.
+///
+/// It opens the directory again first.
 async fn workspace_runs_queued_requests_after_the_output_directory_goes() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1324,7 +1336,7 @@ async fn workspace_runs_queued_requests_after_the_output_directory_goes() {
     session.handle.close().await;
 }
 
-/// The simulations running when `risim-out/` is replaced are cancelled, and don't save their
+/// Simulations are canceled if `risim-out/` is replaced while they run, and don't save their
 /// results.
 async fn workspace_cancels_simulations_when_the_output_directory_goes() {
     let mut fixture = Workspace::new().await;
@@ -1339,7 +1351,8 @@ async fn workspace_cancels_simulations_when_the_output_directory_goes() {
         .until(|event| matches!(event, WorkspaceEventKind::TestStarted { .. }))
         .await;
     wait_for_log_line(&fixture, "hang").await;
-    // The save of the parse cache after the compile, which nothing stops once it runs.
+    // The parse cache is saved after the compile, and nothing stops that save once it has started.
+    // The test therefore waits for the file before it replaces the directory.
     let parse_cache = fixture.layout.parse_cache_file();
     let deadline = Instant::now() + TIMEOUT;
     while !parse_cache.is_file() {
@@ -1366,7 +1379,7 @@ async fn workspace_cancels_simulations_when_the_output_directory_goes() {
     session.handle.close().await;
 }
 
-/// Deleted builtins are extracted again by the next operation, which compiles nothing again.
+/// The next operation extracts deleted builtins again, but doesn't compile anything again.
 async fn workspace_extracts_deleted_builtins() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1386,7 +1399,7 @@ async fn workspace_extracts_deleted_builtins() {
     );
     assert!(output_is_open(&fixture));
 
-    // Right before a request.
+    // The builtins are deleted right before a request.
     delete(&builtins_root).await;
     session.handle.compile(tag("c"), None);
     assert_eq!(
@@ -1395,7 +1408,7 @@ async fn workspace_extracts_deleted_builtins() {
     );
     assert!(output_is_open(&fixture));
 
-    // Partly deleted, as by an interrupted deletion.
+    // Only a part of the builtins is deleted, as after an interrupted deletion.
     let builtins = builtins_root.join(builtins::hash());
     delete(&builtins.join("vhdl/check")).await;
     session.handle.compile(tag("d"), None);
@@ -1407,7 +1420,7 @@ async fn workspace_extracts_deleted_builtins() {
     session.handle.close().await;
 }
 
-/// A deleted workspace isn't created again; its operations fail and say why.
+/// A workspace doesn't create its deleted root directory again; its operations fail and say why.
 async fn workspace_leaves_a_deleted_root_alone() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1446,8 +1459,9 @@ async fn workspace_leaves_a_deleted_root_alone() {
     assert!(!fixture.root.exists());
 }
 
-/// A workspace whose `risim-out/` another process locked after it was deleted closes, and its
-/// last event says who holds the lock.
+/// A workspace closes if another process locks its `risim-out/` after a deletion.
+///
+/// The last event names the owner of the lock.
 async fn workspace_closes_when_another_process_takes_the_output() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1480,7 +1494,7 @@ async fn workspace_closes_when_another_process_takes_the_output() {
         "other"
     );
     other.release();
-    // Opening it again works once the other process released it.
+    // The workspace can be opened again after the other process has released the lock.
     let reopened = open(&runtime, &fixture, spec_source(&fixture)).await;
     reopened.handle.close().await;
 }
@@ -1570,7 +1584,7 @@ async fn workspace_sees_edits_right_before_a_compile() {
     session.handle.compile(tag("a"), None);
     session.operation("a").await;
 
-    // No time for the watcher to report the edit.
+    // The compile follows immediately, so the watcher has no time to report the edit.
     fixture.write(
         "tb/tb_implicit.vhd",
         &format!("-- edited\n{}", testbench("tb_implicit", "")),
@@ -1596,7 +1610,7 @@ async fn workspace_without_handles_finishes_and_closes() {
     handle.simulate(requests(&["lib.tb_tests.slow"]), tag("a"), None, None);
     drop(handle);
 
-    // The simulation isn't cancelled; the workspace closes once it is done.
+    // The simulation isn't canceled, and the workspace closes when it is done.
     let mut remaining = Vec::new();
     while let Some(event) = tokio::time::timeout(TIMEOUT, events.recv())
         .await
@@ -1617,7 +1631,7 @@ async fn workspace_rewatches_a_recreated_directory() {
     let runtime = runtime().await;
     let mut session = open(&runtime, &fixture, spec_source(&fixture)).await;
 
-    // Deleted and recreated within one debounce period, like a branch switch.
+    // The directory is deleted and created again within one debounce period, as by a branch switch.
     let tb = fixture.root.join("tb");
     fs::remove_dir_all(&tb).expect("delete tb");
     simulation_project(&mut fixture);
@@ -1631,8 +1645,9 @@ async fn workspace_rewatches_a_recreated_directory() {
     session.handle.close().await;
 }
 
-/// The simulations of a workspace run with the libraries that it compiled, and with the run
-/// options of the runtime, which those of the project override.
+/// Simulations use the libraries that the workspace compiled.
+///
+/// Their run options are those of the runtime, overridden by those of the project.
 async fn workspace_simulates_with_the_compiled_libraries() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1705,7 +1720,7 @@ async fn workspace_simulates_with_the_compiled_libraries() {
     session.handle.close().await;
 }
 
-/// Rejects the run option `opt.bad`, as a check of the configuration's run options.
+/// Rejects the run option `opt.bad`.
 fn reject_bad(options: &RunOptions) -> Result<(), String> {
     if options.contains_key("opt.bad") {
         Err("unknown optimization `bad`".to_owned())
@@ -1714,8 +1729,9 @@ fn reject_bad(options: &RunOptions) -> Result<(), String> {
     }
 }
 
-/// The `[options]` table of the configuration sets run options over the runtime's, by the layer
-/// rule, without the keys that the runtime's check rejects, which are configuration errors.
+/// The table `[options]` of the configuration overrides run options of the runtime.
+///
+/// A key that the runtime's check rejects is a configuration error and isn't used.
 async fn workspace_checks_the_run_options_of_the_config() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);

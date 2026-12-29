@@ -2,15 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Tests ported from `tests/unit/test_verilog_tokenizer.py`, `test_verilog_preprocessor.py`,
-//! and `test_verilog_parser.py`, and tests of the deviations.
+//! Tests of the SystemVerilog scanner.
 //!
-//! The parse cache tests of `test_verilog_parser.py` aren't ported, since the scanner has no
-//! cache.
-//! Upstream asserts on log calls; these tests assert on the problems, with the spelled text of
-//! each location of their chain, innermost first.
+//! Most of them are ported from `test_verilog_tokenizer.py`, `test_verilog_preprocessor.py`, and
+//! `test_verilog_parser.py` in `tests/unit/`.
+//! The other ones test the deviations from upstream.
+//! The tests of upstream's parse cache are in `sources/sv_scan.rs`.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! Upstream's tests check the log messages, whereas these tests check the [`Problem`]s.
+//! They identify the location of a problem by the text at each location of its chain, innermost
+//! first.
 
 use std::io;
 use std::sync::Arc;
@@ -31,10 +32,10 @@ use super::tokenizer::Token;
 use super::tokenizer::tokenize;
 use super::*;
 
-/// The directory of the files of a test.
+/// The directory with the files of a test.
 const OUT: &str = "/out";
 
-/// Returns a source of `code` at `path`.
+/// Creates a source for the file `path` with the contents `code`.
 fn source(path: &str, code: &str) -> Arc<Source> {
     Arc::new(Source {
         path: Some(Utf8PathBuf::from(path)),
@@ -55,7 +56,7 @@ fn kinds_and_values(tokens: &[Token]) -> Vec<(Kind, String)> {
         .collect()
 }
 
-/// Describes the chain of `location`, innermost first, as `file:line:text` items.
+/// Describes `location` and its chain as `file:line:text` items, innermost first.
 fn chain(location: &Location) -> Vec<String> {
     let mut result = Vec::new();
     let mut current = Some(location);
@@ -77,7 +78,7 @@ fn chain(location: &Location) -> Vec<String> {
     result
 }
 
-/// Returns a file reader of the in-memory files `files`.
+/// Returns a file reader that reads from the in-memory `files`.
 fn reader(files: &[(&str, &str)]) -> impl FnMut(&Utf8Path) -> io::Result<Arc<[u8]>> + use<> {
     let files: FxHashMap<Utf8PathBuf, Arc<[u8]>> = files
         .iter()
@@ -221,8 +222,9 @@ mod tokenizer_tests {
         check("import", &[(Kind::Keyword(Keyword::Import), "import")]);
     }
 
-    /// An unterminated block comment leaves `/` and `*`, and later ones don't search the rest of
-    /// the text again.
+    /// An unterminated `/*` becomes the two tokens `/` and `*`.
+    ///
+    /// The time limit makes sure that the rest of the text isn't searched again for each `/*`.
     #[test]
     fn unterminated_multi_line_comments() {
         check(
@@ -306,16 +308,16 @@ mod preprocessor_tests {
     struct PreprocessResult {
         /// The preprocessed tokens.
         tokens: Vec<Token>,
-        /// The macros at the end.
+        /// The macros that are defined at the end.
         defines: Defines,
-        /// The paths of the included files that were found.
+        /// The paths of the include files that were found.
         included_files: Vec<Utf8PathBuf>,
         /// The problems.
         problems: Vec<Problem>,
     }
 
     impl PreprocessResult {
-        /// Checks that the tokens are those of `code`.
+        /// Checks that the tokens are the same as those of `code`.
         fn assert_has_tokens(&self, code: &str) -> &Self {
             assert_eq!(
                 kinds_and_values(&self.tokens),
@@ -330,7 +332,7 @@ mod preprocessor_tests {
             self
         }
 
-        /// Checks that exactly `defines` are defined.
+        /// Checks that exactly the macros `defines` are defined.
         fn assert_has_defines(&self, defines: &[Macro]) -> &Self {
             let mut names: Vec<_> = self.defines.names().collect();
             names.sort_unstable();
@@ -343,7 +345,7 @@ mod preprocessor_tests {
             self
         }
 
-        /// Checks the included files.
+        /// Checks the paths of the include files that were found.
         fn assert_included_files(&self, files: &[&str]) -> &Self {
             assert_eq!(self.included_files, files);
             self
@@ -355,8 +357,9 @@ mod preprocessor_tests {
             self
         }
 
-        /// Checks that there is exactly one problem, with `severity`, `message`, and the chain
-        /// `expected`, innermost first.
+        /// Checks that there is exactly one problem, which has this `severity` and `message`.
+        ///
+        /// `expected` is the [`chain`] of its location.
         fn assert_problem(&self, severity: Severity, message: &str, expected: &[&str]) -> &Self {
             assert_eq!(self.problems.len(), 1, "{:?}", self.problems);
             let problem = &self.problems[0];
@@ -366,7 +369,7 @@ mod preprocessor_tests {
             self
         }
 
-        /// Checks that there is no warning.
+        /// Checks that no problem is a warning.
         fn assert_no_warning(&self) -> &Self {
             assert!(
                 self.problems
@@ -379,8 +382,8 @@ mod preprocessor_tests {
         }
     }
 
-    /// Preprocesses `code` as `/out/fn.v`, with the in-memory files `files` and the include
-    /// directories `include_dirs`.
+    /// Preprocesses `code` as `/out/fn.v`, with the in-memory `files` and the include directories
+    /// `include_dirs`.
     fn preprocess_with(
         code: &str,
         files: &[(&str, &str)],
@@ -408,8 +411,8 @@ mod preprocessor_tests {
         preprocess_with(code, &[], &[OUT])
     }
 
-    /// Creates the macro `name` with the text `text`, the formal arguments `args`, and the
-    /// defaults `defaults`.
+    /// Creates the macro `name` with the macro text `text`, the formal arguments `args`, and their
+    /// `defaults`.
     fn macro_with(name: &str, text: &str, args: &[&str], defaults: &[(&str, &str)]) -> Macro {
         Macro {
             name: name.to_owned(),
@@ -427,7 +430,7 @@ mod preprocessor_tests {
         }
     }
 
-    /// Creates the macro `name` with the text `text` and no formal arguments.
+    /// Creates the macro `name` with the macro text `text` and without formal arguments.
     fn macro_(name: &str, text: &str) -> Macro {
         macro_with(name, text, &[], &[])
     }
@@ -521,8 +524,8 @@ mod preprocessor_tests {
             .assert_no_log();
     }
 
-    /// Upstream takes the `,` or `)` after `=` for the default; IEEE 1800 22.5.1 allows an empty
-    /// default.
+    /// IEEE 1800 22.5.1 allows an empty default, but upstream takes the `,` or `)` after the `=` as
+    /// the default.
     #[test]
     fn preprocess_define_with_empty_default_values() {
         preprocess("`define foo(a=, b = )a b\nkeep")
@@ -539,7 +542,8 @@ mod preprocessor_tests {
             .assert_no_log();
     }
 
-    /// Examples of IEEE 1800 22.5.1: an empty or white-space actual argument takes the default.
+    /// An actual argument that is empty or only white space takes the default, as in the examples
+    /// of IEEE 1800 22.5.1.
     #[test]
     fn preprocess_substitute_define_with_empty_actuals() {
         let macro1 = "`define MACRO1(a=5,b=\"B\",c) $display(a,,b,,c);\n";
@@ -847,7 +851,7 @@ mod preprocessor_tests {
         preprocess("`define foo(arg1)arg1\n`foo((1, 2))")
             .assert_no_warning()
             .assert_has_tokens("(1, 2)");
-        // Not OK in a simulator, but the simulator tells the user.
+        // This isn't valid, but it is left to the analyzer to report it.
         preprocess("`define foo(arg1)arg1\n`foo([1, 2)")
             .assert_no_warning()
             .assert_has_tokens("[1, 2");
@@ -868,7 +872,7 @@ mod preprocessor_tests {
 
     #[test]
     fn substitute_undefined() {
-        // Debug, since tools have many macros of their own.
+        // This is only a debug message, because simulators define many macros of their own.
         preprocess("`foo").assert_has_tokens("").assert_problem(
             Severity::Debug,
             "Verilog undefined name",
@@ -878,7 +882,7 @@ mod preprocessor_tests {
 
     #[test]
     fn preprocess_include_directive_missing_file() {
-        // Debug, since tools have many builtin include files.
+        // This is only a debug message, because simulators have many built-in include files.
         preprocess(r#"`include "missing.svh""#)
             .assert_has_tokens("")
             .assert_included_files(&[])
@@ -1014,7 +1018,8 @@ mod preprocessor_tests {
             );
     }
 
-    /// `ifdef_macro_expression`s of IEEE 1800-2023 22.6; upstream knows only names.
+    /// IEEE 1800-2023 22.6 allows an `ifdef_macro_expression` as the condition, but upstream only a
+    /// name.
     #[test]
     fn ifdef_expressions() {
         let taken = |condition: &str| {
@@ -1035,14 +1040,14 @@ mod preprocessor_tests {
         assert!(taken("(C -> C)"));
         assert!(taken("(C <-> D)"));
         assert!(!taken("(A <-> D)"));
-        // `!A || B && C` is `(!A) || (B && C)`.
+        // `!A || B && C` means `(!A) || (B && C)`.
         assert!(!taken("(!A || B && C)"));
-        // `->` is right associative: `C -> C -> A` is `C -> (C -> A)`.
+        // `->` is right associative, so `C -> C -> A` means `C -> (C -> A)`.
         assert!(taken("(C -> C -> A)"));
-        // `A || C -> C` is `(A || C) -> C`.
+        // `A || C -> C` means `(A || C) -> C`.
         assert!(!taken("(A || C -> C)"));
         assert!(taken("(!(A && /* c */ C))"));
-        // `ifndef` negates, and `elsif` takes expressions too.
+        // `ifndef` negates the expression, and `elsif` accepts expressions too.
         preprocess("`define A\n`ifndef (A || B)\nno\n`elsif (A && !B)\nyes\n`endif\nkeep")
             .assert_has_tokens("yes\nkeep")
             .assert_no_log();
@@ -1069,7 +1074,7 @@ mod preprocessor_tests {
             assert_eq!(result.problems[0].message, "Bad argument to `ifdef");
             assert_eq!(chain(&result.problems[0].location), ["fn.v:1:("]);
         }
-        // Parentheses nest at most as deeply as macros.
+        // The nesting of parentheses is limited like that of macros.
         let deep = format!("{}A{}", "(".repeat(300), ")".repeat(300));
         let result = preprocess(&format!("`ifdef {deep}\nkeep"));
         assert_eq!(result.problems[0].message, "Bad argument to `ifdef");
@@ -1086,7 +1091,8 @@ mod preprocessor_tests {
             .assert_no_defines();
     }
 
-    /// Upstream undefines the macros at `` `resetall ``; IEEE 1800 22.3 doesn't.
+    /// `` `resetall `` doesn't undefine the macros (IEEE 1800 22.3), although it does so in
+    /// upstream.
     #[test]
     fn resetall() {
         preprocess("`define foo keep\n`define bar keep2\n`foo\n`resetall")
@@ -1178,8 +1184,8 @@ mod preprocessor_tests {
 
     #[test]
     fn include_searches_the_including_files_directory_first() {
-        // `/out/sub/a.svh`, found in the include directory `/out/sub`, includes `b.svh`, which
-        // is in `/out/sub`, in the earlier include directory `/out/inc`, and in `/out`.
+        // `/out/sub/a.svh` includes `b.svh`, which exists in three directories: in `/out/sub`, in
+        // `/out/inc`, which is the first include directory, and in `/out`.
         let files = [
             ("/out/sub/a.svh", r#"`include "b.svh""#),
             ("/out/sub/b.svh", "sub_b"),
@@ -1190,9 +1196,9 @@ mod preprocessor_tests {
             .assert_has_tokens("sub_b")
             .assert_included_files(&["/out/sub/a.svh", "/out/sub/b.svh"])
             .assert_no_log();
-        // The top file's directory comes before the include directories.
+        // The directory of the top file comes before the include directories.
         preprocess_with(r#"`include "b.svh""#, &files, &["/out/inc"]).assert_has_tokens("top_b");
-        // The directory of the top file isn't searched for an include of an included file.
+        // If an include file includes another file, the directory of the top file isn't searched.
         let nested_files = [
             ("/out/sub/a.svh", r#"`include "c.svh""#),
             ("/out/c.svh", "top_c"),
@@ -1244,8 +1250,10 @@ mod preprocessor_tests {
         );
     }
 
-    /// Macros that double their text at each level, and includes, stop at a budget of tokens,
-    /// with one problem.
+    /// If macros double their text at each level, the token budget stops them and all later
+    /// includes.
+    ///
+    /// Only one problem is reported.
     #[test]
     fn exponential_expansion_stops() {
         let mut code = (1..40)
@@ -1294,8 +1302,7 @@ mod preprocessor_tests {
 mod parser_tests {
     use super::*;
 
-    /// Scans `code` as `/out/file_name.sv`, with the macros `defines` and the in-memory files
-    /// `files`.
+    /// Scans `code` as `/out/file_name.sv`, with the macros `defines` and the in-memory `files`.
     fn scan_with(
         code: &str,
         keywords: KeywordSet,
@@ -1344,8 +1351,7 @@ mod parser_tests {
             .collect()
     }
 
-    /// Returns the names of the parameters declared `parameter string NAME` of the first
-    /// definition of `design_file`.
+    /// Returns the names of the string parameters of the first definition of `design_file`.
     fn string_parameter_names(design_file: &SvDesignFile) -> Vec<&str> {
         design_file.definitions[0]
             .parameters
@@ -1385,7 +1391,7 @@ mod parser_tests {
         );
     }
 
-    /// Keywords are allowed as names, since standards may be mixed.
+    /// A keyword may be the name of a module, because a file may be written for an older standard.
     #[test]
     fn parse_module_with_keyword_name() {
         let design_file = parse("module global;\nendmodule\n\nmodule soft;\nendmodule\n");
@@ -1409,8 +1415,9 @@ mod parser_tests {
         assert_eq!(parameter_names(&design_file), ["param1", "param2"]);
     }
 
-    /// Only a parameter whose one token before its name is the keyword `string`, and that isn't
-    /// an array, is a string parameter; the macro of `` `TEST_SUITE `` declares one.
+    /// A string parameter has only the keyword `string` before its name, and isn't an array.
+    ///
+    /// The macro behind `` `TEST_SUITE `` declares such a parameter.
     #[test]
     fn string_parameters() {
         let design_file = parse(
@@ -1428,8 +1435,7 @@ mod parser_tests {
         );
     }
 
-    /// The test markers of VUnit are scanned in the file's own bytes, without comments; the
-    /// attributes in the comments too.
+    /// Test markers in comments are ignored, but attributes in comments are found.
     #[test]
     fn scans_tests() {
         let code = "`include \"vunit_defines.svh\"\nmodule tb;\n  `TEST_SUITE begin\n    \
@@ -1458,7 +1464,7 @@ mod parser_tests {
             .map(|attribute| attribute.name.as_str())
             .collect();
         assert_eq!(attributes, [".attr"]);
-        // An included file isn't scanned.
+        // Test markers in an include file are ignored.
         let included = scan_with(
             "`include \"tests.svh\"\nmodule tb;\nendmodule\n",
             KeywordSet::Sv,
@@ -1472,7 +1478,7 @@ mod parser_tests {
         assert_eq!(included.tests, TestScan::default());
     }
 
-    /// Upstream takes the type for the name in all but the first of these.
+    /// In all of these parameters except the first one, upstream takes the type for the name.
     #[test]
     fn parse_parameter_with_complex_type() {
         let design_file = parse(
@@ -1707,7 +1713,7 @@ mod parser_tests {
             .map(|package| (package.name.as_str(), package.name_range.clone()))
             .collect();
         assert_eq!(packages, [("inc_pkg", None), ("pkg", Some(pkg..pkg + 3))]);
-        // The lines and columns of the names, for diagnostics.
+        // Check the lines and columns of the names, which diagnostics need.
         let locations: Vec<_> = design_file
             .definitions
             .iter()

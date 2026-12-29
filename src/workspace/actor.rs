@@ -8,8 +8,6 @@
 //! reports of its compile and simulation tasks, and file system events. After every change it
 //! publishes a new [`Snapshot`] and sends the events, flushing diagnostic changes before every
 //! operation event so that clients see them in order.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

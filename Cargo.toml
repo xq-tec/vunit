@@ -121,8 +121,8 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 
-# Lints whose findings are practically always suppressed instead of fixed: a suppression that is
-# routine devalues the others.
+# The findings of these lints would almost always be suppressed instead of fixed.
+# If suppressions were routine, readers would overlook the important ones.
 excessive_precision = "allow"
 many_single_char_names = "allow"
 similar_names = "allow"
@@ -142,7 +142,8 @@ struct_excessive_bools = "allow"
 missing_panics_doc = "warn"
 missing_errors_doc = "warn"
 
-# Errors are handled or propagated; a panic is for a violated invariant, with its reason.
+# Code handles or propagates errors.
+# It panics only if an invariant is violated, and the message gives the reason.
 unwrap_used = "warn"
 panic = "warn"
 todo = "warn"
@@ -154,7 +155,7 @@ print_stdout = "warn"
 
 needless_borrowed_reference = "warn"
 
-# A reader of an excerpt mistakes a reused name for the earlier binding.
+# Someone who reads only a part of a function could mistake a reused name for the earlier binding.
 shadow_unrelated = "warn"
 
 absolute_paths = "warn"

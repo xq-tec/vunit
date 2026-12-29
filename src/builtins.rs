@@ -2,20 +2,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The VHDL and Verilog builtins: the VUnit and OSVVM libraries that every project gets.
+//! The built-in libraries: VUnit's own library and OSVVM, which every project gets.
 //!
-//! The files are embedded at build time (see `build.rs`). [`select`] ports the selection
-//! logic of `builtins.py` for risim, which supports context declarations and package
-//! generics, and in VHDL-2019 call paths, but not a vendor coverage API.
+//! `build.rs` embeds the files of both libraries into the crate.
+//! [`select`] picks the files that a project needs, and [`extract`] writes all of them to disk, so
+//! that they can be compiled.
+//!
+//! The selection is a port of `builtins.py`.
+//! It assumes a simulator that supports context declarations, package generics, and the call paths
+//! of VHDL-2019, and that has no vendor-specific coverage API.
+//! The selection of the OSVVM files follows an older version of `builtins.py`, because upstream has
+//! moved OSVVM into a package of its own; see `UPSTREAM.md`.
+//!
 //! A project with SystemVerilog or Verilog files also gets VUnit's SystemVerilog package in
-//! `vunit_lib` (`add_verilog_builtins`), the test runner of its SystemVerilog testbenches; the
-//! include directory with its macros (`vunit_defines.svh`) is added to the libraries by
-//! `sources::collect`.
-//! For OSVVM, it ports `builtins.py` as it was before upstream moved OSVVM into its
-//! `vunit-osvvm` package (`UPSTREAM.md`).
-//! [`extract`] writes the files to disk so they can be compiled.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! `vunit_lib`, which contains the test runner for SystemVerilog testbenches.
+//! The include directory with its macros (`vunit_defines.svh`) isn't part of the selection;
+//! [`sources::collect`](crate::sources::collect) adds it to the libraries.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -30,7 +32,7 @@ use crate::diagnostics::Diagnostic;
 use crate::spec::Feature;
 use crate::vhdl_standard::VhdlStandard;
 
-/// An embedded builtin file.
+/// An embedded file of a built-in library.
 #[derive(Debug)]
 pub struct BuiltinFile {
     /// The path relative to VUnit's `vunit/` directory, with `/` separators, for example
@@ -41,14 +43,14 @@ pub struct BuiltinFile {
 }
 
 impl BuiltinFile {
-    /// The file name without directories.
+    /// Returns the file name without directories.
     pub fn file_name(&self) -> &'static str {
         self.rel_path
             .rsplit_once('/')
             .map_or(self.rel_path, |(_, name)| name)
     }
 
-    /// The directory part of `rel_path`.
+    /// Returns the directory part of `rel_path`.
     pub fn dir(&self) -> &'static str {
         self.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir)
     }
@@ -62,17 +64,17 @@ pub const VUNIT_LIB: &str = "vunit_lib";
 /// The name of the OSVVM library.
 pub const OSVVM_LIB: &str = "osvvm";
 
-/// All embedded files, sorted by [`BuiltinFile::rel_path`].
+/// Returns all embedded files, sorted by [`BuiltinFile::rel_path`].
 pub fn all_files() -> &'static [BuiltinFile] {
     BUILTIN_FILES
 }
 
-/// A hash identifying the embedded files.
+/// Returns a hash that identifies the embedded files.
 pub const fn hash() -> &'static str {
     BUILTINS_HASH
 }
 
-/// A builtin library and its files, in the order VUnit adds them.
+/// A built-in library and its files, in the order in which VUnit adds them.
 #[derive(Debug)]
 pub struct BuiltinLibrary {
     /// The library name.
@@ -81,20 +83,20 @@ pub struct BuiltinLibrary {
     pub files: Vec<&'static BuiltinFile>,
 }
 
-/// The builtin libraries for a project, and problems with the requested features.
+/// The built-in libraries for a project, and problems with the requested features.
 #[derive(Debug)]
 pub struct Selection {
-    /// `vunit_lib`, then `osvvm` unless it was left out.
+    /// `vunit_lib`, and then `osvvm`, unless the project defines its own.
     pub libraries: Vec<BuiltinLibrary>,
     /// Errors for features that the VHDL standard doesn't support.
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// OSVVM files that aren't compiled: the BVUL alert body, VHDL-2019 variants, and the Aldec
-/// coverage API.
+/// OSVVM files that are never compiled: the BVUL variant of the alert body, and the coverage API of
+/// Aldec.
 const OSVVM_EXCLUDED: [&str; 2] = ["AlertLogPkg_body_BVUL.vhd", "VendorCovApiPkg_Aldec.vhd"];
 
-/// OSVVM variants for simulators without package generics, which risim has.
+/// OSVVM variants for simulators without package generics, which riSim doesn't need.
 const OSVVM_WITHOUT_PACKAGE_GENERICS: [&str; 4] = [
     "ScoreboardPkg_int_c.vhd",
     "ScoreboardPkg_slv_c.vhd",
@@ -102,12 +104,15 @@ const OSVVM_WITHOUT_PACKAGE_GENERICS: [&str; 4] = [
     "MemoryPkg_orig_c.vhd",
 ];
 
-/// Selects the builtin files for a project.
+/// Selects the built-in files for a project.
 ///
-/// The VUnit core libraries are always selected, and so are com (from VHDL-2008 on) and OSVVM
-/// unless `include_osvvm` is false because the project defines its own `osvvm` library.
-/// With `has_sv`, for a project with SystemVerilog or Verilog files, `vunit_lib` also gets
-/// VUnit's SystemVerilog package, last.
+/// The core packages of VUnit are always selected, and so is its package `com` from VHDL-2008 on.
+/// `features` adds optional packages.
+/// A feature that `standard` doesn't support is left out, with an error in the result.
+///
+/// `include_osvvm` is `false` if the project defines its own `osvvm` library.
+/// `has_sv` says whether the project has SystemVerilog or Verilog files.
+/// If so, `vunit_lib` ends with VUnit's SystemVerilog package.
 pub fn select(
     standard: VhdlStandard,
     features: &BTreeSet<Feature>,
@@ -117,14 +122,17 @@ pub fn select(
     let mut diagnostics = Vec::new();
     let mut vunit_lib = Vec::new();
 
-    // `add_vhdl_builtins`: data types, logging, top-level contexts, and the core packages.
+    // `add_vhdl_builtins` of `builtins.py`: data types, logging, top-level contexts, and core
+    // packages.
     add_files(&mut vunit_lib, standard, files_in("vhdl/data_types/src"));
     for key in ["string", "integer_vector"] {
         let path = format!("vhdl/data_types/src/api/external_{key}_pkg.vhd");
         add_files(&mut vunit_lib, standard, file(&path).into_iter());
     }
-    // The location body comes first: that of VHDL-2019 takes the location of a log or check from
-    // the call path, and that of the earlier standards leaves it empty.
+    // There are two bodies of the location package, and the standard selects one of them.
+    // As in VUnit, it comes before the other logging files.
+    // The body for VHDL-2019 takes the location of a log or check from the call path.
+    // The other one leaves the location empty.
     let (location_body, logging): (Vec<_>, Vec<_>) = files_in("vhdl/logging/src")
         .partition(|file| file.file_name().starts_with("location_pkg-body"));
     add_files(&mut vunit_lib, standard, location_body.into_iter());
@@ -149,12 +157,12 @@ pub fn select(
         supported
     };
 
-    // com is always added, but only exists from VHDL-2008 on.
+    // VUnit always adds `com`, but it only exists from VHDL-2008 on.
     if standard >= VhdlStandard::Vhdl2008 {
         add_files(&mut vunit_lib, standard, files_in("vhdl/com/src"));
     }
     if features.contains(&Feature::Random) && requires_2008(Feature::Random, &mut diagnostics) {
-        // VUnit adds these without filtering by standard.
+        // VUnit adds these files without filtering them by standard.
         vunit_lib.extend(files_in("vhdl/random/src"));
     }
     if features.contains(&Feature::VerificationComponents)
@@ -168,7 +176,7 @@ pub fn select(
     }
 
     if has_sv {
-        // `add_verilog_builtins`
+        // `add_verilog_builtins` of `builtins.py`.
         vunit_lib.extend(sv_files_in("verilog"));
     }
 
@@ -197,8 +205,11 @@ pub fn select(
     }
 }
 
-/// `Builtins._add_files`: skips files whose standard tags exclude `standard`, and context
-/// declarations if the standard has none.
+/// Adds the files of `files` that `standard` allows to `library`.
+///
+/// The tags in a file's name, such as `-2008m`, can exclude the standard.
+/// Context declarations are skipped if the standard has none.
+/// This is `Builtins._add_files` of `builtins.py`.
 fn add_files(
     library: &mut Vec<&'static BuiltinFile>,
     standard: VhdlStandard,
@@ -210,7 +221,7 @@ fn add_files(
     }));
 }
 
-/// The VHDL files directly in `dir`.
+/// Returns the VHDL files directly in `dir`.
 fn files_in(dir: &str) -> impl Iterator<Item = &'static BuiltinFile> + '_ {
     BUILTIN_FILES.iter().filter(move |file| {
         file.dir() == dir
@@ -220,7 +231,7 @@ fn files_in(dir: &str) -> impl Iterator<Item = &'static BuiltinFile> + '_ {
     })
 }
 
-/// The SystemVerilog sources directly in `dir`, without include files.
+/// Returns the SystemVerilog sources directly in `dir`, without include files.
 fn sv_files_in(dir: &str) -> impl Iterator<Item = &'static BuiltinFile> + '_ {
     BUILTIN_FILES.iter().filter(move |file| {
         file.dir() == dir
@@ -234,33 +245,35 @@ fn file(rel_path: &str) -> Option<&'static BuiltinFile> {
     BUILTIN_FILES.iter().find(|file| file.rel_path == rel_path)
 }
 
-/// Whether `dir` has every builtin file.
+/// Returns whether `dir` has every built-in file.
 ///
-/// Extracting never leaves an incomplete directory, but a deletion that was interrupted can.
+/// [`extract`] never leaves an incomplete directory, but an interrupted deletion can.
 pub fn is_complete(dir: &Utf8Path) -> bool {
     BUILTIN_FILES
         .iter()
         .all(|file| dir.join(file.rel_path).is_file())
 }
 
-/// How long a temporary directory of [`extract`] is left alone, since another process may still
-/// write to it; an older one is left from a crash.
+/// The age from which [`extract`] deletes the temporary directories of other processes.
+///
+/// A younger directory may still be in use, whereas an older one was left behind by a crash.
 const STALE_TEMP: Duration = Duration::from_secs(3600);
 
-/// Writes the builtin files to `builtins_root/<hash>/` unless that directory is
-/// [complete](is_complete), and deletes other entries of `builtins_root`.
+/// Writes the built-in files to `builtins_root/<hash>/`, and returns that directory.
 ///
-/// Returns the directory with the files.
+/// If the directory already exists and is [complete](is_complete), it is used as it is.
+/// All other entries of `builtins_root` are deleted, because they belong to other versions.
 ///
-/// The files are written to a temporary directory first and then renamed, so a crash never
-/// leaves an incomplete directory behind.
-/// An incomplete directory is deleted first.
-/// Processes may extract into the same `builtins_root` at the same time: the temporary
-/// directories of the others are deleted only once they are stale (an hour old).
+/// The files are first written to a temporary directory, which is then renamed.
+/// A crash therefore never leaves an incomplete directory behind.
+/// Several processes can extract into the same `builtins_root` at the same time.
+/// For this reason, the temporary directories of other processes are deleted only when they are an
+/// hour old.
 ///
 /// # Errors
 ///
-/// Fails if the files can't be written. Failures to delete old directories are only logged.
+/// Fails if the files can't be written, or if an incomplete directory can't be deleted.
+/// Failures to delete old entries are only logged.
 pub fn extract(builtins_root: &Utf8Path) -> io::Result<Utf8PathBuf> {
     let target = builtins_root.join(BUILTINS_HASH);
     if target.is_dir() && !is_complete(&target) {
@@ -306,7 +319,7 @@ pub fn extract(builtins_root: &Utf8Path) -> io::Result<Utf8PathBuf> {
     Ok(target)
 }
 
-/// Whether `entry` is a temporary directory of [`extract`] that isn't [stale](STALE_TEMP).
+/// Returns whether `entry` is a temporary directory of [`extract`] that isn't [stale](STALE_TEMP).
 fn is_fresh_temp(entry: &fs::DirEntry) -> bool {
     entry.file_name().to_string_lossy().starts_with(".tmp-")
         && entry
@@ -439,7 +452,8 @@ mod tests {
         assert!(vunit_files.contains(&"vhdl/logging/src/location_pkg-body-2008m.vhd"));
     }
 
-    /// Only VHDL-2019 has call paths; the body has the same place among the files in each standard.
+    /// Checks that each standard selects the right body of the location package, as the first
+    /// logging file.
     #[test]
     fn location_body_by_standard() {
         for (standard, expected) in [
@@ -524,7 +538,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&check).unwrap(), "changed");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 
-        // An incomplete one, left by an interrupted deletion, is extracted again.
+        // An incomplete directory, which an interrupted deletion leaves behind, is extracted again.
         fs::remove_dir_all(target.join("vhdl/check")).unwrap();
         assert!(!is_complete(&target));
         assert_eq!(extract(&root).unwrap(), target);
