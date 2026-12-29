@@ -46,6 +46,14 @@ fn main() -> ExitCode {
         trials("vhdl_lib_com", vhdl_libraries::com),
         trials("vhdl_lib_data_types", vhdl_libraries::data_types),
         trials("vhdl_lib_dictionary", vhdl_libraries::dictionary),
+        trials(
+            "vhdl_lib_integer_64_bits_vhdl_2008",
+            vhdl_libraries::integer_64_bits_vhdl_2008,
+        ),
+        trials(
+            "vhdl_lib_integer_64_bits_vhdl_2019",
+            vhdl_libraries::integer_64_bits_vhdl_2019,
+        ),
         trials("vhdl_lib_logging", vhdl_libraries::logging),
         trials("vhdl_lib_path", vhdl_libraries::path),
         trials("vhdl_lib_random", vhdl_libraries::random),

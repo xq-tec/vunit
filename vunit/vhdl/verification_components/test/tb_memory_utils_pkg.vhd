@@ -113,6 +113,25 @@ begin
         check_equal(read_byte(memory, base_address(buf) + i), get(integer_array, i));
       end loop;
 
+    elsif run("Test integer_array with limits of integer") then
+      memory := new_memory;
+
+      integer_array := new_1d(2);
+      set(integer_array, 0, integer'low);
+      set(integer_array, 1, integer'high);
+      buf := write_integer_array(memory, integer_array, permissions => read_and_write);
+      check_equal(num_bytes(buf), 2 * bytes_per_word(integer_array));
+
+      set_expected_integer_array(memory, base_address(buf), integer_array);
+      check_expected_was_written(buf);
+
+      for i in 0 to bytes_per_word(integer_array) - 2 loop
+        check_equal(read_byte(memory, i), 0);
+        check_equal(read_byte(memory, bytes_per_word(integer_array) + i), 255);
+      end loop;
+      check_equal(read_byte(memory, bytes_per_word(integer_array) - 1), 128);
+      check_equal(read_byte(memory, 2 * bytes_per_word(integer_array) - 1), 127);
+
     elsif run("Test write integer_array with stride") then
       memory := new_memory;
 

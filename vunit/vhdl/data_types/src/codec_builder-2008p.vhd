@@ -67,7 +67,7 @@ package body codec_builder_2008p_pkg is
     variable index  : inout positive;
     variable result : out   integer_vector) is
   begin
-    index := index + 9;
+    index := index + array_header_code_length;
     for i in result'range loop
       decode(code, index, result(i));
     end loop;
@@ -78,7 +78,7 @@ package body codec_builder_2008p_pkg is
     variable index  : inout positive;
     variable result : out   real_vector) is
   begin
-    index := index + 9;
+    index := index + array_header_code_length;
     for i in result'range loop
       decode(code, index, result(i));
     end loop;
@@ -89,7 +89,7 @@ package body codec_builder_2008p_pkg is
     variable index  : inout positive;
     variable result : out   time_vector) is
   begin
-    index := index + 9;
+    index := index + array_header_code_length;
     for i in result'range loop
       decode(code, index, result(i));
     end loop;

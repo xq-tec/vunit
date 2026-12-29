@@ -16,6 +16,7 @@ use vunit_lib.run_pkg.all;
 use vunit_lib.integer_vector_ptr_pkg.all;
 use vunit_lib.string_ptr_pkg.all;
 use vunit_lib.integer_array_pkg.all;
+use vunit_lib.codec_builder_pkg.integer_code_length;
 use work.queue_pkg.all;
 
 entity tb_queue is
@@ -57,12 +58,12 @@ begin
       check_equal(length(queue), 0, "Empty queue length");
 
       push_integer(queue, 11);
-      check_equal(length(queue), 5, "Length");
+      check_equal(length(queue), integer_code_length + 1, "Length");
       push_integer(queue, 22);
-      check_equal(length(queue), 10, "Length");
+      check_equal(length(queue), 2 * (integer_code_length + 1), "Length");
 
       check_equal(pop_integer(queue), 11, "data");
-      check_equal(length(queue), 5, "Length");
+      check_equal(length(queue), integer_code_length + 1, "Length");
       check_equal(pop_integer(queue), 22, "data");
       check_equal(length(queue), 0, "Length");
 
@@ -322,6 +323,14 @@ begin
       push_integer_array_t_ref(queue, integer_array);
       assert integer_array = null_integer_array;
       assert pop_integer_array_t_ref(queue) = integer_array_copy;
+
+      integer_array := new_1d(2);
+      push_integer_array_t_ref(queue, integer_array);
+      integer_array := pop_integer_array_t_ref(queue);
+      set(integer_array, 0, integer'low);
+      set(integer_array, 1, integer'high);
+      check_equal(get(integer_array, 0), integer'low);
+      check_equal(get(integer_array, 1), integer'high);
 
     elsif run("Test codecs") then
       queue := new_queue;

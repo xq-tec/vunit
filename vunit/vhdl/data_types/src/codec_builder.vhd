@@ -25,7 +25,8 @@ package codec_builder_pkg is
     constant byte_array : string)
     return bit_vector;
 
-  constant integer_code_length : positive := 4;
+  -- 4 bytes for a 32-bit integer and 8 bytes for a 64-bit integer (VHDL-2019)
+  constant integer_code_length : positive := 4 + 4 * boolean'pos(integer'high > 2147483647);
   constant boolean_code_length : positive := 1;
   constant real_code_length : positive := boolean_code_length + 3 * integer_code_length;
   constant std_ulogic_code_length : positive := 1;
@@ -36,6 +37,7 @@ package codec_builder_pkg is
   constant file_open_kind_code_length : positive := 1;
   constant complex_code_length : positive := 2 * real_code_length;
   constant complex_polar_code_length : positive := 2 * real_code_length;
+  constant array_header_code_length : positive := 2 * integer_code_length + boolean_code_length;
 
   procedure decode (
     constant code   :       string;
@@ -298,7 +300,7 @@ package body codec_builder_pkg is
     variable i            : integer := result'left;
     variable upper_nibble : natural;
   begin
-    index := index + 9;
+    index := index + array_header_code_length;
     if result'ascending then
       while i <= result'right loop
         if i /= result'right then
@@ -331,8 +333,8 @@ package body codec_builder_pkg is
     variable index  : inout positive;
     variable result : out   string) is
   begin
-    result := code(index + 9 to index + 9 + result'length - 1);
-    index  := index + 9 + result'length;
+    result := code(index + array_header_code_length to index + array_header_code_length + result'length - 1);
+    index  := index + array_header_code_length + result'length;
   end;
 
   procedure decode (
@@ -342,10 +344,10 @@ package body codec_builder_pkg is
     constant n_bytes     : natural := (result'length + 7) / 8;
     variable result_temp : bit_vector(n_bytes * 8 - 1 downto 0);
   begin
-    result_temp := from_byte_array(code(index + 9 to index + 9 + n_bytes - 1));
+    result_temp := from_byte_array(code(index + array_header_code_length to index + array_header_code_length + n_bytes - 1));
     result      := result_temp(result'length - 1 downto 0);
 
-    index := index + 9 + n_bytes;
+    index := index + array_header_code_length + n_bytes;
   end procedure decode;
 
   procedure decode (

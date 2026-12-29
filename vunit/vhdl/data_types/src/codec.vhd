@@ -205,7 +205,7 @@ package body codec_pkg is
     constant data : integer)
     return string is
   begin
-    return to_byte_array(bit_vector(ieee.numeric_bit.to_signed(data, 32)));
+    return to_byte_array(bit_vector(ieee.numeric_bit.to_signed(data, 8 * integer_code_length)));
   end function encode;
 
   function decode (
@@ -451,9 +451,9 @@ package body codec_pkg is
   function get_range (
     constant code : string)
     return range_t is
-    constant range_left         : integer := decode(code(1 to 4));
-    constant range_right        : integer := decode(code(5 to 8));
-    constant is_ascending       : boolean := decode(code(9 to 9));
+    constant range_left         : integer := decode(code(1 to integer_code_length));
+    constant range_right        : integer := decode(code(integer_code_length + 1 to 2 * integer_code_length));
+    constant is_ascending       : boolean := decode(code(array_header_code_length to array_header_code_length));
     constant ret_val_ascending  : range_t(range_left to range_right) := (others => '0');
     constant ret_val_descending : range_t(range_left downto range_right) := (others => '0');
   begin
@@ -467,15 +467,15 @@ package body codec_pkg is
   function encode (
     constant data : std_ulogic_array)
     return string is
-    variable ret_val : string(1 to 9 + (data'length+1)/2);
-    variable index   : positive := 10;
+    variable ret_val : string(1 to array_header_code_length + (data'length+1)/2);
+    variable index   : positive := array_header_code_length + 1;
     variable i       : integer  := data'left;
     variable byte    : natural;
   begin
     if data'length = 0 then
       return encode_array_header(encode(1), encode(0), encode(true));
     end if;
-    ret_val(1 to 9) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
+    ret_val(1 to array_header_code_length) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
     if data'ascending then
       while i <= data'right loop
         byte := std_ulogic'pos(data(i));
@@ -529,13 +529,13 @@ package body codec_pkg is
   function encode (
     constant data : bit_vector)
     return string is
-    variable ret_val : string(1 to 9 + (data'length + 7) / 8);
+    variable ret_val : string(1 to array_header_code_length + (data'length + 7) / 8);
   begin
     if data'length = 0 then
       return encode_array_header(encode(1), encode(0), encode(true));
     end if;
-    ret_val(1 to 9)               := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
-    ret_val(10 to ret_val'length) := to_byte_array(data);
+    ret_val(1 to array_header_code_length) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
+    ret_val(array_header_code_length + 1 to ret_val'length) := to_byte_array(data);
 
     return ret_val;
   end;

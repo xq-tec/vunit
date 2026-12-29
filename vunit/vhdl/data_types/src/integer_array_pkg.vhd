@@ -39,16 +39,20 @@ package integer_array_pkg is
 
   type integer_array_vec_t is array (natural range <>) of integer_array_t;
 
+  -- By default, elements have the width of integer: 32 bits, or 64 bits with a
+  -- 64-bit integer. The widest unsigned elements have one bit less. Raw files
+  -- don't record the width, so pass bit_width to exchange them between
+  -- simulations with different widths of integer.
   impure function new_1d (
     length    : integer := 0;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t;
 
   impure function new_2d (
     width     : integer := 0;
     height    : integer := 0;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t;
 
@@ -56,7 +60,7 @@ package integer_array_pkg is
     width     : integer := 0;
     height    : integer := 0;
     depth     : integer := 0;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t;
 
@@ -66,13 +70,13 @@ package integer_array_pkg is
 
   impure function load_csv (
     file_name : string;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t;
 
   impure function load_raw (
     file_name : string;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t;
 

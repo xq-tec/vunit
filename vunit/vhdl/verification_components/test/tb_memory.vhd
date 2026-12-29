@@ -52,6 +52,7 @@ begin
 
     variable buf : buffer_t;
     variable byte : byte_t;
+    variable word : integer;
     variable dummy_permissions : permissions_t;
     variable dummy_boolean : boolean;
 
@@ -332,7 +333,7 @@ begin
 
     elsif run("Test write_integer") then
       memory := new_memory;
-      buf := allocate(memory, 4);
+      buf := allocate(memory, 8);
 
       test_write_integer(1, (0 => 1));
       test_write_integer(-1, (0 => 255));
@@ -343,8 +344,68 @@ begin
       test_write_integer(256, (0, 1, 0, 0));
       test_write_integer(-256, (0, 255, 255, 255));
 
-      test_write_integer(integer'high, (255, 255, 255, 127));
-      test_write_integer(integer'low, (0, 0, 0, 128));
+      test_write_integer(2147483647, (255, 255, 255, 127));
+      test_write_integer(-2147483647 - 1, (0, 0, 0, 128));
+
+      if integer'high > 2147483647 then
+        test_write_integer(integer'high, (255, 255, 255, 255, 255, 255, 255, 127));
+        test_write_integer(integer'low, (0, 0, 0, 0, 0, 0, 0, 128));
+
+        -- 2**32 - 1
+        word := 2147483647;
+        word := 2 * word + 1;
+        test_write_integer(word, (255, 255, 255, 255));
+        test_write_integer(word + 1, (0, 0, 0, 0, 1));
+        test_write_integer(-word - 1, (0, 0, 0, 0, 255));
+      end if;
+
+    elsif run("Test that integer in 32-bit range is cut to word") then
+      memory := new_memory;
+      buf := allocate(memory, 8);
+
+      test_write_integer(300, (0 => 44));
+      test_write_integer(-300, (0 => 212));
+      test_write_integer(16#11223344#, (16#44#, 16#33#));
+      test_write_integer(2147483647, (255, 255, 255));
+      test_write_integer(-2147483647 - 1, (0, 0, 0));
+
+      set_expected_integer(memory, 0, 300, bytes_per_word => 1);
+      check_equal(get_expected_byte(memory, 0), 44);
+      check_false(has_expected_byte(memory, 1));
+
+    elsif run("Test that integer beyond 32-bit range must fit in word") then
+      if integer'high > 2147483647 then
+        memory := new_memory;
+        buf := allocate(memory, 8);
+        write_integer(memory, 0, 16#11223344#);
+        mock(memory_logger);
+
+        -- 2**32
+        word := 2147483647;
+        word := 2 * word + 2;
+        write_integer(memory, 0, word);
+        check_only_log(memory_logger, "Integer " & to_string(word) & " does not fit at " &
+                       describe_address(memory, 0) & " with bytes_per_word = 4", failure);
+        set_expected_integer(memory, 0, word);
+        check_only_log(memory_logger, "Integer " & to_string(word) & " does not fit at " &
+                       describe_address(memory, 0) & " with bytes_per_word = 4", failure);
+
+        -- 2**31
+        word := word / 2;
+        write_integer(memory, 0, word, bytes_per_word => 1);
+        check_only_log(memory_logger, "Integer " & to_string(word) & " does not fit at " &
+                       describe_address(memory, 0) & " with bytes_per_word = 1", failure);
+
+        -- -2**31 - 1
+        word := -word - 1;
+        write_integer(memory, 0, word);
+        check_only_log(memory_logger, "Integer " & to_string(word) & " does not fit at " &
+                       describe_address(memory, 0) & " with bytes_per_word = 4", failure);
+        unmock(memory_logger);
+
+        check_equal(read_word(memory, 0, 4), std_logic_vector'(x"11223344"));
+        check_false(has_expected_byte(memory, 0));
+      end if;
 
     elsif run("Test write word") then
       memory := new_memory;

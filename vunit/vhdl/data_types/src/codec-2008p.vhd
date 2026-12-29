@@ -122,13 +122,13 @@ package body codec_2008p_pkg is
   function encode (
     constant data : integer_vector)
     return string is
-    variable ret_val : string(1 to 9 + data'length*4);
-    variable index   : positive := 10;
+    variable ret_val : string(1 to array_header_code_length + data'length*integer_code_length);
+    variable index   : positive := array_header_code_length + 1;
   begin
-    ret_val(1 to 9) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
+    ret_val(1 to array_header_code_length) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
     for i in data'range loop
-      ret_val(index to index + 3) := encode(data(i));
-      index                       := index + 4;
+      ret_val(index to index + integer_code_length - 1) := encode(data(i));
+      index := index + integer_code_length;
     end loop;
 
     return ret_val;
@@ -149,13 +149,13 @@ package body codec_2008p_pkg is
   function encode (
     constant data : real_vector)
     return string is
-    variable ret_val : string(1 to 9 + 13*data'length);
-    variable index   : positive := 10;
+    variable ret_val : string(1 to array_header_code_length + real_code_length*data'length);
+    variable index   : positive := array_header_code_length + 1;
   begin
-    ret_val(1 to 9) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
+    ret_val(1 to array_header_code_length) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
     for i in data'range loop
-      ret_val(index to index + 12) := encode(data(i));
-      index                       := index + 13;
+      ret_val(index to index + real_code_length - 1) := encode(data(i));
+      index := index + real_code_length;
     end loop;
 
     return ret_val;
@@ -176,13 +176,13 @@ package body codec_2008p_pkg is
   function encode (
     constant data : time_vector)
     return string is
-    variable ret_val : string(1 to 9 + 8*data'length);
-    variable index   : positive := 10;
+    variable ret_val : string(1 to array_header_code_length + time_code_length*data'length);
+    variable index   : positive := array_header_code_length + 1;
   begin
-    ret_val(1 to 9) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
+    ret_val(1 to array_header_code_length) := encode_array_header(encode(data'left), encode(data'right), encode(data'ascending));
     for i in data'range loop
-      ret_val(index to index + 7) := encode(data(i));
-      index                       := index + 8;
+      ret_val(index to index + time_code_length - 1) := encode(data(i));
+      index := index + time_code_length;
     end loop;
 
     return ret_val;

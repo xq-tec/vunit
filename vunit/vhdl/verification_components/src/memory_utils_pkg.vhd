@@ -9,6 +9,7 @@
 library ieee;
 use ieee.std_logic_1164.all;
 
+use work.codec_builder_pkg.integer_code_length;
 use work.integer_vector_ptr_pkg.all;
 use work.integer_array_pkg.all;
 use work.memory_pkg.all;
@@ -20,14 +21,14 @@ package memory_utils_pkg is
                                               integer_vector_ptr : integer_vector_ptr_t;
                                               name : string := "";
                                               alignment : positive := 1;
-                                              bytes_per_word : natural range 1 to 4 := 4;
+                                              bytes_per_word : natural range 1 to integer_code_length := 4;
                                               permissions : permissions_t := write_only) return buffer_t;
 
   -- Write integer vector pointer to memory address
   procedure write_integer_vector_ptr(memory : memory_t;
                                      base_address : natural;
                                      integer_vector_ptr : integer_vector_ptr_t;
-                                     bytes_per_word : natural range 1 to 4 := 4;
+                                     bytes_per_word : natural range 1 to integer_code_length := 4;
                                      endian : endianness_arg_t := default_endian);
 
   -- Allocate memory for the integer_vector_ptr and write it there
@@ -35,7 +36,7 @@ package memory_utils_pkg is
                                            integer_vector_ptr : integer_vector_ptr_t;
                                            name : string := "";
                                            alignment : positive := 1;
-                                           bytes_per_word : natural range 1 to 4 := 4;
+                                           bytes_per_word : natural range 1 to integer_code_length := 4;
                                            endian : endianness_arg_t := default_endian;
                                            permissions : permissions_t := read_only) return buffer_t;
 
@@ -43,7 +44,7 @@ package memory_utils_pkg is
   procedure set_expected_integer_vector_ptr(memory : memory_t;
                                             base_address : natural;
                                             integer_vector_ptr : integer_vector_ptr_t;
-                                            bytes_per_word : natural range 1 to 4 := 4;
+                                            bytes_per_word : natural range 1 to integer_code_length := 4;
                                             endian : endianness_arg_t := default_endian);
 
   -- Allocate memory and set expected integer vector pointer data at memory address
@@ -51,7 +52,7 @@ package memory_utils_pkg is
                                                   integer_vector_ptr : integer_vector_ptr_t;
                                                   name : string := "";
                                                   alignment : positive := 1;
-                                                  bytes_per_word : natural range 1 to 4 := 4;
+                                                  bytes_per_word : natural range 1 to integer_code_length := 4;
                                                   endian : endianness_arg_t := default_endian;
                                                   permissions : permissions_t := write_only) return buffer_t;
 
@@ -104,7 +105,7 @@ package body memory_utils_pkg is
                                               integer_vector_ptr : integer_vector_ptr_t;
                                               name : string := "";
                                               alignment : positive := 1;
-                                              bytes_per_word : natural range 1 to 4 := 4;
+                                              bytes_per_word : natural range 1 to integer_code_length := 4;
                                               permissions : permissions_t := write_only) return buffer_t is
   begin
     return allocate(memory, length(integer_vector_ptr) * bytes_per_word, name => name,
@@ -114,7 +115,7 @@ package body memory_utils_pkg is
   procedure write_integer_vector_ptr(memory : memory_t;
                                      base_address : natural;
                                      integer_vector_ptr : integer_vector_ptr_t;
-                                     bytes_per_word : natural range 1 to 4 := 4;
+                                     bytes_per_word : natural range 1 to integer_code_length := 4;
                                      endian : endianness_arg_t := default_endian) is
   begin
     for i in 0 to length(integer_vector_ptr)-1 loop
@@ -128,7 +129,7 @@ package body memory_utils_pkg is
                                            integer_vector_ptr : integer_vector_ptr_t;
                                            name : string := "";
                                            alignment : positive := 1;
-                                           bytes_per_word : natural range 1 to 4 := 4;
+                                           bytes_per_word : natural range 1 to integer_code_length := 4;
                                            endian : endianness_arg_t := default_endian;
                                            permissions : permissions_t := read_only) return buffer_t is
     variable buf : buffer_t;
@@ -141,7 +142,7 @@ package body memory_utils_pkg is
   procedure set_expected_integer_vector_ptr(memory : memory_t;
                                             base_address : natural;
                                             integer_vector_ptr : integer_vector_ptr_t;
-                                            bytes_per_word : natural range 1 to 4 := 4;
+                                            bytes_per_word : natural range 1 to integer_code_length := 4;
                                             endian : endianness_arg_t := default_endian) is
   begin
     for i in 0 to length(integer_vector_ptr)-1 loop
@@ -155,7 +156,7 @@ package body memory_utils_pkg is
                                                   integer_vector_ptr : integer_vector_ptr_t;
                                                   name : string := "";
                                                   alignment : positive := 1;
-                                                  bytes_per_word : natural range 1 to 4 := 4;
+                                                  bytes_per_word : natural range 1 to integer_code_length := 4;
                                                   endian : endianness_arg_t := default_endian;
                                                   permissions : permissions_t := write_only) return buffer_t is
     variable buf : buffer_t;

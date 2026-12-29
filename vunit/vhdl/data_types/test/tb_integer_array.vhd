@@ -27,6 +27,15 @@ architecture a of tb_integer_array is
 begin
 
   main : process
+    impure function integer_width return natural is
+    begin
+      if integer'high = 2147483647 then
+        return 32;
+      else
+        return 64;
+      end if;
+    end function;
+
     variable arr : integer_array_t := null_integer_array;
     variable other_arr : integer_array_t := null_integer_array;
 
@@ -86,7 +95,38 @@ begin
 
       elsif run("Has bit_width") then
         arr := new_1d;
-        check_equal(arr.bit_width, 32);
+        check_equal(arr.bit_width, integer_width);
+
+      elsif run("Has limits") then
+        arr := new_1d;
+        check_equal(arr.lower_limit, integer'low);
+        check_equal(arr.upper_limit, integer'high);
+
+        arr := new_1d(bit_width => 32, is_signed => true);
+        check_equal(arr.lower_limit, -2147483647 - 1);
+        check_equal(arr.upper_limit, 2147483647);
+
+        arr := new_1d(bit_width => 31, is_signed => true);
+        check_equal(arr.lower_limit, -2**30);
+        check_equal(arr.upper_limit, 2**30 - 1);
+
+        arr := new_1d(bit_width => 31, is_signed => false);
+        check_equal(arr.lower_limit, 0);
+        check_equal(arr.upper_limit, 2147483647);
+
+        arr := new_1d(bit_width => integer_width - 1, is_signed => false);
+        check_equal(arr.lower_limit, 0);
+        check_equal(arr.upper_limit, integer'high);
+
+        if integer_width > 32 then
+          arr := new_1d(bit_width => 33, is_signed => true);
+          check_equal((arr.lower_limit + 1) / 2, -2147483647);
+          check_equal(arr.upper_limit / 2, 2147483647);
+
+          arr := new_1d(bit_width => 32, is_signed => false);
+          check_equal(arr.lower_limit, 0);
+          check_equal(arr.upper_limit / 2, 2147483647);
+        end if;
 
       elsif run("Has is_signed") then
         arr := new_1d;
@@ -329,12 +369,32 @@ begin
         end loop;
 
       elsif run("Can save and load raw") then
-        for bit_width in 1 to 31 loop
+        for bit_width in 1 to integer_width - 1 loop
           for is_signed in 0 to 1 loop
             test_save_and_load_raw(bit_width => bit_width, is_signed => is_signed=1);
           end loop;
         end loop;
-        test_save_and_load_raw(bit_width => 32, is_signed => true);
+        test_save_and_load_raw(bit_width => integer_width, is_signed => true);
+
+      elsif run("Raw words are little-endian") then
+        arr := new_1d(bit_width => integer_width, is_signed => true);
+        append(arr, 16#01020304#);
+        append(arr, -2);
+        save_raw(arr, output_path & "bytes.raw");
+        other_arr := load_raw(output_path & "bytes.raw", bit_width => 8, is_signed => false);
+        check_equal(other_arr.length, 2 * integer_width / 8);
+        for i in 0 to integer_width / 8 - 1 loop
+          if i < 4 then
+            check_equal(get(other_arr, i), 4 - i);
+          else
+            check_equal(get(other_arr, i), 0);
+          end if;
+          if i = 0 then
+            check_equal(get(other_arr, integer_width / 8 + i), 254);
+          else
+            check_equal(get(other_arr, integer_width / 8 + i), 255);
+          end if;
+        end loop;
 
       elsif run("Save signed and load unsigned") then
         arr := new_1d(bit_width => 14,
@@ -348,6 +408,15 @@ begin
         check_equal(other_arr.length, 2);
         check_equal(get(other_arr, 0), 2**16-1);
         check_equal(get(other_arr, 1), 2**16 - 2**13);
+
+        if integer_width > 32 then
+          arr := new_1d(bit_width => 32, is_signed => true);
+          append(arr, -1);
+          save_raw(arr, output_path & "s32_to_u32.raw");
+          other_arr := load_raw(output_path & "s32_to_u32.raw", bit_width => 32, is_signed => false);
+          check_equal(other_arr.length, 1);
+          check_equal(get(other_arr, 0), other_arr.upper_limit);
+        end if;
 
       elsif run("is null") then
         deallocate(arr);

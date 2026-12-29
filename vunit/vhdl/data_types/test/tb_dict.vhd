@@ -144,6 +144,10 @@ begin
       dict := new_dict;
       set_integer(dict, "key", 17);
       check(get_integer(dict, "key") = 17);
+      set_integer(dict, "key", integer'low);
+      check(get_integer(dict, "key") = integer'low);
+      set_integer(dict, "key", integer'high);
+      check(get_integer(dict, "key") = integer'high);
 
     elsif run("test set and get character") then
       dict := new_dict;

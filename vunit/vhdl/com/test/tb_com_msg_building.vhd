@@ -88,6 +88,10 @@ begin
         push_integer(msg, 22);
         check_equal(pop_integer(msg), 11, "data");
         check_equal(pop_integer(msg), 22, "data");
+        push_integer(msg, integer'low);
+        push_integer(msg, integer'high);
+        check_equal(pop_integer(msg), integer'low, "data");
+        check_equal(pop_integer(msg), integer'high, "data");
       elsif run("Test push and pop character") then
         msg := new_msg;
         push_character(msg, '1');
@@ -222,6 +226,8 @@ begin
         push_integer_vector(msg, (-21, 42));
         check(pop_integer_vector(msg) = (1 => 17));
         check(pop_integer_vector(msg) = (-21, 42));
+        push_integer_vector(msg, (integer'low, integer'high));
+        check(pop_integer_vector(msg) = (integer'low, integer'high));
       elsif run("Test push and pop real_vector") then
         msg := new_msg;
         push_real_vector(msg, (1        => 17.17));

@@ -48,6 +48,8 @@ begin
       dict := new_dict;
       set_integer_vector(dict, "key", (17, 42));
       check(get_integer_vector(dict, "key") = (17, 42));
+      set_integer_vector(dict, "key", (integer'low, integer'high));
+      check(get_integer_vector(dict, "key") = (integer'low, integer'high));
 
     elsif run("test set and get ufixed") then
       dict := new_dict;

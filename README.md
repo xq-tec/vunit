@@ -244,7 +244,9 @@ cargo test
 
 - The unit tests and the `operations` integration tests need no simulator. The `operations` test binary doubles as a fake risim-runner. Its trial `real_risim_compiles_uart` compiles VUnit's UART example with the risim-runner named by `RISIM_RUNNER` and the analyzer (`risim`) named by `RISIM_ANALYZER`, and is skipped without either.
 - The `acceptance` tests run VUnit's acceptance projects, VUnit's Verilog acceptance testbenches included, the test benches of the VUnit VHDL libraries, and a few fixtures of riSim's own with a real simulator.
-  They are skipped unless `RISIM_RUNNER` names a risim-runner executable and `RISIM_ANALYZER` a `risim` executable.
+  The trials `vhdl_lib_integer_64_bits_*` repeat the test benches that depend on the width of `INTEGER` with 64 bits.
+  Most of them run as VHDL-2019, and those that expect log entries without a location as VHDL-2008.
+  All of them are skipped unless `RISIM_RUNNER` names a risim-runner executable and `RISIM_ANALYZER` a `risim` executable.
   Testcases that fail on risim are listed per trial, with the reason:
 
   ```sh

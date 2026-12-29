@@ -25,10 +25,27 @@ The constant's initial value calls `new_log_handler`, which calls `set_format`, 
 `set_format` reads only constants declared before it, so the move changes no value.
 Keep the move on later syncs until upstream has it.
 
+The fork patches VUnit's VHDL for a 64-bit `INTEGER`, which riSim has by default with VHDL-2019; upstream assumes 32 bits.
+With 32 bits, results, encodings, and files are those of upstream.
+Keep the patch on later syncs until upstream supports 64 bits, and check new code of upstream for the same assumptions:
+
+- **Encoding** (`codec*.vhd` and `codec_builder*.vhd` of `data_types/src`): `integer_code_length` is 4 or 8 bytes, depending on `integer'high`, and the array header has the length `array_header_code_length` instead of 9.
+  Queues, dictionaries, and `com` messages use this encoding.
+- **`integer_array_pkg`:** `bit_width` can be up to 64 signed and 63 unsigned, and by default it is the width of `INTEGER`.
+  So a default array takes 8 bytes per word with 64 bits, and 4 with 32 bits, in raw files and in the memory model.
+  A raw file doesn't record its width: to exchange it between the two widths of `INTEGER`, pass the same `bit_width` on both sides.
+- **`memory_pkg` and `memory_utils_pkg`:** `bytes_per_word` can be up to 8, and is still 4 by default.
+  An integer in the 32-bit range that doesn't fit in the word loses its upper bytes with both widths, as in upstream, so that a project can switch the width without changing its results.
+  An integer beyond that range that doesn't fit is a failure, and nothing is written.
+- **Testbenches** (`data_types`, `com`, `random`, and `verification_components`): cases at the limits of both widths, and expectations that depended on 32 bits.
+  `tb_com_deprecated.vhd` received string messages as `msg_t`, which decodes them as a queue reference and only worked by chance; it now uses `message_ptr_t`.
+
+New VHDL code must also be valid for simulators with a 32-bit `INTEGER`, so it can't contain larger literals.
+
 ## Sync procedure
 
 1. Merge upstream `master` into the fork.
-2. Keep `vunit/vhdl/**` and `vunit/verilog/**` from upstream, including their unused `run.py` and `tools/*.py` files, except for the testbench fixes, the order of `log_handler_pkg-body.vhd`, and the OSVVM submodule above.
+2. Keep `vunit/vhdl/**` and `vunit/verilog/**` from upstream, including their unused `run.py` and `tools/*.py` files, except for the testbench fixes, the order of `log_handler_pkg-body.vhd`, the patch for a 64-bit `INTEGER`, and the OSVVM submodule above.
 3. Resolve conflicts on deleted files (the Python package outside `vunit/vhdl` and `vunit/verilog`, the Python tests, `docs/`, `examples/`, `tools/`, `setup.py`, `pyproject.toml` and the Python workflows) by keeping the deletion. Keep this fork's `README.md`, `.gitignore` and `.github/workflows/ci.yml`.
    Files that upstream adds outside `vunit/vhdl` and `vunit/verilog` don't conflict, or are moved by git's directory rename detection (for example from `tests/unit/` to the root), so delete them too, wherever they land.
    Keep the OSVVM submodule, `.gitmodules`, and the OSVVM paragraph of `LICENSE.rst` (see above).

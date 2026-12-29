@@ -426,7 +426,7 @@ begin
 
   limited_inbox_actor : process is
     variable self : actor_t;
-    variable msg               : msg_t;
+    variable msg               : message_ptr_t;
   begin
     wait until start_limited_inbox;
     self                     := create("limited inbox", 2);

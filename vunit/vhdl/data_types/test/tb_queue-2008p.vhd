@@ -39,8 +39,10 @@ begin
       queue := new_queue;
       push_integer_vector(queue, (1 => 17));
       push_integer_vector(queue, (-21, 42));
+      push_integer_vector(queue, (integer'low, integer'high));
       check(pop_integer_vector(queue) = (1 => 17));
       check(pop_integer_vector(queue) = (-21, 42));
+      check(pop_integer_vector(queue) = (integer'low, integer'high));
 
     elsif run("Test push and pop real_vector") then
       queue := new_queue;

@@ -21,8 +21,10 @@ use risim_vunit_frontend::Runtime;
 use risim_vunit_frontend::pattern::Pattern;
 use risim_vunit_frontend::spec::ConfigurationSpec;
 use risim_vunit_frontend::spec::Feature;
+use risim_vunit_frontend::spec::IntegerWidth;
 use risim_vunit_frontend::spec::ProjectSpec;
 use risim_vunit_frontend::spec::TestConfigSpec;
+use risim_vunit_frontend::vhdl_standard::VhdlStandard;
 
 use crate::harness;
 use crate::harness::RisimDeviations;
@@ -122,14 +124,19 @@ pub async fn data_types() {
     let runtime = harness::runtime().await;
     let root = Root::new();
     let mut spec = ProjectSpec::new();
+    spec.add_library("vunit_lib", data_types_files(|_| false));
+    check(&runtime, &root, &spec, &[], RisimDeviations::None).await;
+}
+
+/// The files of [`data_types`], without the test files that `skip` accepts.
+fn data_types_files(skip: impl Fn(&str) -> bool) -> Vec<String> {
     let mut files = vec![
         harness::vhdl_dir()
             .join("logging/test/test_support_pkg.vhd")
             .to_string(),
     ];
-    files.extend(test_files("data_types", |_| false));
-    spec.add_library("vunit_lib", files);
-    check(&runtime, &root, &spec, &[], RisimDeviations::None).await;
+    files.extend(test_files("data_types", skip));
+    files
 }
 
 pub async fn dictionary() {
@@ -163,6 +170,62 @@ pub async fn random() {
     let mut spec = ProjectSpec::new();
     spec.add_feature(Feature::Random)
         .add_library("vunit_lib", test_files("random", |_| false));
+    check(&runtime, &root, &spec, &[], RisimDeviations::None).await;
+}
+
+/// Testbenches that depend on the width of `INTEGER`, and that expect log entries without a
+/// location.
+///
+/// With VHDL-2019, VUnit finds the location of each log call itself, so they pass only with
+/// VHDL-2008.
+const TESTBENCHES_WITHOUT_LOCATIONS: &[&str] = &[
+    "tb_com.vhd",
+    "tb_com_deprecated.vhd",
+    "tb_event_pkg.vhd",
+    "tb_event_private_pkg.vhd",
+    "tb_memory.vhd",
+];
+
+/// [`TESTBENCHES_WITHOUT_LOCATIONS`], with an `INTEGER` of 64 bits.
+pub async fn integer_64_bits_vhdl_2008() {
+    integer_64_bits(VhdlStandard::Vhdl2008, |testbench| {
+        TESTBENCHES_WITHOUT_LOCATIONS.contains(&testbench)
+    })
+    .await;
+}
+
+/// The other testbenches that depend on the width of `INTEGER`, with 64 bits, which is the
+/// default of VHDL-2019.
+pub async fn integer_64_bits_vhdl_2019() {
+    integer_64_bits(VhdlStandard::Vhdl2019, |testbench| {
+        !TESTBENCHES_WITHOUT_LOCATIONS.contains(&testbench)
+    })
+    .await;
+}
+
+/// Runs the testbenches of `com`, `data_types`, `random`, and the memory model that `selected`
+/// accepts, with an `INTEGER` of 64 bits.
+///
+/// The trials of these libraries run all of them with 32 bits.
+async fn integer_64_bits(vhdl_standard: VhdlStandard, selected: fn(&str) -> bool) {
+    let runtime = harness::runtime().await;
+    let root = Root::new();
+    let mut spec = ProjectSpec::new();
+    spec.vhdl_standard = vhdl_standard;
+    spec.integer_width = Some(IntegerWidth::Bits64);
+    let skip = |name: &str| name.starts_with("tb_") && !selected(name);
+    let mut files = data_types_files(skip);
+    files.extend(test_files("random", skip));
+    files.extend(test_files("verification_components", |name| {
+        !name.starts_with("tb_memory") || skip(name)
+    }));
+    spec.add_feature(Feature::Random)
+        .add_feature(Feature::VerificationComponents)
+        .add_library("vunit_lib", files)
+        .add_library(
+            "tb_com_lib",
+            test_files("com", |name| name == "tb_com_codec.vhd" || skip(name)),
+        );
     check(&runtime, &root, &spec, &[], RisimDeviations::None).await;
 }
 

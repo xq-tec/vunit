@@ -87,6 +87,7 @@ begin
     constant special_chars       : string(1 to 3) := "),(";
     variable null_string         : string(10 to 9);
     variable t1  : time;
+    variable value : integer;
     variable string_15_downto_4 : string(15 downto 4);
     variable bit_vector_5_downto_3 : bit_vector(5 downto 3);
     variable std_ulogic_vector_5_downto_3 : std_ulogic_vector(5 downto 3);
@@ -145,6 +146,23 @@ begin
       if run("Test that integer can be encoded and decoded") then
         check_relation(decode_integer(encode_integer(integer'low)) = integer'low);
         check_relation(decode_integer(encode_integer(integer'high)) = integer'high);
+        check_relation(decode_integer(encode_integer(integer'high / 3)) = integer'high / 3);
+
+        value := 1;
+        loop
+          check_relation(decode_integer(encode_integer(value - 1)) = value - 1);
+          check_relation(decode_integer(encode_integer(value)) = value);
+          check_relation(decode_integer(encode_integer(-value)) = -value);
+          check_relation(decode_integer(encode_integer(-value - 1)) = -value - 1);
+          exit when value > integer'high / 2;
+          value := 2 * value;
+        end loop;
+
+        if integer'high = 2147483647 then
+          check_relation(encode_integer(16#41424344#) = "ABCD");
+        else
+          check_relation(encode_integer(16#41424344#) = NUL & NUL & NUL & NUL & "ABCD");
+        end if;
       elsif run("Test that real can be encoded and decoded") then
         check_relation(decode_real(encode_real(real'low)) = real'low);
         check_relation(decode_real(encode_real(real'high)) = real'high);

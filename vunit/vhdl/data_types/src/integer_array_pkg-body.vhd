@@ -28,7 +28,7 @@ package body integer_array_pkg is
   procedure read_integer (
     file fread      : binary_file_t;
     variable result : out integer;
-    bytes_per_word  : natural range 1 to 4 := 4;
+    bytes_per_word  : natural range 1 to integer_code_length := 4;
     is_signed       : boolean := true
   ) is
     variable tmp, byte : integer;
@@ -47,7 +47,7 @@ package body integer_array_pkg is
   procedure write_integer (
     file fwrite    : binary_file_t;
     value          : integer;
-    bytes_per_word : natural range 1 to 4 := 4;
+    bytes_per_word : natural range 1 to integer_code_length := 4;
     is_signed      : boolean := true
   ) is
     variable tmp, byte : integer;
@@ -257,15 +257,17 @@ package body integer_array_pkg is
 
   procedure set_word_size (
     variable arr : inout integer_array_t;
-    bit_width    : natural := 32;
+    bit_width    : natural := 8 * integer_code_length;
     is_signed    : boolean := true
-  ) is begin
-    assert (1 <= bit_width and bit_width < 32) or (bit_width = 32 and is_signed)
+  ) is
+    constant integer_width : positive := 8 * integer_code_length;
+  begin
+    assert (1 <= bit_width and bit_width < integer_width) or (bit_width = integer_width and is_signed)
       report "Unsupported combination of bit_width and is_signed";
     arr.bit_width := bit_width;
     arr.is_signed := is_signed;
     if arr.is_signed then
-      if arr.bit_width = 32 then
+      if arr.bit_width = integer_width then
         -- avoid overflow warning
         arr.lower_limit := integer'left;
         arr.upper_limit := integer'right;
@@ -275,7 +277,7 @@ package body integer_array_pkg is
       end if;
     else
       arr.lower_limit := 0;
-      if arr.bit_width = 31 then
+      if arr.bit_width = integer_width - 1 then
         arr.upper_limit := integer'right;
       else
         arr.upper_limit := 2**arr.bit_width-1;
@@ -285,7 +287,7 @@ package body integer_array_pkg is
 
   impure function new_1d (
     length    : integer := 0;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t is begin
     return new_3d(width => length,
@@ -298,7 +300,7 @@ package body integer_array_pkg is
   impure function new_2d (
     width     : integer := 0;
     height    : integer := 0;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t is begin
     return new_3d(width => width,
@@ -312,7 +314,7 @@ package body integer_array_pkg is
     width     : integer := 0;
     height    : integer := 0;
     depth     : integer := 0;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t is
     variable arr : integer_array_t := null_integer_array;
@@ -382,7 +384,7 @@ package body integer_array_pkg is
 
   impure function load_csv (
     file_name : string;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t is
     variable arr     : integer_array_t;
@@ -433,7 +435,7 @@ package body integer_array_pkg is
 
   impure function load_raw (
     file_name : string;
-    bit_width : natural := 32;
+    bit_width : natural := 8 * integer_code_length;
     is_signed : boolean := true
   ) return integer_array_t is
     variable arr : integer_array_t;

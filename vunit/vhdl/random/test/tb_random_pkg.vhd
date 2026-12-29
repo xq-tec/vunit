@@ -233,7 +233,7 @@ begin
       check_equal(integer_array.bit_width, 31);
       check_equal(integer_array.is_signed, false);
       for i in 0 to integer_array.length-1 loop
-        check(get(integer_array, i) <= integer'high);
+        check(get(integer_array, i) <= 2147483647);
         check(get(integer_array, i) >= 0);
       end loop;
 
@@ -241,9 +241,19 @@ begin
       check_equal(integer_array.bit_width, 32);
       check_equal(integer_array.is_signed, true);
       for i in 0 to integer_array.length-1 loop
-        check(get(integer_array, i) <= integer'high);
-        check(get(integer_array, i) >= integer'low);
+        check(get(integer_array, i) <= 2147483647);
+        check(get(integer_array, i) >= -2147483647 - 1);
       end loop;
+
+      if integer'high > 2147483647 then
+        random_integer_array(rnd, integer_array, 13, bits_per_word => 63, is_signed => false);
+        check_equal(integer_array.bit_width, 63);
+        check_equal(integer_array.is_signed, false);
+
+        random_integer_array(rnd, integer_array, 13, bits_per_word => 64, is_signed => true);
+        check_equal(integer_array.bit_width, 64);
+        check_equal(integer_array.is_signed, true);
+      end if;
 
     end if;
 

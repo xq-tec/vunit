@@ -351,7 +351,7 @@ package body memory_pkg is
   end;
 
   impure function serialize(word : integer;
-                            bytes_per_word : natural range 1 to 4;
+                            bytes_per_word : natural range 1 to integer_code_length;
                             endian : endianness_t) return integer_vector is
 
     variable result : integer_vector(0 to bytes_per_word-1);
@@ -375,15 +375,39 @@ package body memory_pkg is
     return result;
   end function;
 
+  -- An integer in the range of a 32-bit integer is always accepted, and loses
+  -- its upper bytes if it doesn't fit, so that a testbench behaves the same with
+  -- both widths of integer. Integers beyond that range must fit, either as
+  -- signed or as unsigned.
+  function is_accepted(word : integer; bytes_per_word : positive) return boolean is
+  begin
+    return (word <= 2147483647 and word >= -2147483647 - 1) or bytes_per_word = integer_code_length or
+      (word < 2**(8*bytes_per_word) and word >= -2**(8*bytes_per_word-1));
+  end;
+
+  procedure fail_does_not_fit(memory : memory_t;
+                              address : natural;
+                              word : integer;
+                              bytes_per_word : positive) is
+  begin
+    failure(memory.p_logger, "Integer " & to_string(word) & " does not fit at " & describe_address(memory, address) &
+            " with bytes_per_word = " & to_string(bytes_per_word));
+  end;
+
   procedure set_expected_integer(memory : memory_t;
                                  address : natural;
                                  expected : integer;
-                                 bytes_per_word : natural range 1 to 4 := 4;
+                                 bytes_per_word : natural range 1 to integer_code_length := 4;
                                  endian : endianness_arg_t := default_endian) is
     constant bytes : integer_vector(0 to bytes_per_word-1) := serialize(expected,
                                                                         bytes_per_word,
                                                                         evaluate_endian(memory, endian));
   begin
+    if not is_accepted(expected, bytes_per_word) then
+      fail_does_not_fit(memory, address, expected, bytes_per_word);
+      return;
+    end if;
+
     for byte_idx in 0 to bytes_per_word-1 loop
       set_expected_byte(memory, address + byte_idx, bytes(byte_idx));
     end loop;
@@ -460,13 +484,18 @@ package body memory_pkg is
   procedure write_integer(memory : memory_t;
                           address : natural;
                           word : integer;
-                          bytes_per_word : natural range 1 to 4 := 4;
+                          bytes_per_word : natural range 1 to integer_code_length := 4;
                           endian : endianness_arg_t := default_endian) is
 
     constant bytes : integer_vector := serialize(word,
                                                  bytes_per_word,
                                                  evaluate_endian(memory, endian));
   begin
+    if not is_accepted(word, bytes_per_word) then
+      fail_does_not_fit(memory, address, word, bytes_per_word);
+      return;
+    end if;
+
     for byte_idx in 0 to bytes_per_word-1 loop
       write_byte(memory, address + byte_idx,
                  bytes(byte_idx));

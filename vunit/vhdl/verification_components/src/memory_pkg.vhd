@@ -10,6 +10,7 @@ library ieee;
 use ieee.numeric_std.all;
 use ieee.std_logic_1164.all;
 
+use work.codec_builder_pkg.integer_code_length;
 use work.integer_vector_ptr_pkg.all;
 use work.logger_pkg.all;
 use work.string_ptr_pkg.all;
@@ -69,11 +70,14 @@ package memory_pkg is
                             bytes_per_word : positive;
                             endian : endianness_arg_t := default_endian) return std_logic_vector;
 
-  -- Write integer
+  -- Write integer. The upper bytes of an integer that doesn't fit in the word are
+  -- dropped. With a 64-bit integer, words have up to 8 bytes, and an integer
+  -- beyond the 32-bit range that fits neither as signed nor as unsigned is a
+  -- failure. The same holds for set_expected_integer.
   procedure write_integer(memory : memory_t;
                           address : natural;
                           word : integer;
-                          bytes_per_word : natural range 1 to 4 := 4;
+                          bytes_per_word : natural range 1 to integer_code_length := 4;
                           endian : endianness_arg_t := default_endian);
 
   -----------------------------------------------------
@@ -106,7 +110,7 @@ package memory_pkg is
   procedure set_expected_integer(memory : memory_t;
                                  address : natural;
                                  expected : integer;
-                                 bytes_per_word : natural range 1 to 4 := 4;
+                                 bytes_per_word : natural range 1 to integer_code_length := 4;
                                  endian : endianness_arg_t := default_endian);
   impure function get_expected_byte(memory : memory_t;
                                     address : natural) return byte_t;
