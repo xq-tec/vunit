@@ -837,6 +837,31 @@ fn the_digest_comes_from_the_summary() {
     assert_eq!(entry.message, "Equality check failed - Got 1. Expected 2.");
 }
 
+/// A testbench of VHDL-2019 can set the format of the reports (`SetVhdlAssertFormat`), so that no
+/// line of the output looks like a report; the summary has the stop and the counts nevertheless.
+#[test]
+fn the_summary_makes_up_for_reports_in_a_custom_format() {
+    let temp = TempRoot::new();
+    let summary_path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
+    let output = temp.write(
+        "output.txt",
+        "Seed for lib.tb.test: 1\n\
+         1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2.\n\
+         ** FAILURE: Stop simulation on log level error at 1 ns\n",
+    );
+    let read = summary::read(&summary_path);
+    let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
+    assert_eq!(digest.end_time_fs, Some(1_000_000));
+    assert_eq!((digest.counts.error, digest.counts.failure), (1, 1));
+    let stop = digest.stop.expect("the stop");
+    assert_eq!(stop.message, "Stop simulation on log level error");
+    let entry = digest.log_entry.expect("the promoted log entry");
+    assert_eq!(entry.message, "Equality check failed - Got 1. Expected 2.");
+
+    let without_summary = read_digest_with(&output, ReportSeverity::Error, None).unwrap();
+    assert!(without_summary.stop.is_none());
+}
+
 #[test]
 fn the_log_entry_falls_back_to_the_output() {
     let temp = TempRoot::new();

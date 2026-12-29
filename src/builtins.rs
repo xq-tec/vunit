@@ -6,7 +6,7 @@
 //!
 //! The files are embedded at build time (see `build.rs`). [`select`] ports the selection
 //! logic of `builtins.py` for risim, which supports context declarations and package
-//! generics, but not VHDL-2019 call paths or a vendor coverage API.
+//! generics, and in VHDL-2019 call paths, but not a vendor coverage API.
 //! A project with SystemVerilog or Verilog files also gets VUnit's SystemVerilog package in
 //! `vunit_lib` (`add_verilog_builtins`), the test runner of its SystemVerilog testbenches; the
 //! include directory with its macros (`vunit_defines.svh`) is added to the libraries by
@@ -123,13 +123,12 @@ pub fn select(
         let path = format!("vhdl/data_types/src/api/external_{key}_pkg.vhd");
         add_files(&mut vunit_lib, standard, file(&path).into_iter());
     }
-    // risim has no call paths, so the VHDL-2008 location body is used for all standards.
-    vunit_lib.extend(file("vhdl/logging/src/location_pkg-body-2008m.vhd"));
-    vunit_lib.extend(
-        files_in("vhdl/logging/src")
-            .filter(|file| !file.file_name().starts_with("location_pkg-body"))
-            .filter(|file| standard.is_allowed_by_file_name(file.file_name())),
-    );
+    // The location body comes first: that of VHDL-2019 takes the location of a log or check from
+    // the call path, and that of the earlier standards leaves it empty.
+    let (location_body, logging): (Vec<_>, Vec<_>) = files_in("vhdl/logging/src")
+        .partition(|file| file.file_name().starts_with("location_pkg-body"));
+    add_files(&mut vunit_lib, standard, location_body.into_iter());
+    add_files(&mut vunit_lib, standard, logging.into_iter());
     add_files(&mut vunit_lib, standard, files_in("vhdl"));
     for dir in ["core", "string_ops", "check", "dictionary", "run", "path"] {
         add_files(
@@ -438,6 +437,31 @@ mod tests {
         );
         assert!(!vunit_files.iter().any(|path| path.starts_with("vhdl/com/")));
         assert!(vunit_files.contains(&"vhdl/logging/src/location_pkg-body-2008m.vhd"));
+    }
+
+    /// Only VHDL-2019 has call paths; the body has the same place among the files in each standard.
+    #[test]
+    fn location_body_by_standard() {
+        for (standard, expected) in [
+            (VhdlStandard::Vhdl1993, "location_pkg-body-2008m.vhd"),
+            (VhdlStandard::Vhdl2002, "location_pkg-body-2008m.vhd"),
+            (VhdlStandard::Vhdl2008, "location_pkg-body-2008m.vhd"),
+            (VhdlStandard::Vhdl2019, "location_pkg-body-2019p.vhd"),
+        ] {
+            let selection = select_default(standard);
+            let files = rel_paths(&selection.libraries[0]);
+            let logging: Vec<_> = files
+                .iter()
+                .filter_map(|path| path.strip_prefix("vhdl/logging/src/"))
+                .collect();
+            assert_eq!(logging[0], expected, "{standard}");
+            assert!(
+                !logging[1..]
+                    .iter()
+                    .any(|name| name.starts_with("location_pkg-body")),
+                "{standard}"
+            );
+        }
     }
 
     #[test]
