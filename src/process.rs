@@ -4,11 +4,11 @@
 
 //! Spawning and supervising the processes of the simulator and the analyzer.
 //!
-//! Every process runs in a process tree of its own, so that cancelling also ends its children:
+//! Every process runs in a process tree of its own, so that canceling also ends its children:
 //!
 //! - On Unix, the process gets its own process group.
-//!   Cancelling sends `SIGTERM` to the group, and `SIGKILL` after [`KILL_GRACE_PERIOD`].
-//! - On Windows, the process is assigned to a job object, and cancelling terminates the job.
+//!   Canceling sends `SIGTERM` to the group, and `SIGKILL` after [`KILL_GRACE_PERIOD`].
+//! - On Windows, the process is assigned to a job object, and canceling terminates the job.
 //!
 //! A process also shouldn't outlive a parent that crashes or is killed.
 //! On Linux, the process gets `SIGKILL` when the thread that spawned it ends.
@@ -54,7 +54,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-/// The time that a cancelled process has to exit after `SIGTERM` before it is killed.
+/// The time that a canceled process has to exit after `SIGTERM` before it is killed.
 pub const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// How a supervised process ended.
@@ -62,14 +62,14 @@ pub const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 pub enum Outcome {
     /// The process exited by itself.
     Exited(ExitStatus),
-    /// The process was cancelled and terminated.
+    /// The process was canceled and terminated.
     Cancelled,
 }
 
 /// How the supervision of a process that may hold at its end finished.
 #[derive(Debug)]
 pub enum HeldOutcome {
-    /// The process exited, or was cancelled, before it was held.
+    /// The process exited, or was canceled, before it was held.
     Ended(Outcome),
     /// The simulation ended, but the process holds and keeps running.
     ///

@@ -787,7 +787,7 @@ fn deleted_library_archive_forces_compile_of_dependents() {
     fs::remove_dir_all(fixture.layout.library_dir("lib")).unwrap();
     assert_eq!(fixture.plan(&[user], &state).compile_count(), 2);
 
-    // The same happens if the directory exists without the archive, as after a cancelled first
+    // The same happens if the directory exists without the archive, as after a canceled first
     // compile.
     fs::create_dir_all(fixture.layout.library_dir("lib")).unwrap();
     assert_eq!(fixture.plan(&[user], &state).compile_count(), 2);

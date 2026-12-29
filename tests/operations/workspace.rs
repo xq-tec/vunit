@@ -4,7 +4,7 @@
 
 //! Integration tests of workspaces, which use the fake simulator.
 //!
-//! They cover the opening of workspaces, the merging and cancelling of requests, testcase locks,
+//! They cover the opening of workspaces, the merging and canceling of requests, testcase locks,
 //! watching, the lock of the output directory, and the recovery from a crash.
 
 use std::fs;
@@ -800,14 +800,14 @@ async fn workspace_cancels_one_request() {
         .until(|event| matches!(event, WorkspaceEventKind::FileCompiling { .. }))
         .await;
 
-    // Cancelling a request of the queued operation ends only that request.
+    // Canceling a request of the queued operation ends only that request.
     session.handle.cancel(RequestTag("c".to_owned()));
     assert_eq!(
         summary(&session.operation("c").await),
         ["compile_finished c false Some([\"*\", \"lib.tb_tests.slow\"])"]
     );
 
-    // Cancelling the only request of the running compile cancels it, and the queued operation
+    // Canceling the only request of the running compile cancels it, and the queued operation
     // starts.
     // `FileCompiling` is sent before the process reads the file.
     // The test therefore waits until the process hangs: if it replaced the file earlier, this
@@ -833,7 +833,7 @@ async fn workspace_cancels_one_request() {
         "{started:#?}"
     );
 
-    // Another request shares the simulation, so only the cancelled request ends.
+    // Another request shares the simulation, so only the canceled request ends.
     session.handle.cancel(RequestTag("e".to_owned()));
     let detached = session.operation("e").await;
     assert!(
@@ -847,7 +847,7 @@ async fn workspace_cancels_one_request() {
         "{detached:#?}"
     );
 
-    // Cancelling the last request cancels the simulation.
+    // Canceling the last request cancels the simulation.
     session.handle.cancel(RequestTag("b".to_owned()));
     let cancelled = session.operation("b").await;
     for event in &cancelled {
@@ -869,7 +869,7 @@ async fn workspace_cancels_one_request() {
         "{finished}"
     );
 
-    // Cancelling a request with an unknown tag, such as one of another client, changes nothing.
+    // Canceling a request with an unknown tag, such as one of another client, changes nothing.
     fixture.write(crate::fake_risim::SIM_DIRECTIVES, "");
     fixture.sim_directive("lib.tb_tests.slow", "sleep 300");
     session
@@ -1251,7 +1251,7 @@ fn entries(path: &Utf8Path) -> Vec<String> {
         .collect()
 }
 
-/// A compile is cancelled if `risim-out/` is replaced while it runs, and writes nothing into the
+/// A compile is canceled if `risim-out/` is replaced while it runs, and writes nothing into the
 /// new directory.
 ///
 /// The next request opens the new directory and compiles everything.
@@ -1274,7 +1274,7 @@ async fn workspace_cancels_a_compile_when_the_output_directory_goes() {
     replace_output(&fixture).await;
     let cancelled = session.operation("a").await;
     assert_eq!(summary(&cancelled), ["compile_finished a false None"]);
-    // The cancelled compile saved neither its state nor the parse cache.
+    // The canceled compile saved neither its state nor the parse cache.
     wait_past_the_quiet_period().await;
     assert_eq!(entries(fixture.layout.root()), Vec::<String>::new());
 
@@ -1336,7 +1336,7 @@ async fn workspace_runs_queued_requests_after_the_output_directory_goes() {
     session.handle.close().await;
 }
 
-/// Simulations are cancelled if `risim-out/` is replaced while they run, and don't save their
+/// Simulations are canceled if `risim-out/` is replaced while they run, and don't save their
 /// results.
 async fn workspace_cancels_simulations_when_the_output_directory_goes() {
     let mut fixture = Workspace::new().await;
@@ -1610,7 +1610,7 @@ async fn workspace_without_handles_finishes_and_closes() {
     handle.simulate(requests(&["lib.tb_tests.slow"]), tag("a"), None, None);
     drop(handle);
 
-    // The simulation isn't cancelled, and the workspace closes when it is done.
+    // The simulation isn't canceled, and the workspace closes when it is done.
     let mut remaining = Vec::new();
     while let Some(event) = tokio::time::timeout(TIMEOUT, events.recv())
         .await

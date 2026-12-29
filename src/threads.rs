@@ -260,7 +260,7 @@ impl ThreadBudget {
 
 /// Counts an acquisition as a waiter of a [`ThreadBudget`] until it is dropped.
 ///
-/// Because it is a guard, a cancelled acquisition stops counting too.
+/// Because it is a guard, a canceled acquisition stops counting too.
 struct Waiter<'a>(&'a watch::Sender<u32>);
 
 impl<'a> Waiter<'a> {
@@ -483,7 +483,7 @@ pub trait LeaseProvider: Send + Sync + fmt::Debug {
     /// Grants the lease for the simulation of `test`, which has `threads` threads of the budget.
     ///
     /// The provider can let the test wait, and reports the reason through `events`.
-    /// If the test is cancelled during this time, the future is dropped.
+    /// If the test is canceled during this time, the future is dropped.
     /// If the provider returns an error, the test fails, and its output contains the message.
     ///
     /// The guard of the lease can keep a clone of `events` to report states while the simulator
@@ -522,7 +522,7 @@ pub trait LeaseProvider: Send + Sync + fmt::Debug {
     /// A test calls this method before it prepares its output directory, because the held runner
     /// still writes to this directory.
     /// The test already holds its testcase lock at this point.
-    /// If the test is cancelled, the future is dropped.
+    /// If the test is canceled, the future is dropped.
     ///
     /// The default implementation returns immediately.
     #[expect(unused_variables, reason = "the default holds no simulators")]
@@ -814,7 +814,7 @@ mod tests {
         wait_for_waiters(&mut cap_waiters, 0).await;
         drop((process, capped));
 
-        // A cancelled acquisition stops counting.
+        // A canceled acquisition stops counting.
         let cancelled = tokio::spawn({
             let budget = budget.clone();
             async move {
