@@ -15,6 +15,7 @@ use crate::spec::ConfigurationSpec;
 use crate::spec::IeeeAsserts;
 use crate::spec::TestConfigSpec;
 use crate::store::CoverResult;
+use crate::store::SkippedCount;
 use crate::test_support::TempRoot;
 use crate::test_support::add_sv;
 use crate::test_support::add_vhdl;
@@ -696,6 +697,10 @@ const SUMMARY_EXAMPLE: &str = r#"{
     "assertions": 5, "failures": 1, "assumption_failures": 0, "restriction_failures": 0,
     "covers": [{"path": ":tb_fail:c_burst", "hits": 4}, {"path": "tb_fail.dut.c1", "hits": 0}],
     "unexercised": ["tb_fail.dut.a1"]
+  },
+  "skipped": {
+    "constructs": [{"kind": "checker", "count": 2}, {"kind": "covergroup", "count": 1}],
+    "text": "2 checkers, 1 covergroup; they checked nothing"
   }
 }"#;
 
@@ -741,6 +746,22 @@ fn the_summary_example_is_read() {
             unexercised: vec!["tb_fail.dut.a1".to_owned()],
         })
     );
+    assert_eq!(
+        read.skipped,
+        Some(SkippedResults {
+            constructs: vec![
+                SkippedCount {
+                    kind: "checker".to_owned(),
+                    count: 2,
+                },
+                SkippedCount {
+                    kind: "covergroup".to_owned(),
+                    count: 1,
+                },
+            ],
+            text: "2 checkers, 1 covergroup; they checked nothing".to_owned(),
+        })
+    );
 }
 
 #[test]
@@ -776,8 +797,8 @@ fn every_end_kind_is_read() {
         });
         let path = temp.write("run_summary.json", text.to_string());
         assert_eq!(
-            summary::read(&path).map(|read| (read.end, read.assertions)),
-            Some((expected, None)),
+            summary::read(&path).map(|read| (read.end, read.assertions, read.skipped)),
+            Some((expected, None, None)),
             "{text}"
         );
     }

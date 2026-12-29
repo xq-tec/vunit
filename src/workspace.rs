@@ -82,6 +82,7 @@ use crate::store::LockError;
 use crate::store::OutputLayout;
 use crate::store::OutputLock;
 use crate::store::ResultStore;
+use crate::store::SkippedResults;
 use crate::store::TestCounts;
 use crate::store::TestOutcome;
 use crate::store::TestResult;
@@ -285,6 +286,8 @@ pub enum WorkspaceEventKind {
         wave_path: Option<Utf8PathBuf>,
         /// The assertion counts of a passed or failed run of a design with assertions.
         assertions: Option<Box<AssertionResults>>,
+        /// The counts of the constructs that a passed or failed run skipped.
+        skipped: Option<Box<SkippedResults>>,
     },
     /// All testcases of a simulate operation are done.
     SimulationFinished {

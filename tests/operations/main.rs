@@ -124,8 +124,8 @@ fn main() -> ExitCode {
             a_run_with_wave_records_its_wave_file,
         ),
         trial(
-            "a_run_records_its_assertion_counts",
-            a_run_records_its_assertion_counts,
+            "a_run_records_its_assertion_counts_and_skipped_constructs",
+            a_run_records_its_assertion_counts_and_skipped_constructs,
         ),
         trial(
             "non_zero_exit_code_fails_a_passed_test",
@@ -1949,9 +1949,9 @@ async fn a_run_with_wave_records_its_wave_file() {
     assert_eq!(results.snapshot()[passing].wave_path, None);
 }
 
-/// The assertion counts of a run summary go into the result and the event of a passed or failed
-/// test; a run without them, or without a summary, has none.
-async fn a_run_records_its_assertion_counts() {
+/// The assertion counts and the skipped constructs of a run summary go into the result and the
+/// event of a passed or failed test; a run without them, or without a summary, has none.
+async fn a_run_records_its_assertion_counts_and_skipped_constructs() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
     let failing = "lib.tb_tests.fail, really";
@@ -1962,6 +1962,10 @@ async fn a_run_records_its_assertion_counts() {
         "covers": [{"path": ":tb_tests:c_burst", "hits": 4}, {"path": ":tb_tests:c_wrap", "hits": 0}],
         "unexercised": ["tb_tests.dut.a1"],
     });
+    let expected_skipped = json!({
+        "constructs": [{"kind": "covergroup", "count": 2}],
+        "text": "2 covergroups; they checked nothing",
+    });
     let summary = |status: i32, counts: Option<&Value>| {
         let mut summary = json!({
             "version": 2,
@@ -1971,6 +1975,7 @@ async fn a_run_records_its_assertion_counts() {
         });
         if let Some(counts) = counts {
             summary["assertions"] = counts.clone();
+            summary["skipped"] = expected_skipped.clone();
         }
         format!("summary {summary}")
     };
@@ -1993,21 +1998,26 @@ async fn a_run_records_its_assertion_counts() {
             (passing, TestOutcome::Passed),
         ]
     );
-    let assertions_of = |testcase: &str| {
+    let counts_of = |testcase: &str| {
         run.events
             .iter()
             .find_map(|event| match event {
                 SimulationEvent::TestFinished {
                     name,
-                    assertions: counts,
+                    assertions,
+                    skipped,
                     ..
-                } if name == testcase => Some(counts.as_deref().cloned()),
+                } if name == testcase => {
+                    Some((assertions.as_deref().cloned(), skipped.as_deref().cloned()))
+                },
                 _ => None,
             })
             .expect("the testcase finished")
     };
     for testcase in [passing, failing] {
-        let counts = assertions_of(testcase).expect("assertion counts");
+        let (counts, skipped) = counts_of(testcase);
+        let counts = counts.expect("assertion counts");
+        let skipped = skipped.expect("skipped constructs");
         assert_eq!(
             serde_json::to_value(&counts).expect("JSON"),
             expected,
@@ -2021,9 +2031,19 @@ async fn a_run_records_its_assertion_counts() {
             TestResults::load(&workspace.layout).results[testcase].assertions,
             Some(counts)
         );
+        assert_eq!(
+            serde_json::to_value(&skipped).expect("JSON"),
+            expected_skipped,
+            "{testcase}"
+        );
+        assert_eq!(
+            results.snapshot()[testcase].skipped.as_ref(),
+            Some(&skipped)
+        );
     }
-    assert_eq!(assertions_of(without), None);
+    assert_eq!(counts_of(without), (None, None));
     assert_eq!(results.snapshot()[without].assertions, None);
+    assert_eq!(results.snapshot()[without].skipped, None);
 }
 
 async fn non_zero_exit_code_fails_a_passed_test() {

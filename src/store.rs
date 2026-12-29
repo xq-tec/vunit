@@ -925,6 +925,12 @@ pub struct TestResult {
     /// Like [`seed`](Self::seed), it always belongs to the result's run.
     #[serde(default, alias = "psl", skip_serializing_if = "Option::is_none")]
     pub assertions: Option<AssertionResults>,
+    /// The counts of the SystemVerilog constructs that a passed or failed run skipped, from its
+    /// run summary; `None` otherwise, for a run that skipped none, or without a summary.
+    ///
+    /// Like [`seed`](Self::seed), it always belongs to the result's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<SkippedResults>,
 }
 
 /// The counts of the PSL directives and the concurrent SystemVerilog assertions of a run, from its
@@ -958,6 +964,25 @@ pub struct CoverResult {
     /// The number of ticks at which a match of the sequence of a PSL cover ended, of nonvacuous
     /// successes of a `cover property`, or of matches of a `cover sequence`.
     pub hits: u64,
+}
+
+/// The counts of the SystemVerilog constructs that riSim skipped in a run without simulating them,
+/// from its run summary (risim-runner's README § 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedResults {
+    /// The kinds that the design has, with their counts.
+    pub constructs: Vec<SkippedCount>,
+    /// The counts as text, such as `2 checkers, 1 covergroup; they checked nothing`.
+    pub text: String,
+}
+
+/// The count of a kind of skipped construct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedCount {
+    /// The kind, such as `checker`; later simulators may know others.
+    pub kind: String,
+    /// The number of its constructs in the source, however many instances have them.
+    pub count: u64,
 }
 
 /// The last result of every testcase (`results.json`).
@@ -1202,6 +1227,7 @@ mod tests {
             digest: None,
             wave_path: None,
             assertions: None,
+            skipped: None,
         }
     }
 
@@ -1283,6 +1309,7 @@ mod tests {
         assert_eq!(results["lib.tb.a"].digest, None);
         assert_eq!(results["lib.tb.a"].wave_path, None);
         assert_eq!(results["lib.tb.a"].assertions, None);
+        assert_eq!(results["lib.tb.a"].skipped, None);
     }
 
     /// A passed result keeps its assertion counts in `results.json`, with the covers that no match
@@ -1370,6 +1397,38 @@ mod tests {
             saved.contains(r#""assertions":{"assertions":3,"#),
             "{saved}"
         );
+    }
+
+    /// A result keeps the counts of its skipped constructs in `results.json`; a later one without
+    /// them doesn't inherit them.
+    #[test]
+    fn results_keep_their_skipped_constructs() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let skipped = SkippedResults {
+            constructs: vec![SkippedCount {
+                kind: "covergroup".to_owned(),
+                count: 1,
+            }],
+            text: "1 covergroup; it checked nothing".to_owned(),
+        };
+        let skipping = TestResult {
+            skipped: Some(skipped.clone()),
+            ..result(TestOutcome::Passed)
+        };
+        store.record("lib.tb.a", skipping).unwrap();
+        assert_eq!(
+            ResultStore::load(&layout).snapshot()["lib.tb.a"].skipped,
+            Some(skipped)
+        );
+        store
+            .record("lib.tb.a", result(TestOutcome::Passed))
+            .unwrap();
+        assert_eq!(store.snapshot()["lib.tb.a"].skipped, None);
+        let saved = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(!saved.contains("skipped"), "{saved}");
     }
 
     /// A result keeps its wave file in `results.json`; a later one without a file doesn't
@@ -1574,6 +1633,7 @@ mod tests {
             digest: None,
             wave_path: None,
             assertions: None,
+            skipped: None,
         };
 
         // `risim-out/` is missing: nothing creates it.

@@ -112,6 +112,7 @@ use crate::spec::SimOptions;
 use crate::store::AssertionResults;
 use crate::store::OutputLayout;
 use crate::store::ResultStore;
+use crate::store::SkippedResults;
 use crate::store::TestCounts;
 use crate::store::TestOutcome;
 use crate::store::TestOutputPaths;
@@ -721,6 +722,9 @@ pub enum SimulationEvent {
         /// The assertion counts of a passed or failed run of a design with assertions, from its run
         /// summary.
         assertions: Option<Box<AssertionResults>>,
+        /// The counts of the constructs that a passed or failed run skipped, from its run
+        /// summary.
+        skipped: Option<Box<SkippedResults>>,
     },
     /// A problem with a simulation: a spawn failure, an unreadable results file, or a pattern
     /// that matches nothing or can't run in GUI mode.
@@ -928,6 +932,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
                         digest: None,
                         wave_path: None,
                         assertions: None,
+                        skipped: None,
                     });
                 }
             },
@@ -1088,6 +1093,7 @@ fn cancelled_before_start(
         digest: None,
         wave_path: None,
         assertions: None,
+        skipped: None,
     });
     (TestOutcome::Cancelled, Vec::new())
 }
@@ -1110,8 +1116,9 @@ const fn stop_level(level: AssertLevel) -> ReportSeverity {
 /// was spawned, also if it is cancelled afterwards; a run that failed before has none.
 /// A failed test's result and event carry the digest of its `output.txt`, which also holds the
 /// message of a failure without an outcome.
-/// A passed or failed run's result and event carry its wave file, if it wrote one, and the counts
-/// of the assertions of its run summary, if its design has any.
+/// A passed or failed run's result and event carry its wave file, if it wrote one, and from its
+/// run summary the counts of its assertions, if its design has any, and those of its skipped
+/// constructs, if it has any.
 /// A run that asked for the last result's seed, which had none, adds a note to its diagnostics.
 async fn run_test(
     test: &PlannedTest,
@@ -1175,6 +1182,7 @@ async fn run_test(
         digest: None,
         wave_path: None,
         assertions: None,
+        skipped: None,
     };
     let (
         recorded,
@@ -1182,6 +1190,7 @@ async fn run_test(
             digest,
             wave_path,
             assertions,
+            skipped,
         },
     ) = record_result(test, context, result, ran).await;
     if let Err(error) = recorded {
@@ -1204,13 +1213,14 @@ async fn run_test(
         digest,
         wave_path,
         assertions,
+        skipped,
     });
     (outcome, diagnostics, handover)
 }
 
-/// Completes `result` of a run of `test` with the digest of a failed run, and the wave file and
-/// the assertion counts of a run that `ran` to a passed or failed outcome, records it, and returns
-/// how recording went, the digest, the wave file, and the assertion counts.
+/// Completes `result` of a run of `test` with the digest of a failed run, and the wave file, the
+/// assertion counts, and the counts of the skipped constructs of a run that `ran` to a passed or
+/// failed outcome, records it, and returns how recording went and what it added.
 async fn record_result(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1243,11 +1253,14 @@ async fn record_result(
                 .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
                 .ok()
         });
-        result.assertions = summary.and_then(|summary| summary.assertions);
+        (result.assertions, result.skipped) = summary.map_or((None, None), |summary| {
+            (summary.assertions, summary.skipped)
+        });
         let extras = Recorded {
             digest: result.digest.clone(),
             wave_path: result.wave_path.clone(),
             assertions: result.assertions.clone().map(Box::new),
+            skipped: result.skipped.clone().map(Box::new),
         };
         (results.record(&name, result), extras)
     })
@@ -1267,6 +1280,8 @@ struct Recorded {
     wave_path: Option<Utf8PathBuf>,
     /// The assertion counts of a passed or failed run.
     assertions: Option<Box<AssertionResults>>,
+    /// The counts of the constructs that a passed or failed run skipped.
+    skipped: Option<Box<SkippedResults>>,
 }
 
 /// Prepares the output directory, runs the simulator with the run options of `lease`, and reads

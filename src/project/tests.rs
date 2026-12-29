@@ -1775,6 +1775,81 @@ fn an_instance_of_an_entity_of_one_other_library_adds_it() {
     assert_eq!(test.sv_dependencies("vhdl"), [] as [&str; 0]);
 }
 
+/// A VHDL configuration is found like an entity, and brings its entity and the architectures.
+#[test]
+fn an_instance_of_a_configuration_of_one_other_library_adds_it() {
+    let mut test = TestProject::new();
+    test.add_library("vhdl");
+    test.add_library("rtl");
+    let entity = test.add("vhdl", "leaf.vhd", "entity Leaf is end;");
+    let architecture = test.add("vhdl", "leaf_a.vhd", "architecture a of leaf is begin end;");
+    let configuration = test.add(
+        "vhdl",
+        "leaf_cfg.vhd",
+        "configuration Leaf_Cfg of leaf is for a end for; end;",
+    );
+    let local = test.add(
+        "rtl",
+        "own.vhd",
+        "entity own is end;\narchitecture a of own is begin end;\nconfiguration own_cfg of own is \
+         for a end for; end;",
+    );
+    let top = test.add_sv(
+        "rtl",
+        "top.sv",
+        "module top;\n  LEAF_CFG u_leaf();\n  own_cfg u_own();\nendmodule\n",
+    );
+    test.project.finish();
+    assert_eq!(test.sv_dependencies("rtl"), ["vhdl"]);
+    assert!(test.depends_on(top, configuration, true));
+    assert!(!test.depends_on(top, configuration, false));
+    assert!(test.depends_on(configuration, entity, true));
+    assert!(test.depends_on(configuration, architecture, true));
+    assert!(test.depends_on(top, local, true));
+}
+
+/// A configuration makes no definition or entity of its name in another library ambiguous,
+/// wherever it is declared, but two configurations of a name are ambiguous.
+#[test]
+fn a_configuration_yields_to_a_definition_or_an_entity_of_its_name() {
+    let mut test = TestProject::new();
+    for library in ["cfgs", "more_cfgs", "ents", "ip", "own_ip", "rtl"] {
+        test.add_library(library);
+    }
+    let unused = test.add(
+        "cfgs",
+        "cfgs.vhd",
+        "configuration leaf of e is for a end for; end;\n\
+         configuration sub of e is for a end for; end;\n\
+         configuration twice of e is for a end for; end;",
+    );
+    test.add(
+        "more_cfgs",
+        "more.vhd",
+        "configuration twice of e is for a end for; end;",
+    );
+    test.add(
+        "rtl",
+        "own.vhd",
+        "configuration core of e is for a end for; end;",
+    );
+    let entity = test.add("ents", "sub.vhd", "entity Sub is end;");
+    let module = test.add_sv("ip", "leaf.sv", "module leaf;\nendmodule\n");
+    let core = test.add_sv("own_ip", "core.sv", "module core;\nendmodule\n");
+    let top = test.add_sv(
+        "rtl",
+        "top.sv",
+        "module top;\n  leaf u_leaf();\n  sub u_sub();\n  twice u_twice();\n  core \
+         u_core();\nendmodule\n",
+    );
+    test.project.finish();
+    assert_eq!(test.sv_dependencies("rtl"), ["ip", "ents", "own_ip"]);
+    for bound in [module, entity, core] {
+        assert!(test.depends_on(top, bound, true));
+    }
+    assert!(!test.depends_on(top, unused, true));
+}
+
 #[test]
 fn an_instance_of_a_name_of_two_other_libraries_adds_neither() {
     let mut test = TestProject::new();

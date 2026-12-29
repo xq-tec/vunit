@@ -292,7 +292,8 @@ const WAVE_SIGNALS: &str = "wave-signals";
 const WAVE_PATH: &str = "wave-path";
 
 /// The run option of what riSim does with the SystemVerilog verification constructs that it
-/// skips, `"warn"` or `"error"`.
+/// skips, `"warn"`, `"error"`, or `"strict"`, which also rejects specify blocks,
+/// `$sdf_annotate`, and dump tasks.
 const SKIPPED_CONSTRUCTS: &str = "skipped-constructs";
 
 /// The run option of whether the end of all SystemVerilog programs ends a simulation, `"always"`
@@ -794,15 +795,15 @@ impl Parser<'_> {
                     key_span,
                 ),
                 SKIPPED_CONSTRUCTS => {
-                    let modes = ["warn", "error"];
+                    let modes = &["warn", "error", "strict"];
                     self.mode_option(key, entry, modes, value_span, run_options);
                 },
                 PROGRAM_FINISH => {
-                    let modes = ["always", "sv-tops"];
+                    let modes = &["always", "sv-tops"];
                     self.mode_option(key, entry, modes, value_span, run_options);
                 },
                 SV_ASSERTIONS => {
-                    let modes = ["on", "off"];
+                    let modes = &["on", "off"];
                     self.mode_option(key, entry, modes, value_span, run_options);
                 },
                 SV_EVALUATION_LIMITS => {
@@ -1024,13 +1025,13 @@ impl Parser<'_> {
     }
 
     /// Adds the key `key` of `[options]` with the value `entry` at `span` to `run_options` as the
-    /// run option of the same name, if it is one of the two modes `modes` and the check accepts
+    /// run option of the same name, if it is one of `modes`, two or more, and the check accepts
     /// it.
     fn mode_option(
         &mut self,
         key: String,
         entry: toml::Value,
-        modes: [&str; 2],
+        modes: &[&str],
         span: Option<ops::Range<usize>>,
         run_options: &mut RunOptions,
     ) {
@@ -1040,8 +1041,13 @@ impl Parser<'_> {
                 self.run_option(key, mode.into(), &what, span, run_options);
             },
             other => {
-                let [first, second] = modes;
-                let message = format!("{what} is \"{first}\" or \"{second}\", not {other}");
+                let quoted: Vec<String> = modes.iter().map(|mode| format!("\"{mode}\"")).collect();
+                let choice = match quoted.as_slice() {
+                    [first, second] => format!("{first} or {second}"),
+                    [others @ .., last] => format!("{}, or {last}", others.join(", ")),
+                    [] => String::new(),
+                };
+                let message = format!("{what} is {choice}, not {other}");
                 self.diagnostic(Severity::Error, message, span);
             },
         }
@@ -3781,15 +3787,17 @@ options = { psl-comments = true }
     /// error at the value, and is left out.
     #[test]
     fn options_table_takes_skipped_constructs() {
-        let config = parse_str("[options]\nskipped-constructs = \"error\"\n");
-        assert_eq!(messages(&config), []);
-        assert_eq!(
-            config.spec.unwrap().sim_options.run_options,
-            Some(RunOptions::from_iter([(
-                "skipped-constructs".to_owned(),
-                "error".into()
-            )]))
-        );
+        for mode in ["error", "strict"] {
+            let config = parse_str(&format!("[options]\nskipped-constructs = \"{mode}\"\n"));
+            assert_eq!(messages(&config), []);
+            assert_eq!(
+                config.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::from_iter([(
+                    "skipped-constructs".to_owned(),
+                    mode.into()
+                )]))
+            );
+        }
         let warn = parse_str("options = { skipped-constructs = \"warn\" }\n");
         assert_eq!(messages(&warn), []);
         assert_eq!(
@@ -3806,7 +3814,8 @@ options = { psl-comments = true }
                 [(
                     Severity::Error,
                     format!(
-                        "'skipped-constructs' in [options] is \"warn\" or \"error\", not {shown}"
+                        "'skipped-constructs' in [options] is \"warn\", \"error\", or \
+                         \"strict\", not {shown}"
                     )
                     .as_str(),
                     Some(Position::new(2, 22))
