@@ -921,36 +921,44 @@ pub struct TestResult {
     /// Like [`seed`](Self::seed), it always belongs to the result's run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wave_path: Option<Utf8PathBuf>,
-    /// The counts of the PSL directives of a passed or failed run, from its run summary; `None`
-    /// otherwise, for a design without directives, or without a summary.
+    /// The counts of the assertions of a passed or failed run, from its run summary; `None`
+    /// otherwise, for a design without assertions, or without a summary.
     ///
     /// Like [`seed`](Self::seed), it always belongs to the result's run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub psl: Option<PslResults>,
+    #[serde(default, alias = "psl", skip_serializing_if = "Option::is_none")]
+    pub assertions: Option<AssertionResults>,
 }
 
-/// The counts of the PSL directives of a run, from its run summary (risim-runner's README § 5).
+/// The counts of the PSL directives and the concurrent SystemVerilog assertions of a run, from its
+/// run summary (risim-runner's README § 5).
+///
+/// The aliases read the results that builds stored when they counted PSL directives only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PslResults {
-    /// The number of directive instances.
-    pub directives: u64,
-    /// The failed attempts of `assert` directives.
+pub struct AssertionResults {
+    /// The number of instances of directives and concurrent assertions.
+    #[serde(alias = "directives")]
+    pub assertions: u64,
+    /// The failed attempts of `assert`.
     pub failures: u64,
-    /// The failed attempts of `assume` directives.
+    /// The failed attempts of `assume`.
     pub assumption_failures: u64,
-    /// The failures of `restrict` directives.
+    /// The failures of the `restrict` directives of PSL.
     pub restriction_failures: u64,
-    /// Every cover directive, also those with no hits.
+    /// Every cover, also those with no hits.
     #[serde(default)]
     pub covers: Vec<CoverResult>,
+    /// The paths of the `assert` and `assume` that never passed or failed nonvacuously.
+    #[serde(default)]
+    pub unexercised: Vec<String>,
 }
 
-/// The hits of a cover directive.
+/// The hits of a cover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverResult {
-    /// The instance path of the directive, such as `:tb:dut:c_burst`.
+    /// Its instance path, such as `:tb:dut:c_burst` or `top.u.c1`.
     pub path: String,
-    /// The number of ticks at which a match of its sequence ended.
+    /// The number of ticks at which a match of the sequence of a PSL cover ended, of nonvacuous
+    /// successes of a `cover property`, or of matches of a `cover sequence`.
     pub hits: u64,
 }
 
@@ -1195,7 +1203,7 @@ mod tests {
             seed: None,
             digest: None,
             wave_path: None,
-            psl: None,
+            assertions: None,
         }
     }
 
@@ -1276,19 +1284,19 @@ mod tests {
         assert_eq!(results["lib.tb.a"].seed, None);
         assert_eq!(results["lib.tb.a"].digest, None);
         assert_eq!(results["lib.tb.a"].wave_path, None);
-        assert_eq!(results["lib.tb.a"].psl, None);
+        assert_eq!(results["lib.tb.a"].assertions, None);
     }
 
-    /// A passed result keeps its PSL counts in `results.json`, with the covers that no match
+    /// A passed result keeps its assertion counts in `results.json`, with the covers that no match
     /// hit; a later one without them doesn't inherit them.
     #[test]
-    fn results_keep_their_psl_counts() {
+    fn results_keep_their_assertion_counts() {
         let temp = TempRoot::new();
         let layout = OutputLayout::new(&temp.root);
         fs::create_dir_all(layout.root()).unwrap();
         let store = ResultStore::load(&layout);
-        let psl = PslResults {
-            directives: 3,
+        let assertions = AssertionResults {
+            assertions: 3,
             failures: 0,
             assumption_failures: 0,
             restriction_failures: 0,
@@ -1302,9 +1310,10 @@ mod tests {
                     hits: 0,
                 },
             ],
+            unexercised: vec!["tb.dut.a1".to_owned()],
         };
         let covered = TestResult {
-            psl: Some(psl.clone()),
+            assertions: Some(assertions.clone()),
             ..result(TestOutcome::Passed)
         };
         store.record("lib.tb.a", covered).unwrap();
@@ -1316,15 +1325,53 @@ mod tests {
             "{text}"
         );
         assert_eq!(
-            ResultStore::load(&layout).snapshot()["lib.tb.a"].psl,
-            Some(psl)
+            ResultStore::load(&layout).snapshot()["lib.tb.a"].assertions,
+            Some(assertions)
         );
         store
             .record("lib.tb.a", result(TestOutcome::Failed))
             .unwrap();
-        assert_eq!(store.snapshot()["lib.tb.a"].psl, None);
+        assert_eq!(store.snapshot()["lib.tb.a"].assertions, None);
+        let saved = fs::read_to_string(layout.results_file()).unwrap();
+        assert!(!saved.contains("assertions"), "{saved}");
+    }
+
+    /// A result that was stored with the counts of PSL directives as `psl` still has them, and one
+    /// that is stored again has them as `assertions`.
+    #[test]
+    fn results_with_psl_counts_still_load() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let old = r#"{"version":1,"results":{"lib.tb.a":{
+            "outcome":"passed","started_at":1,"finished_at":2,"output_path":"/out.txt",
+            "psl":{"directives":3,"failures":1,"assumption_failures":0,"restriction_failures":0,
+                   "covers":[{"path":":tb:c_burst","hits":4}]}}}}"#;
+        fs::write(layout.results_file(), old).unwrap();
+        let store = ResultStore::load(&layout);
+        assert_eq!(
+            store.snapshot()["lib.tb.a"].assertions,
+            Some(AssertionResults {
+                assertions: 3,
+                failures: 1,
+                assumption_failures: 0,
+                restriction_failures: 0,
+                covers: vec![CoverResult {
+                    path: ":tb:c_burst".to_owned(),
+                    hits: 4,
+                }],
+                unexercised: Vec::new(),
+            })
+        );
+        store
+            .record("lib.tb.b", result(TestOutcome::Passed))
+            .unwrap();
         let saved = fs::read_to_string(layout.results_file()).unwrap();
         assert!(!saved.contains("psl"), "{saved}");
+        assert!(
+            saved.contains(r#""assertions":{"assertions":3,"#),
+            "{saved}"
+        );
     }
 
     /// A result keeps its wave file in `results.json`; a later one without a file doesn't
@@ -1528,7 +1575,7 @@ mod tests {
             seed: None,
             digest: None,
             wave_path: None,
-            psl: None,
+            assertions: None,
         };
 
         // `risim-out/` is missing: nothing creates it.

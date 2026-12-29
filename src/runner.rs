@@ -111,8 +111,8 @@ use crate::simulator::wave_file;
 use crate::spec::AssertLevel;
 use crate::spec::IeeeAsserts;
 use crate::spec::SimOptions;
+use crate::store::AssertionResults;
 use crate::store::OutputLayout;
-use crate::store::PslResults;
 use crate::store::ResultStore;
 use crate::store::TestCounts;
 use crate::store::TestOutcome;
@@ -720,9 +720,9 @@ pub enum SimulationEvent {
         digest: Option<TestDigest>,
         /// The wave file of a passed or failed run that wrote one ([`PlannedTest::wave_file`]).
         wave_path: Option<Utf8PathBuf>,
-        /// The PSL counts of a passed or failed run of a design with directives, from its run
+        /// The assertion counts of a passed or failed run of a design with assertions, from its run
         /// summary.
-        psl: Option<Box<PslResults>>,
+        assertions: Option<Box<AssertionResults>>,
     },
     /// A problem with a simulation: a spawn failure, an unreadable results file, or a pattern
     /// that matches nothing or can't run in GUI mode.
@@ -929,7 +929,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
                         seed: None,
                         digest: None,
                         wave_path: None,
-                        psl: None,
+                        assertions: None,
                     });
                 }
             },
@@ -1089,7 +1089,7 @@ fn cancelled_before_start(
         seed: None,
         digest: None,
         wave_path: None,
-        psl: None,
+        assertions: None,
     });
     (TestOutcome::Cancelled, Vec::new())
 }
@@ -1112,8 +1112,8 @@ const fn stop_level(level: AssertLevel) -> ReportSeverity {
 /// was spawned, also if it is cancelled afterwards; a run that failed before has none.
 /// A failed test's result and event carry the digest of its `output.txt`, which also holds the
 /// message of a failure without an outcome.
-/// A passed or failed run's result and event carry its wave file, if it wrote one, and the PSL
-/// counts of its run summary, if its design has directives.
+/// A passed or failed run's result and event carry its wave file, if it wrote one, and the counts
+/// of the assertions of its run summary, if its design has any.
 /// A run that asked for the last result's seed, which had none, adds a note to its diagnostics.
 async fn run_test(
     test: &PlannedTest,
@@ -1176,14 +1176,14 @@ async fn run_test(
         seed: seed.clone(),
         digest: None,
         wave_path: None,
-        psl: None,
+        assertions: None,
     };
     let (
         recorded,
         Recorded {
             digest,
             wave_path,
-            psl,
+            assertions,
         },
     ) = record_result(test, context, result, ran).await;
     if let Err(error) = recorded {
@@ -1205,14 +1205,14 @@ async fn run_test(
         seed,
         digest,
         wave_path,
-        psl,
+        assertions,
     });
     (outcome, diagnostics, handover)
 }
 
 /// Completes `result` of a run of `test` with the digest of a failed run, and the wave file and
-/// the PSL counts of a run that `ran` to a passed or failed outcome, records it, and returns how
-/// recording went, the digest, the wave file, and the PSL counts.
+/// the assertion counts of a run that `ran` to a passed or failed outcome, records it, and returns
+/// how recording went, the digest, the wave file, and the assertion counts.
 async fn record_result(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1245,11 +1245,11 @@ async fn record_result(
                 .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
                 .ok()
         });
-        result.psl = summary.and_then(|summary| summary.psl);
+        result.assertions = summary.and_then(|summary| summary.assertions);
         let extras = Recorded {
             digest: result.digest.clone(),
             wave_path: result.wave_path.clone(),
-            psl: result.psl.clone().map(Box::new),
+            assertions: result.assertions.clone().map(Box::new),
         };
         (results.record(&name, result), extras)
     })
@@ -1267,8 +1267,8 @@ struct Recorded {
     digest: Option<TestDigest>,
     /// The wave file of a passed or failed run.
     wave_path: Option<Utf8PathBuf>,
-    /// The PSL counts of a passed or failed run.
-    psl: Option<Box<PslResults>>,
+    /// The assertion counts of a passed or failed run.
+    assertions: Option<Box<AssertionResults>>,
 }
 
 /// Prepares the output directory, runs the simulator with the run options of `lease`, and reads

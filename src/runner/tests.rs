@@ -679,7 +679,7 @@ async fn cancelled_simulation_starts_nothing_despite_free_permits() {
 
 /// The run summary of risim-runner's README § 5, which the runner's tests serialize too.
 const SUMMARY_EXAMPLE: &str = r#"{
-  "version": 1,
+  "version": 2,
   "status": 1,
   "end": {"kind": "error"},
   "time": {"fs": 1000000, "delta": 2},
@@ -694,9 +694,10 @@ const SUMMARY_EXAMPLE: &str = r#"{
     "preceding_text": "1000000 fs - check - ERROR - Equality check failed - Got 1. Expected 2."
   },
   "counts": {"note": 0, "warning": 0, "error": 1, "failure": 1, "execution_error": 0},
-  "psl": {
-    "directives": 3, "failures": 1, "assumption_failures": 0, "restriction_failures": 0,
-    "covers": [{"path": ":tb_fail:c_burst", "hits": 4}, {"path": ":tb_fail:c_wrap", "hits": 0}]
+  "assertions": {
+    "assertions": 5, "failures": 1, "assumption_failures": 0, "restriction_failures": 0,
+    "covers": [{"path": ":tb_fail:c_burst", "hits": 4}, {"path": "tb_fail.dut.c1", "hits": 0}],
+    "unexercised": ["tb_fail.dut.a1"]
   }
 }"#;
 
@@ -705,7 +706,7 @@ fn the_summary_example_is_read() {
     let temp = TempRoot::new();
     let path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
     let read = summary::read(&path).expect("the summary");
-    assert_eq!(read.version, 1);
+    assert_eq!(read.version, 2);
     assert_eq!(read.status, 1);
     assert_eq!(read.end, summary::SummaryEnd::Error);
     assert_eq!(
@@ -723,9 +724,9 @@ fn the_summary_example_is_read() {
     assert_eq!(read.counts.error, 1);
     assert_eq!(read.counts.failure, 1);
     assert_eq!(
-        read.psl,
-        Some(PslResults {
-            directives: 3,
+        read.assertions,
+        Some(AssertionResults {
+            assertions: 5,
             failures: 1,
             assumption_failures: 0,
             restriction_failures: 0,
@@ -735,10 +736,11 @@ fn the_summary_example_is_read() {
                     hits: 4,
                 },
                 CoverResult {
-                    path: ":tb_fail:c_wrap".to_owned(),
+                    path: "tb_fail.dut.c1".to_owned(),
                     hits: 0,
                 },
             ],
+            unexercised: vec!["tb_fail.dut.a1".to_owned()],
         })
     );
 }
@@ -769,14 +771,14 @@ fn every_end_kind_is_read() {
         (json!({"kind": "error"}), summary::SummaryEnd::Error),
     ] {
         let text = json!({
-            "version": 1,
+            "version": 2,
             "status": 0,
             "end": end,
             "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 0},
         });
         let path = temp.write("run_summary.json", text.to_string());
         assert_eq!(
-            summary::read(&path).map(|read| (read.end, read.psl)),
+            summary::read(&path).map(|read| (read.end, read.assertions)),
             Some((expected, None)),
             "{text}"
         );
@@ -787,11 +789,11 @@ fn every_end_kind_is_read() {
 fn a_missing_unknown_or_invalid_summary_is_none() {
     let temp = TempRoot::new();
     assert_eq!(summary::read(&temp.root.join("run_summary.json")), None);
-    let version_2 = SUMMARY_EXAMPLE.replace(r#""version": 1"#, r#""version": 2"#);
+    let version_1 = SUMMARY_EXAMPLE.replace(r#""version": 2"#, r#""version": 1"#);
     for (name, text) in [
-        ("version_2.json", version_2.as_str()),
-        ("invalid.json", "{\"version\": 1, \"status\":"),
-        ("incomplete.json", r#"{"version": 1}"#),
+        ("version_1.json", version_1.as_str()),
+        ("invalid.json", "{\"version\": 2, \"status\":"),
+        ("incomplete.json", r#"{"version": 2}"#),
     ] {
         assert_eq!(summary::read(&temp.write(name, text)), None, "{name}");
     }
@@ -887,7 +889,7 @@ fn without_a_summary_the_digest_comes_from_the_output() {
 fn the_digest_keeps_the_whole_message_of_the_summary() {
     let temp = TempRoot::new();
     let text = json!({
-        "version": 1,
+        "version": 2,
         "status": 1,
         "end": {"kind": "error"},
         "time": {"fs": 5000, "delta": 1},
@@ -919,7 +921,7 @@ fn the_digest_keeps_the_whole_message_of_the_summary() {
 fn the_message_of_an_error_end_without_a_stop_becomes_the_stop() {
     let temp = TempRoot::new();
     let text = json!({
-        "version": 1,
+        "version": 2,
         "status": 1,
         "end": {"kind": "error"},
         "message": "error: no entity named tb in library lib",
