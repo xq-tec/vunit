@@ -2,12 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Running a project with the real analyzer and risim-runner through the public workspace API.
+//! Runs a project with the real analyzer and risim-runner through the public workspace API.
 //!
-//! The runners have a free plan of their own ([`isolate_slots`]): as many threads as the
-//! runtime runs simulations at once, in a slot directory of their own.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! [`simulate_all`] runs all testcases of a project, and [`Outcome`] checks the results.
+//! The runners use a free plan and a slot directory of their own; see [`isolate_slots`].
 
 use std::collections::BTreeMap;
 use std::env;
@@ -47,10 +45,10 @@ pub const RISIM_RUNNER: &str = "RISIM_RUNNER";
 /// The environment variable naming the analyzer, the riSim CLI `risim`.
 pub const RISIM_ANALYZER: &str = "RISIM_ANALYZER";
 
-/// The environment variable of debug builds of risim-runner with the free plan's threads.
+/// The environment variable that sets the threads of the free plan in debug builds of risim-runner.
 const RISIM_FREE_THREADS: &str = "RISIM_FREE_THREADS";
 
-/// The environment variable of debug builds of risim-runner with the slot directory.
+/// The environment variable that sets the slot directory in debug builds of risim-runner.
 const RISIM_SLOT_DIR: &str = "RISIM_SLOT_DIR";
 
 /// How long a whole simulate operation may take.
@@ -68,8 +66,9 @@ pub fn fixtures_dir() -> Utf8PathBuf {
     Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/acceptance")
 }
 
-/// A temporary workspace root. The name contains a space, to check that paths with spaces work,
-/// as `test_artificial.py` does.
+/// A temporary workspace root.
+///
+/// As in `test_artificial.py`, its name contains a space, to check that such paths work.
 pub struct Root {
     _temp: tempfile::TempDir,
     pub path: Utf8PathBuf,
@@ -89,20 +88,23 @@ impl Root {
     }
 }
 
-/// The simulations, and compiles, that a runtime runs at once: the logical cores.
+/// The number of logical cores, which a runtime uses as its limit of simulations and compiles that
+/// run at once.
 fn parallelism() -> NonZeroUsize {
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::new(4).expect("non-zero"))
 }
 
-/// Gives the runners of this process a free plan of their own, and returns its slot directory,
-/// which is deleted when dropped.
+/// Gives the runners of this process a free plan and a slot directory of their own.
 ///
-/// Sets `RISIM_FREE_THREADS` to the simulations that a runtime runs at once ([`parallelism`]),
-/// so that the runners don't queue for the free plan's 2 threads, and `RISIM_SLOT_DIR` to a new
-/// temporary directory, so that they neither wait for nor take the slots of other riSim
-/// processes on the machine.
-/// Only debug builds of risim-runner honor them; a release build has the free plan's 2 threads,
-/// shared with the machine.
+/// The free plan normally has 2 threads, which all riSim processes on the machine share.
+/// Without this function, the runners would wait for each other and for other processes, and other
+/// processes would wait for them.
+/// The function therefore sets `RISIM_FREE_THREADS` to the number of simulations that a runtime
+/// runs at once ([`parallelism`]), and `RISIM_SLOT_DIR` to a new temporary directory.
+/// The directory is deleted when the returned value is dropped.
+///
+/// Only debug builds of risim-runner read these variables.
+/// With a release build, the tests share the 2 threads of the machine.
 ///
 /// # Safety
 ///
@@ -112,8 +114,8 @@ pub unsafe fn isolate_slots() -> tempfile::TempDir {
         .prefix("risim-acceptance-slots-")
         .tempdir()
         .expect("create the slot directory");
-    // SAFETY: The caller guarantees that no other threads exist. The runners inherit the
-    // variables.
+    // SAFETY: The caller guarantees that no other threads exist.
+    // The runners inherit the variables.
     unsafe {
         env::set_var(RISIM_FREE_THREADS, parallelism().to_string());
     }
@@ -124,8 +126,8 @@ pub unsafe fn isolate_slots() -> tempfile::TempDir {
     slots
 }
 
-/// A runtime with the risim-runner named by [`RISIM_RUNNER`] and the analyzer named by
-/// [`RISIM_ANALYZER`].
+/// Creates a runtime with the risim-runner that [`RISIM_RUNNER`] names and the analyzer that
+/// [`RISIM_ANALYZER`] names.
 pub async fn runtime() -> Runtime {
     let runner = Utf8PathBuf::from(env::var(RISIM_RUNNER).expect("RISIM_RUNNER"));
     let analyzer = Utf8PathBuf::from(env::var(RISIM_ANALYZER).expect("RISIM_ANALYZER"));
@@ -162,8 +164,9 @@ async fn open(
     (workspace, events)
 }
 
-/// The names of the testcases of `spec`, like VUnit's `get_tests()` before any configuration
-/// is added.
+/// Returns the names of the testcases of `spec`.
+///
+/// They are those that VUnit's `get_tests()` returns before any configuration is added.
 pub async fn testcase_names(runtime: &Runtime, root: &Utf8Path, spec: &ProjectSpec) -> Vec<String> {
     let (workspace, _events) = open(runtime, root, spec).await;
     let names = workspace
@@ -176,7 +179,8 @@ pub async fn testcase_names(runtime: &Runtime, root: &Utf8Path, spec: &ProjectSp
     names
 }
 
-/// The tests of testbench `testbench` (`lib.tb`) among `names`, without the testbench prefix.
+/// Returns the tests of the testbench `testbench` (`lib.tb`) among `names`, without the prefix of
+/// the testbench.
 pub fn tests_of<'name>(names: &'name [String], testbench: &str) -> Vec<&'name str> {
     let prefix = format!("{testbench}.");
     names
@@ -185,24 +189,26 @@ pub fn tests_of<'name>(names: &'name [String], testbench: &str) -> Vec<&'name st
         .collect()
 }
 
-/// Testcases whose outcome on risim differs from the one upstream VUnit expects.
+/// Testcases whose outcome with riSim differs from the one that upstream VUnit expects.
 ///
-/// Where risim differs, the trial lists the testcases and says why after `risim:`:
+/// The lists of such testcases give the reason in a comment that starts with `risim:`.
+/// There is one reason at the moment:
 ///
-/// - **instance name:** the testcase seeds its random generator with `'INSTANCE_NAME`, which
-///   differs from the one that upstream VUnit's expected outcome assumes, so it draws other
-///   values.
+/// - **instance name:** the testcase seeds its random generator with `'INSTANCE_NAME`.
+///   The name differs from the one for which upstream chose the expected outcome, so the testcase
+///   draws other values.
 #[derive(Debug, Clone, Copy)]
 pub enum RisimDeviations {
     /// Every testcase has its upstream outcome.
     None,
-    /// These testcases fail; all others have their upstream outcome. An entry that ends with `.`
-    /// names all testcases of a testbench (`lib.tb.`).
+    /// These testcases fail, and all others have their upstream outcome.
+    ///
+    /// An entry that ends with `.`, such as `lib.tb.`, stands for all testcases of the testbench.
     Failing(&'static [&'static str]),
 }
 
 impl RisimDeviations {
-    /// Changes the upstream outcomes in `expected` into the risim ones.
+    /// Changes the outcomes in `expected` from the upstream ones to those of riSim.
     fn apply(self, expected: &mut BTreeMap<String, TestOutcome>) {
         match self {
             Self::None => {},
@@ -224,7 +230,7 @@ impl RisimDeviations {
     }
 }
 
-/// What a simulate operation of all testcases produced.
+/// The results of a simulate operation for all testcases.
 pub struct Outcome {
     /// The outcome of every testcase that ran.
     pub outcomes: BTreeMap<String, TestOutcome>,
@@ -324,9 +330,10 @@ fn has_tag(tags: &[RequestTag]) -> bool {
 }
 
 impl Outcome {
-    /// Checks that there are no problems, that the testcases in `failing` failed, and that all
-    /// others passed, changed by `risim`. Prints the end of the output of
-    /// every unexpected outcome.
+    /// Checks that there are no problems, and that all testcases passed except those in `failing`,
+    /// which must have failed.
+    ///
+    /// `risim` changes the expected outcomes.
     pub fn assert_all_pass_except(&self, failing: &[&str], risim: RisimDeviations) {
         let expected: BTreeMap<String, TestOutcome> = self
             .outcomes
@@ -349,8 +356,12 @@ impl Outcome {
         self.assert_outcomes(&expected, risim);
     }
 
-    /// Checks that there are no problems and that exactly the testcases of `upstream` ran with
-    /// these outcomes, changed by `risim`.
+    /// Checks that there are no problems, and that exactly the testcases of `upstream` ran, with
+    /// these outcomes.
+    ///
+    /// `risim` changes the expected outcomes.
+    /// The panic message contains the end of the output of each testcase with an unexpected
+    /// outcome.
     pub fn assert_outcomes(
         &self,
         upstream: &BTreeMap<String, TestOutcome>,
@@ -386,7 +397,7 @@ impl Outcome {
     }
 }
 
-/// A map from testcase names to outcomes.
+/// Returns a map from testcase names to outcomes.
 pub fn outcomes(pairs: &[(&str, TestOutcome)]) -> BTreeMap<String, TestOutcome> {
     pairs
         .iter()
@@ -394,7 +405,7 @@ pub fn outcomes(pairs: &[(&str, TestOutcome)]) -> BTreeMap<String, TestOutcome> 
         .collect()
 }
 
-/// Generic values from `(name, value)` pairs.
+/// Returns generic values from `(name, value)` pairs.
 pub fn generics(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
         .iter()
@@ -402,7 +413,7 @@ pub fn generics(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// A test configuration of `target` (`lib.tb` or `lib.tb.test`) that changes nothing yet.
+/// Returns a test configuration of `target` (`lib.tb` or `lib.tb.test`) that changes nothing yet.
 pub fn target(target: &str) -> TestConfigSpec {
     TestConfigSpec {
         target: target.to_owned(),
@@ -410,7 +421,7 @@ pub fn target(target: &str) -> TestConfigSpec {
     }
 }
 
-/// A configuration named `name` that changes nothing yet.
+/// Returns a configuration named `name` that changes nothing yet.
 pub fn config(name: &str) -> ConfigurationSpec {
     ConfigurationSpec {
         name: name.to_owned(),
@@ -418,7 +429,7 @@ pub fn config(name: &str) -> ConfigurationSpec {
     }
 }
 
-/// The paths of the `.vhd` files in `dir`, sorted, without those for which `skip` is true.
+/// Returns the sorted paths of the `.vhd` files in `dir`, without those for which `skip` is true.
 pub fn vhd_files(dir: &Utf8Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
     files_with_extension(dir, "vhd")
         .into_iter()
@@ -427,7 +438,7 @@ pub fn vhd_files(dir: &Utf8Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
-/// The paths of the files with `extension` in `dir`, sorted.
+/// Returns the sorted paths of the files with `extension` in `dir`.
 pub fn files_with_extension(dir: &Utf8Path, extension: &str) -> Vec<Utf8PathBuf> {
     let mut files: Vec<Utf8PathBuf> = fs::read_dir(dir)
         .expect("read the directory")

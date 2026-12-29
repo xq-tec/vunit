@@ -2,16 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Scanning SystemVerilog and Verilog files, with the results kept in memory between loads.
+//! Scanning SystemVerilog and Verilog files, with a cache for the results.
 //!
-//! Replaces the parse cache of `parsing/verilog/parser.py` (`_lookup_parse_cache`): a scan is
-//! reused if the file, the options it was scanned with, and every file that its includes tried
-//! to read are unchanged.
-//! The include files count by what the search found: a file that a search tried and didn't
-//! find, such as one earlier in the search path, invalidates the scan when it appears.
-//! The results aren't persisted, unlike the VHDL parse results.
+//! [`SvScanCache`] keeps the results in memory between loads of a project.
+//! Unlike the parse results of VHDL files, they aren't written to disk.
+//! The cache replaces `_lookup_parse_cache` of `parsing/verilog/parser.py`.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! A result is reused if all inputs of its scan are unchanged: the contents of the file, the
+//! options that it was scanned with, and the outcome of its include searches.
+//! A search also depends on the candidates that it didn't find.
+//! If such a file appears later, for example in a directory that comes earlier in the search order,
+//! the result is no longer valid.
 
 use std::fs;
 use std::io;
@@ -35,36 +36,40 @@ use crate::verilog_parser::KeywordSet;
 use crate::verilog_parser::ScanInput;
 use crate::verilog_parser::SvDesignFile;
 
-/// The files of one library that are scanned in order, with the options they share.
+/// Files of one library that are scanned in order and share their options.
 #[derive(Debug, Clone)]
 pub struct ScanChain {
-    /// The include directories, after the directory of the including file.
+    /// The include directories, which are searched after the directory of the including file.
     pub include_dirs: Vec<Utf8PathBuf>,
-    /// The keywords of the `keywords` option, else those of each file's kind.
+    /// The value of the option `keywords`; if it isn't set, the kind of each file decides.
     pub keywords: Option<KeywordVersion>,
-    /// The macros that the first file starts with: those of the `defines` option.
+    /// The macros of the option `defines`, with which the first file starts.
     pub defines: Defines,
-    /// Whether each file starts with the macros at the end of the previous one, as in a library
-    /// whose files form one compilation unit; else each starts with [`defines`](Self::defines).
+    /// Whether each file starts with the macros that are defined at the end of the previous one.
+    ///
+    /// This is the case in a library whose files form one compilation unit.
+    /// Otherwise, every file starts with [`defines`](Self::defines).
     pub carry_defines: bool,
-    /// The files, SystemVerilog or Verilog sources, in order.
+    /// The SystemVerilog and Verilog files, in order.
     pub files: Vec<(Utf8PathBuf, FileKind)>,
 }
 
 /// A scanned SystemVerilog or Verilog file.
 #[derive(Debug, Clone)]
 pub struct ScannedFile {
-    /// The hash of the raw contents.
+    /// The hash of the file's contents.
     pub content_hash: ContentHash,
-    /// What the scan found.
+    /// The result of the scan.
     pub design_file: Arc<SvDesignFile>,
-    /// The hashes of the contents of the files that the
-    /// [`includes`](SvDesignFile::includes) of the scan found, in the same order; `None` for an
-    /// include that wasn't found.
+    /// The hashes of the include files, in the order of [`SvDesignFile::includes`].
+    ///
+    /// An include file that wasn't found has `None`.
     pub include_hashes: Vec<Option<ContentHash>>,
 }
 
-/// When a file was last modified, and its size: while both stay the same, so do its contents.
+/// The modification time and the size of a file.
+///
+/// If both are unchanged, the contents are assumed to be unchanged too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     modified: Option<SystemTime>,
@@ -79,13 +84,13 @@ impl Stamp {
         }
     }
 
-    /// Whether the file with this stamp is unchanged since it had `earlier`.
+    /// Returns `true` if a file with this stamp is unchanged since it had the stamp `earlier`.
     fn is_unchanged_since(self, earlier: Self) -> bool {
         self.modified.is_some() && self == earlier
     }
 }
 
-/// A scan, with what it depends on.
+/// The result of a scan, together with all inputs that it depends on.
 #[derive(Debug)]
 struct ScanEntry {
     path: Utf8PathBuf,
@@ -93,8 +98,10 @@ struct ScanEntry {
     include_dirs: Vec<Utf8PathBuf>,
     defines: Defines,
     keywords: KeywordSet,
-    /// The files that the includes tried to read, in order, with the hashes of their contents,
-    /// or `None` for those that couldn't be read.
+    /// The files that the include searches tried to read, in order, with the hashes of their
+    /// contents.
+    ///
+    /// A file that couldn't be read has `None`.
     reads: Vec<(Utf8PathBuf, Option<ContentHash>)>,
     design_file: Arc<SvDesignFile>,
     /// The macros at the end of the file.
@@ -102,7 +109,7 @@ struct ScanEntry {
 }
 
 impl ScanEntry {
-    /// The hashes of the files that the includes of the scan found, in their order.
+    /// Returns the value of [`ScannedFile::include_hashes`] for this scan.
     fn include_hashes(&self) -> Vec<Option<ContentHash>> {
         self.design_file
             .includes
@@ -118,12 +125,12 @@ impl ScanEntry {
     }
 }
 
-/// Scan results of SystemVerilog and Verilog files, kept in memory between loads of a project.
+/// A cache for the scan results of SystemVerilog and Verilog files; see the module documentation.
 #[derive(Debug, Clone, Default)]
 pub struct SvScanCache {
-    /// The scans of each file, one per set of options it was scanned with.
+    /// The results for each file, one for each set of options that it was scanned with.
     scans: FxHashMap<Utf8PathBuf, Vec<Arc<ScanEntry>>>,
-    /// The stamps and hashes of the files read: the sources and the include files.
+    /// The stamps and hashes of all files that were read, including the include files.
     hashes: FxHashMap<Utf8PathBuf, (Stamp, ContentHash)>,
 }
 
@@ -133,11 +140,13 @@ impl SvScanCache {
         Self::default()
     }
 
-    /// Scans the files of `chains`, reusing earlier scans where possible, and returns the
-    /// results of each chain's files, in order.
+    /// Scans the files of `chains`, and returns the results of each chain in the order of its
+    /// files.
     ///
-    /// Chains are scanned in parallel, the files of a chain in order.
-    /// The cache keeps only the scans of this call afterwards.
+    /// Results in the cache are reused if they are still valid.
+    /// Afterwards, the cache contains only the results that this call returned.
+    ///
+    /// The chains are scanned in parallel, but the files of a chain one after the other.
     pub fn scan(&mut self, chains: &[ScanChain]) -> Vec<Vec<io::Result<ScannedFile>>> {
         let files = Files {
             known: &self.hashes,
@@ -177,7 +186,8 @@ impl SvScanCache {
     }
 }
 
-/// Scans the files of `chain` in order, carrying the macros if the chain says so.
+/// Scans the files of `chain` in order, and carries the macros from file to file if
+/// [`ScanChain::carry_defines`] is set.
 fn scan_chain(
     chain: &ScanChain,
     previous: &FxHashMap<Utf8PathBuf, Vec<Arc<ScanEntry>>>,
@@ -203,7 +213,7 @@ fn scan_chain(
     results
 }
 
-/// A file to scan, with its options.
+/// A file to scan, and its options.
 struct FileInput<'a> {
     path: &'a Utf8Path,
     include_dirs: &'a [Utf8PathBuf],
@@ -211,7 +221,7 @@ struct FileInput<'a> {
     keywords: KeywordSet,
 }
 
-/// Scans a file, or returns an earlier scan of it that is still valid.
+/// Scans a file, or returns one of the `previous` results if it is still valid.
 fn scan_file(
     input: &FileInput<'_>,
     previous: &[Arc<ScanEntry>],
@@ -264,15 +274,17 @@ fn scan_file(
     }))
 }
 
-/// The files of one [`SvScanCache::scan`], each stamped and hashed once.
+/// The files that one call of [`SvScanCache::scan`] uses.
+///
+/// It remembers what it found, so that several chains can use a file without examining it again.
 struct Files<'cache> {
-    /// The stamps and hashes of the previous scan.
+    /// The stamps and hashes from the previous call.
     known: &'cache FxHashMap<Utf8PathBuf, (Stamp, ContentHash)>,
-    /// The files of this scan, with their contents once they were read.
+    /// The files that this call has used so far.
     seen: Mutex<FxHashMap<Utf8PathBuf, Seen>>,
 }
 
-/// A file of [`Files`].
+/// A file of [`Files`], with its contents if they were read.
 #[derive(Clone)]
 struct Seen {
     stamp: Stamp,
@@ -285,8 +297,9 @@ impl Files<'_> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns the hash of the file at `path`, which is read only if it changed since the
-    /// previous scan.
+    /// Returns the hash of the file at `path`.
+    ///
+    /// The file is read only if its stamp has changed since the previous call.
     ///
     /// # Errors
     ///
@@ -314,7 +327,7 @@ impl Files<'_> {
         self.read(path).map(|(_, hash)| hash)
     }
 
-    /// Returns the contents of the file at `path`, and their hash.
+    /// Returns the contents of the file at `path` and their hash.
     ///
     /// # Errors
     ///
@@ -343,7 +356,7 @@ impl Files<'_> {
         Ok((contents, hash))
     }
 
-    /// Returns the stamps and hashes of the files seen.
+    /// Returns the stamps and hashes of the files that were used.
     fn into_hashes(self) -> FxHashMap<Utf8PathBuf, (Stamp, ContentHash)> {
         self.seen
             .into_inner()
@@ -356,13 +369,15 @@ impl Files<'_> {
 
 #[cfg(test)]
 mod tests {
-    //! The cache tests of `test_verilog_parser.py`, and the macros of a library that is one
-    //! compilation unit.
+    //! Tests of the cache, ported from `test_verilog_parser.py`, and tests of macros that are
+    //! carried from file to file.
 
     use super::*;
     use crate::test_support::TempRoot;
 
-    /// Gives the file at `path` another modification time, in case the file system is coarse.
+    /// Changes the modification time of the file at `path`.
+    ///
+    /// Without this, a file system with coarse timestamps could hide a change.
     fn touch_back(path: &Utf8Path) {
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
@@ -381,7 +396,7 @@ mod tests {
         }
     }
 
-    /// Scans `path` alone with `cache`.
+    /// Scans only `path`, with `cache`.
     fn scan(
         cache: &mut SvScanCache,
         path: &Utf8Path,
@@ -458,7 +473,7 @@ mod tests {
             definition_names(&scan(&mut cache, &path, &include_dirs, &Defines::new())),
             ["mod1", "mod2"]
         );
-        // A deleted include file invalidates the scan too.
+        // A deleted include file also makes the result invalid.
         fs::remove_file(&include).unwrap();
         assert_eq!(
             definition_names(&scan(&mut cache, &path, &include_dirs, &Defines::new())),
@@ -488,7 +503,7 @@ mod tests {
             definition_names(&scan(&mut cache, &path, &include_dirs, &Defines::new())),
             ["mod_higher_prio"]
         );
-        // The directory of the file comes first.
+        // The directory of the including file comes before the include directories.
         temp.write("src/include.svh", "\nmodule mod_own;\nendmodule;\n");
         assert_eq!(
             definition_names(&scan(&mut cache, &path, &include_dirs, &Defines::new())),
@@ -558,7 +573,7 @@ mod tests {
             .collect();
         assert_eq!(names, [vec![], vec!["carried".to_owned()]]);
 
-        // In file mode, each file starts with the options' macros.
+        // Without `carry_defines`, each file starts with the macros of the options.
         library.carry_defines = false;
         let file_mode = cache.scan(&[library]);
         assert_eq!(

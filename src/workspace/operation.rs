@@ -2,10 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Compile and simulate operations, and how queued requests merge: simulates whose requests
-//! have different run options or seeds don't.
+//! Compile and simulate operations, and the merging of queued requests.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! A new request joins the last queued operation if [`Operation::merges_with`] allows it.
+//! Only simulate operations with different run options or seeds stay separate.
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -13,16 +13,15 @@ use std::num::NonZeroUsize;
 use super::RequestTag;
 use crate::runner::SimulationRequest;
 
-/// A requested operation.
-///
-/// A simulate operation compiles first.
+/// A workspace operation: a compile, or a simulate operation, which compiles first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Operation {
     /// Compile the testbenches.
     Compile {
         /// The tags of the merged requests.
         tags: Vec<RequestTag>,
-        /// The maximum number of processes of the operation at once; `None` for no own limit.
+        /// The maximum number of processes that the operation runs at once; `None` sets no limit of
+        /// its own.
         max_parallel: Option<NonZeroUsize>,
     },
     /// Compile the testbenches, then run the testcases matching `requests`.
@@ -31,20 +30,20 @@ pub(super) enum Operation {
         requests: Vec<SimulationRequest>,
         /// The tags of the merged requests.
         tags: Vec<RequestTag>,
-        /// The maximum number of processes of the operation at once; `None` for no own limit.
+        /// The maximum number of processes that the operation runs at once; `None` sets no limit of
+        /// its own.
         max_parallel: Option<NonZeroUsize>,
-        /// The maximum number of simulation threads of the operation at once; `None` for no
-        /// own limit.
+        /// The maximum number of simulation threads that the operation uses at once; `None` sets no
+        /// limit of its own.
         threads: Option<NonZeroU32>,
     },
 }
 
-/// The parts of a simulate operation that a compile doesn't have: its requests and its thread
-/// limit.
+/// The parts that only a simulate operation has: its requests and its thread limit.
 type SimulationParts = (Vec<SimulationRequest>, Option<NonZeroU32>);
 
 impl Operation {
-    /// A compile operation with the tag and process limit of its request.
+    /// Creates a compile operation with the tag and the process limit of its request.
     pub(super) fn compile(tag: Option<RequestTag>, max_parallel: Option<NonZeroUsize>) -> Self {
         Self::Compile {
             tags: tag.into_iter().collect(),
@@ -52,7 +51,8 @@ impl Operation {
         }
     }
 
-    /// A simulate operation with the tag, the process limit and the thread limit of its request.
+    /// Creates a simulate operation with the tag, the process limit, and the thread limit of its
+    /// request.
     pub(super) fn simulate(
         requests: Vec<SimulationRequest>,
         tag: Option<RequestTag>,
@@ -74,7 +74,8 @@ impl Operation {
         }
     }
 
-    /// The maximum number of processes of the operation at once; `None` for no own limit.
+    /// The maximum number of processes that the operation runs at once; `None` sets no limit of its
+    /// own.
     pub(super) const fn max_parallel(&self) -> Option<NonZeroUsize> {
         match self {
             Self::Compile { max_parallel, .. } | Self::Simulate { max_parallel, .. } => {
@@ -83,10 +84,11 @@ impl Operation {
         }
     }
 
-    /// Removes `tag` from the merged requests' tags.
+    /// Removes `tag` from the tags of the merged requests.
     ///
-    /// The requests of a simulate stay: they can't be told apart once merged, and the other
-    /// requests may have asked for the same testcases.
+    /// The testcases that the request asked for stay in a simulate operation.
+    /// Merged requests can't be told apart anymore, and another one may have asked for the same
+    /// testcases.
     pub(super) fn remove_tag(&mut self, tag: &RequestTag) {
         match self {
             Self::Compile { tags, .. } | Self::Simulate { tags, .. } => {
@@ -95,7 +97,7 @@ impl Operation {
         }
     }
 
-    /// The patterns of a simulate operation; `None` for a compile operation.
+    /// The patterns of a simulate operation, or `None` for a compile operation.
     pub(super) fn simulation_patterns(&self) -> Option<Vec<String>> {
         match self {
             Self::Compile { .. } => None,
@@ -108,7 +110,7 @@ impl Operation {
         }
     }
 
-    /// The requests of a simulate operation; none for a compile operation.
+    /// The requests of a simulate operation, which are empty for a compile operation.
     pub(super) fn requests(&self) -> &[SimulationRequest] {
         match self {
             Self::Compile { .. } => &[],
@@ -116,7 +118,7 @@ impl Operation {
         }
     }
 
-    /// The requests and the thread limit of a simulate operation, the tags, and the process
+    /// Splits the operation into the parts of a simulate operation, the tags, and the process
     /// limit.
     fn into_parts(
         self,
@@ -136,9 +138,12 @@ impl Operation {
         }
     }
 
-    /// Whether `later` may merge into this queued operation: unless both simulate and not all
-    /// their requests have the same run options and seed choice, which then run in operations of
-    /// their own.
+    /// Whether `later` may merge into this queued operation.
+    ///
+    /// Two simulate operations may only merge if all their requests have the same run options and
+    /// seed choice.
+    /// Otherwise, each runs as an operation of its own.
+    /// A compile merges with any operation.
     pub(super) fn merges_with(&self, later: &Self) -> bool {
         let (
             Self::Simulate { requests, .. },
@@ -156,14 +161,16 @@ impl Operation {
         })
     }
 
-    /// Merges a later request into this queued one, if it [`merges_with`](Self::merges_with) it.
+    /// Merges a later operation into this queued one.
     ///
-    /// Two compiles stay a compile; anything with a simulate becomes a simulate.
-    /// Tags and requests are united, keeping the order they were first requested in; requests
-    /// with the same pattern, run options, and seed choice merge into one that runs paused if
-    /// either does.
-    /// The merged operation has the smallest process and thread limits of the two, so that it
-    /// keeps the promise of either request.
+    /// The caller must first check [`merges_with`](Self::merges_with).
+    ///
+    /// Two compiles stay a compile, and anything with a simulate operation becomes one.
+    /// The tags and requests of both are kept in the order in which they were first requested.
+    /// Requests with the same pattern, run options, and seed choice become one, which runs in GUI
+    /// mode if either of them does.
+    /// The merged operation takes the smaller process and thread limits, so that it exceeds the
+    /// limits of neither request.
     #[must_use]
     pub(super) fn merge(self, later: Self) -> Self {
         let (simulation, mut merged_tags, max_parallel) = self.into_parts();
@@ -197,7 +204,7 @@ impl Operation {
     }
 }
 
-/// The smaller of two limits; `None` doesn't limit.
+/// Returns the smaller of two limits, where `None` means no limit.
 fn min_limit<T: Ord>(limit: Option<T>, other: Option<T>) -> Option<T> {
     match (limit, other) {
         (Some(limit), Some(other)) => Some(limit.min(other)),
@@ -205,8 +212,9 @@ fn min_limit<T: Ord>(limit: Option<T>, other: Option<T>) -> Option<T> {
     }
 }
 
-/// Appends `later` to `requests`, merging requests with the same pattern, run options, and seed
-/// choice.
+/// Appends `later` to `requests`.
+///
+/// Requests with the same pattern, run options, and seed choice become one.
 fn merge_requests(
     mut requests: Vec<SimulationRequest>,
     later: Vec<SimulationRequest>,
@@ -254,7 +262,7 @@ mod tests {
             .collect()
     }
 
-    /// The requests `entries` with the run options `{"opt-level": level}`.
+    /// Returns the requests `entries` with the run options `{"opt-level": level}`.
     fn requests_at(level: &str, entries: &[(&str, bool)]) -> Vec<SimulationRequest> {
         let options = RunOptions::from_iter([("opt-level".to_owned(), level.into())]);
         requests(entries)
@@ -276,12 +284,13 @@ mod tests {
         assert!(!off.merges_with(&default));
         assert!(off.merges_with(&simulate(requests_at("off", &[("b", true)]))));
         assert!(default.merges_with(&simulate(requests(&[("a", false)]))));
-        // A simulate without requests has no run options to keep apart.
+        // A simulate operation without requests has no run options that could differ.
         assert!(simulate(Vec::new()).merges_with(&full));
         // Compiles merge with anything.
         assert!(off.merges_with(&Operation::compile(tag("c"), None)));
         assert!(Operation::compile(tag("c"), None).merges_with(&off));
-        // An operation whose requests have different options merges with no other simulate.
+        // An operation whose own requests have different options merges with no other simulate
+        // operation.
         let mixed = simulate(
             requests_at("off", &[("a", false)])
                 .into_iter()
@@ -310,7 +319,7 @@ mod tests {
         assert!(!last.merges_with(&fixed));
         assert!(!last.merges_with(&fresh));
         assert!(!fixed.merges_with(&fresh));
-        // Equal seeds merge, and so do their requests of the same pattern.
+        // Operations with equal seeds merge, and so do their requests for the same pattern.
         let again = simulate(seeded(value(), &[("a", true)]));
         assert!(fixed.merges_with(&again));
         let Operation::Simulate { requests, .. } = fixed.merge(again) else {

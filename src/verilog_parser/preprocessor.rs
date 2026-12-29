@@ -2,37 +2,49 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The token-level preprocessor of the Verilog scanner.
+//! The preprocessor of the SystemVerilog scanner, which works on tokens.
 //!
-//! A port of `vunit/parsing/verilog/preprocess.py`.
-//! It handles `` `define `` (with formal arguments and their defaults), `` `undef ``,
-//! `` `undefineall ``, `` `ifdef ``, `` `ifndef ``, `` `elsif ``, `` `else ``, `` `endif ``,
-//! `` `include `` (also with a macro for the file name), and protected regions, which it skips.
-//! It drops `` `timescale ``, `` `default_nettype ``, and `` `unconnected_drive `` with the rest
-//! of their line, and every other directive by itself.
+//! This is a port of `vunit/parsing/verilog/preprocess.py`.
+//! The preprocessor treats the directives as follows:
 //!
-//! Deviations from upstream:
+//! - It evaluates `` `define ``, `` `undef ``, `` `undefineall ``, `` `ifdef ``, `` `ifndef ``,
+//!   `` `elsif ``, `` `else ``, `` `endif ``, and `` `include ``.
+//! - It skips protected regions, which `` `pragma protect begin_protected `` starts.
+//! - It drops `` `timescale ``, `` `default_nettype ``, and `` `unconnected_drive `` together with
+//!   the rest of their line.
+//! - It drops any other directive and any undefined macro, but their arguments remain in the
+//!   tokens.
+//!   Of any other `` `pragma ``, it also drops the first word and, if that is `protect`,
+//!   the second one.
 //!
-//! - A quoted `` `include `` searches the directory of the including file first, then the
-//!   include directories, as hydrolyze does; upstream searches the directory of the top file
-//!   and then the include directories.
-//!   Paths are normalized lexically instead of resolved.
-//! - The default of a formal argument may have several tokens and white space around `=`, or be
-//!   empty, as in `(a=, b=)`; upstream takes the token right after `=`, even a `,` or `)`.
-//!   An empty actual argument takes the default (IEEE 1800 22.5.1); upstream leaves it empty.
-//! - The condition of `` `ifdef ``, `` `ifndef ``, and `` `elsif `` may be an
-//!   `ifdef_macro_expression` in parentheses (IEEE 1800-2023 22.6); upstream takes only a name.
-//! - `` `resetall `` doesn't undefine the macros (IEEE 1800 22.3); upstream undefines them.
-//! - Where upstream raises an exception that nobody catches, such as at the end of the file in
-//!   `` `pragma ``, after `` `define NAME `` followed by neither white space nor `(`, or in a
-//!   too deep nesting of macros and includes, the directive is dropped with a problem.
-//!   So are macro calls and includes beyond a budget of tokens, which bounds the work on
-//!   macros that grow exponentially.
+//! It deviates from upstream in the following points:
 //!
-//! Problems are collected instead of logged; the scanner logs them at debug level, since
+//! - **Include search:** A quoted `` `include `` searches the directory of the including file and
+//!   then the include directories, as in hydrolyze.
+//!   Upstream searches the directory of the top file instead of that of the including file.
+//!   Paths are normalized without accessing the file system.
+//! - **Defaults of formal arguments:** A default may have several tokens, and white space may
+//!   surround the `=`.
+//!   A default may also be empty, as in `(a=, b=)`.
+//!   Upstream always takes the one token after `=`, even if it is `,` or `)`.
+//! - **Empty actual arguments:** They take the default (IEEE 1800 22.5.1).
+//!   Upstream leaves them empty.
+//! - **Conditions:** The condition of `` `ifdef ``, `` `ifndef ``, and `` `elsif `` may be an
+//!   `ifdef_macro_expression` in parentheses (IEEE 1800-2023 22.6).
+//!   Upstream accepts only a name.
+//! - **`` `resetall ``:** Unlike in upstream, it doesn't undefine the macros (IEEE 1800 22.3).
+//! - **Macro text directly after the name:** In a `` `define `` whose name is followed by neither
+//!   white space nor `(`, the macro text starts there.
+//!   Upstream fails.
+//! - **Limits:** A directive or macro use is dropped if macros, includes, and conditional blocks
+//!   nest too deeply ([`MAX_DEPTH`]), or if macros and includes produce too many tokens
+//!   ([`MAX_TOKENS`]).
+//!   This is reported as a problem.
+//! - **Failures:** Upstream doesn't catch the exception if the file ends within a `` `pragma ``.
+//!   Here, this is a problem like any other.
+//!
+//! Problems are collected, and [`scan`](super::scan) logs them at debug level only, because
 //! hydrolyze reports the real errors.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::fmt;
 use std::hash::BuildHasher as _;
@@ -55,26 +67,29 @@ use super::tokenizer::Token;
 use super::tokenizer::TokenStream;
 use super::tokenizer::tokenize;
 
-/// How deeply macro expansions, includes, and conditional blocks may nest.
+/// The maximum nesting depth of macro expansions, includes, and conditional blocks together.
 ///
-/// Upstream relies on Python's recursion limit.
+/// Upstream has no such constant and relies on Python's recursion limit.
 const MAX_DEPTH: usize = 200;
 
-/// How many tokens the macro expansions and included files of one file may produce in total,
-/// counted at each level of nested expansions.
+/// The maximum number of tokens that all macro expansions and include files of one file may
+/// produce.
 ///
-/// This bounds the work on macros or includes that grow exponentially, such as a chain of
-/// macros that each use the previous one twice.
-/// The UVM package (`uvm_pkg.sv`) takes about 630,000.
+/// Without this limit, a short file could take practically forever, because macros can grow
+/// exponentially: for example, in a chain of macros that each use the previous one twice.
+/// Tokens of nested expansions are counted once for each level.
+/// The UVM package (`uvm_pkg.sv`) needs about 630,000 tokens.
 const MAX_TOKENS: usize = 1 << 22;
 
-/// The macros defined at a point of the preprocessing.
+/// The macros that are defined at one point of the preprocessing.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Defines {
     /// The macros by name.
     macros: FxHashMap<String, Arc<Macro>>,
-    /// The sum of the hashes of the names, which identifies the set of names (upstream's
-    /// `hash(frozenset(defines.keys()))`).
+    /// The sum of the hashes of all macro names.
+    ///
+    /// It stands for the set of names when two points of the preprocessing are compared.
+    /// Upstream uses `hash(frozenset(defines.keys()))`.
     names_hash: u64,
 }
 
@@ -84,11 +99,12 @@ impl Defines {
         Self::default()
     }
 
-    /// Defines the macro `name`, replacing a macro of that name.
+    /// Defines the macro `name`, and replaces an earlier macro of this name.
     ///
-    /// `formals` are the formal arguments in their parentheses, such as `(a, b=1)`, and `text`
-    /// is the text of the macro, as the `defines` options give them.
-    /// Formal arguments that don't parse are ignored.
+    /// The arguments have the form of the `defines` options.
+    /// `formals` contains the formal arguments with their parentheses, such as `(a, b=1)`, and
+    /// `text` is the macro text.
+    /// If `formals` can't be parsed, the macro has no formal arguments.
     pub fn define(&mut self, name: &str, formals: Option<&str>, text: &str) {
         let tokens_of = |option_text: &str| {
             let source = Arc::new(Source {
@@ -143,12 +159,12 @@ impl Defines {
         self.macros.is_empty()
     }
 
-    /// Returns the macro `name`.
+    /// Returns the macro `name`, or `None` if it isn't defined.
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<Macro>> {
         self.macros.get(name)
     }
 
-    /// Defines `macro_`, replacing a macro of its name.
+    /// Defines `macro_`, and replaces an earlier macro of the same name.
     pub(crate) fn insert(&mut self, macro_: Macro) {
         let hash = name_hash(&macro_.name);
         if self
@@ -175,7 +191,7 @@ impl fmt::Debug for Defines {
     }
 }
 
-/// Returns the hash of a macro name, a summand of [`Defines::names_hash`].
+/// Returns the hash of a macro name for [`Defines::names_hash`].
 fn name_hash(name: &str) -> u64 {
     FxBuildHasher.hash_one(name)
 }
@@ -185,7 +201,7 @@ fn name_hash(name: &str) -> u64 {
 pub(crate) struct Macro {
     /// The name.
     pub(crate) name: String,
-    /// The text, without the newline that ends it.
+    /// The macro text, without the newline that ends it.
     pub(crate) tokens: Vec<Token>,
     /// The names of the formal arguments.
     pub(crate) args: Vec<String>,
@@ -194,7 +210,7 @@ pub(crate) struct Macro {
 }
 
 impl PartialEq for Macro {
-    /// Compares the macros without the locations of their tokens.
+    /// Compares everything except the locations of the tokens.
     fn eq(&self, other: &Self) -> bool {
         let same_tokens = |left: &[Token], right: &[Token]| {
             left.len() == right.len()
@@ -222,7 +238,7 @@ impl PartialEq for Macro {
 impl Eq for Macro {}
 
 impl Macro {
-    /// Creates the macro `name` without text and arguments.
+    /// Creates a macro with the name `name`, without formal arguments and with an empty text.
     const fn empty(name: String) -> Self {
         Self {
             name,
@@ -232,7 +248,7 @@ impl Macro {
         }
     }
 
-    /// Expands the macro called by `token`, with its actual arguments from `stream`.
+    /// Expands the macro that `token` uses, and takes the actual arguments from `stream`.
     fn expand_from_stream(
         &self,
         token: &Token,
@@ -279,6 +295,9 @@ impl Macro {
     }
 
     /// Expands the macro with the actual arguments `values`.
+    ///
+    /// `previous` is the location of the macro use, which becomes a part of the location of each
+    /// token.
     fn expand(&self, values: &[Vec<Token>], previous: &Arc<Location>) -> Vec<Token> {
         let mut tokens = Vec::with_capacity(self.tokens.len());
         for token in &self.tokens {
@@ -301,9 +320,10 @@ impl Macro {
     }
 }
 
-/// Parses the actual arguments of a macro call, such as `1` and `2` in `` `macro(1, 2) ``.
+/// Parses the actual arguments of a macro use, such as `1` and `2` in `` `macro(1, 2) ``.
 ///
-/// The outer error is a problem; the inner one the end of the stream.
+/// The inner result is an error if the stream ends before the closing parenthesis.
+/// The outer result is an error if there is no argument list.
 fn parse_macro_actuals(
     macro_token: &Token,
     stream: &mut TokenStream,
@@ -321,7 +341,7 @@ fn parse_macro_actuals(
     Ok(parse_macro_values(stream))
 }
 
-/// Parses the actual arguments after the `(` of a macro call, up to its `)`.
+/// Parses the actual arguments of a macro use, from after the `(` to the closing `)`.
 fn parse_macro_values(stream: &mut TokenStream) -> Result<Vec<Vec<Token>>, Eof> {
     let mut value = Vec::new();
     let mut values = Vec::new();
@@ -351,13 +371,10 @@ fn parse_macro_values(stream: &mut TokenStream) -> Result<Vec<Vec<Token>>, Eof> 
 /// The formal arguments of a macro and their defaults.
 type Formals = (Vec<String>, Vec<Option<Vec<Token>>>);
 
-/// Parses the formal arguments of a `` `define `` from its `(` to its `)`.
+/// Parses the formal arguments of a `` `define ``, from the `(` to the closing `)`.
 ///
-/// Unlike upstream, which takes the token right after `=` for the default, white space may
-/// surround `=`, and the default runs to the next `,` or `)` outside parentheses, brackets, and
-/// braces, without trailing white space.
-/// A default may be empty, as in `(a=, b=)` (IEEE 1800 22.5.1); upstream takes the `,` or `)`
-/// for the default.
+/// A default extends to the next `,` or `)` that is outside parentheses, brackets, and braces.
+/// White space around it is dropped, and it may be empty (IEEE 1800 22.5.1).
 fn parse_formals(lpar: Token, stream: &mut TokenStream) -> Result<Formals, Eof> {
     let mut args = Vec::new();
     let mut defaults = Vec::new();
@@ -394,8 +411,7 @@ fn parse_formals(lpar: Token, stream: &mut TokenStream) -> Result<Formals, Eof> 
     Ok((args, defaults))
 }
 
-/// Returns how a token of the kind `kind` changes the nesting of parentheses, brackets, and
-/// braces.
+/// Returns how a token of the kind `kind` changes the nesting of parentheses, brackets, and braces.
 const fn nesting(kind: Kind) -> i32 {
     match kind {
         Kind::LPar | Kind::LBracket | Kind::LBrace => 1,
@@ -404,23 +420,24 @@ const fn nesting(kind: Kind) -> i32 {
     }
 }
 
-/// How serious a [`Problem`] is, as upstream logs it.
+/// The severity of a [`Problem`], which is the level at which upstream logs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Severity {
-    /// Expected in valid code, such as a macro of the simulator or a missing include file.
+    /// Something that can also happen in valid code, such as a macro that only a simulator defines,
+    /// or a missing include file.
     Debug,
     /// Invalid code.
     Warning,
-    /// A circular macro expansion or include.
+    /// A circular macro expansion or include, or an exceeded limit.
     Error,
 }
 
-/// A problem of the preprocessor or the parser, which upstream logs.
+/// A problem that the preprocessor or a finder has found.
 #[derive(Debug, Clone)]
 pub(crate) struct Problem {
     /// How serious the problem is.
     pub(crate) severity: Severity,
-    /// The message, as upstream words it.
+    /// The message, in most cases with the wording of upstream.
     pub(crate) message: String,
     /// Where the problem is.
     pub(crate) location: Location,
@@ -452,13 +469,13 @@ impl Problem {
     }
 }
 
-/// Why a directive stopped: a problem, or the end of the stream.
+/// The reason why the processing of a directive stopped early.
 enum Stop {
-    /// A problem.
+    /// The directive has a problem that must be reported.
     Problem(Problem),
-    /// The end of the stream.
+    /// The stream ended within the directive.
     Eof,
-    /// The token budget was exceeded before, which was a problem then.
+    /// The limit [`MAX_TOKENS`] is exceeded, which was already reported for an earlier directive.
     Exhausted,
 }
 
@@ -474,12 +491,15 @@ impl From<Eof> for Stop {
     }
 }
 
-/// A point of a macro expansion or include: where the call or directive is, and which macro
-/// names are defined there.
+/// A point at which a macro is expanded or a file is included.
+///
+/// If the same point occurs again within itself, the expansion or include is circular.
+/// The names of the defined macros matter too, because a file can include itself with different
+/// macros and end the recursion that way.
 struct Point {
-    /// The location of the macro call or `` `include `` directive.
+    /// The location of the macro use or the `` `include `` directive.
     location: Location,
-    /// [`Defines::names_hash`] at the point.
+    /// The value of [`Defines::names_hash`] at this point.
     names_hash: u64,
 }
 
@@ -492,27 +512,28 @@ impl Point {
 
 /// The preprocessor of one file (upstream's `VerilogPreprocessor`).
 pub(crate) struct Preprocessor<'a, R> {
-    /// The keywords to tokenize included files with.
+    /// The keywords with which include files are tokenized.
     keywords: KeywordSet,
-    /// The include directories, searched after the directory of the including file.
+    /// The include directories, which are searched after the directory of the including file.
     include_dirs: &'a [Utf8PathBuf],
-    /// Reads an included file.
+    /// Reads an include file.
     file_reader: R,
-    /// The macros defined so far.
+    /// The macros that are defined at the current point.
     pub(crate) defines: Defines,
-    /// The included files, in include order, also those not found.
+    /// The `` `include `` directives in the order in which they were processed, including those
+    /// whose file wasn't found.
     pub(crate) included: Vec<SvInclude>,
-    /// The problems, in the order they were found.
+    /// The problems in the order in which they were found.
     pub(crate) problems: Vec<Problem>,
-    /// The macro calls being expanded.
+    /// The macro uses that are being expanded, outermost first.
     macro_trace: Vec<Point>,
-    /// The `` `include `` directives being processed.
+    /// The `` `include `` directives that are being processed, outermost first.
     include_trace: Vec<Point>,
-    /// How deeply macro expansions, includes, and conditional blocks nest.
+    /// The current nesting depth of macro expansions, includes, and conditional blocks.
     depth: usize,
-    /// How many more tokens macro expansions and included files may produce.
+    /// The number of tokens that macro expansions and include files may still produce.
     pub(crate) budget: usize,
-    /// Whether the budget was exceeded.
+    /// Whether the budget was exceeded, so that this isn't reported again.
     exhausted: bool,
 }
 
@@ -520,8 +541,8 @@ impl<'a, R> Preprocessor<'a, R>
 where
     R: FnMut(&Utf8Path) -> io::Result<Arc<[u8]>>,
 {
-    /// Creates a preprocessor with the macros `defines` and the include directories
-    /// `include_dirs`, which reads included files with `file_reader`.
+    /// Creates a preprocessor that starts with the macros `defines`, and reads include files with
+    /// `file_reader`.
     pub(crate) const fn new(
         keywords: KeywordSet,
         include_dirs: &'a [Utf8PathBuf],
@@ -543,8 +564,9 @@ where
         }
     }
 
-    /// Preprocesses `tokens` of the file `current`, and returns the tokens with the directives
-    /// handled and the macros expanded.
+    /// Preprocesses `tokens`, which belong to the file `current`.
+    ///
+    /// The result contains no directives, and all macros are expanded.
     pub(crate) fn preprocess(&mut self, tokens: Vec<Token>, current: &Source) -> Vec<Token> {
         let mut stream = TokenStream::new(tokens);
         let mut result = Vec::new();
@@ -566,7 +588,7 @@ where
         result
     }
 
-    /// Handles the directive or macro call `token`.
+    /// Processes the directive or macro use `token`, and returns the tokens that replace it.
     fn directive(
         &mut self,
         token: &Token,
@@ -600,7 +622,7 @@ where
                     }
                 }
             },
-            // `resetall doesn't affect macros (IEEE 1800 22.3).
+            // IEEE 1800 22.3 says that `resetall doesn't affect macros.
             "resetall" | "celldefine" | "endcelldefine" | "nounconnected_drive" => {},
             name if self.defines.contains(name) => {
                 return self.expand_macro(token, stream, current);
@@ -612,9 +634,9 @@ where
         Ok(Vec::new())
     }
 
-    /// Enters a nested expansion, include, or conditional block at `token`.
+    /// Enters a nested macro expansion, include, or conditional block at `token`.
     ///
-    /// The caller decrements [`Self::depth`] when it leaves.
+    /// The caller must decrement [`Self::depth`] when it leaves.
     fn enter(&mut self, token: &Token) -> Result<(), Problem> {
         if self.depth >= MAX_DEPTH {
             return Err(Problem::error(
@@ -626,9 +648,9 @@ where
         Ok(())
     }
 
-    /// Takes `count` tokens of a macro expansion or included file at `token` from the budget.
+    /// Takes `count` tokens from the budget, for the macro expansion or include at `token`.
     ///
-    /// Only the first failure is a problem.
+    /// If the budget is exceeded, only the first call returns a problem.
     fn spend(&mut self, count: usize, token: &Token) -> Result<(), Stop> {
         if let Some(rest) = self.budget.checked_sub(count) {
             self.budget = rest;
@@ -645,7 +667,7 @@ where
         .into())
     }
 
-    /// Expands the macro call `macro_token`, and preprocesses the expansion.
+    /// Expands the macro that `macro_token` uses, and preprocesses the expansion.
     fn expand_macro(
         &mut self,
         macro_token: &Token,
@@ -678,8 +700,8 @@ where
         Ok(tokens)
     }
 
-    /// Handles the `` `include `` directive `token`, and returns the preprocessed tokens of the
-    /// included file.
+    /// Processes the `` `include `` directive `token`, and returns the preprocessed tokens of the
+    /// include file.
     fn include(
         &mut self,
         token: &Token,
@@ -736,7 +758,7 @@ where
             path: found.as_ref().map(|(path, _)| path.clone()),
         });
         let Some((path, contents)) = found else {
-            // Debug, since tools have many builtin include files.
+            // This is only a debug message, because simulators have many built-in include files.
             return Err(Problem::debug(
                 format!("Could not find `include file {spelling}"),
                 &file_name_token.location,
@@ -774,9 +796,10 @@ where
         Ok(tokens)
     }
 
-    /// Finds and reads the file that `` `include "spelling" `` in `current` includes.
+    /// Finds and reads the file `spelling` for an `` `include `` directive in `current`.
     ///
-    /// It searches the directory of `current`, then the include directories, as hydrolyze does.
+    /// The search starts in the directory of `current` and continues in the include directories, as
+    /// in hydrolyze.
     fn find_included_file(
         &mut self,
         spelling: &str,
@@ -802,7 +825,7 @@ where
     }
 }
 
-/// Handles a `` `define `` directive, and returns the macro it defines.
+/// Processes a `` `define `` directive, and returns the macro that it defines.
 fn define(define_token: &Token, stream: &mut TokenStream) -> Result<Macro, Problem> {
     stream.skip_while(&[Kind::Whitespace, Kind::Newline]);
     let Ok(name_token) = stream.pop() else {
@@ -831,7 +854,7 @@ fn define(define_token: &Token, stream: &mut TokenStream) -> Result<Macro, Probl
                 Problem::warning("EOF reached when parsing `define argument list", &location)
             })?
         },
-        // Upstream fails here; the text starts right after the name instead.
+        // The macro text starts directly after the name; upstream fails here.
         _ => {
             stream.unpop();
             (Vec::new(), Vec::new())
@@ -850,7 +873,7 @@ fn define(define_token: &Token, stream: &mut TokenStream) -> Result<Macro, Probl
     })
 }
 
-/// Handles an `` `undef `` directive.
+/// Processes an `` `undef `` directive.
 fn undef(
     undef_token: &Token,
     stream: &mut TokenStream,
@@ -878,8 +901,9 @@ fn undef(
     Ok(())
 }
 
-/// Handles an `` `ifdef `` or `` `ifndef `` directive up to its `` `endif ``, and returns the
-/// tokens of the branch taken, not yet preprocessed.
+/// Processes an `` `ifdef `` or `` `ifndef `` directive up to its `` `endif ``.
+///
+/// Returns the tokens of the branch that is taken, which still have to be preprocessed.
 fn if_statement(
     if_token: &Token,
     stream: &mut TokenStream,
@@ -918,11 +942,11 @@ fn if_statement(
     Ok(result)
 }
 
-/// Reads the condition of the conditional directive `directive`, skips the newlines after it,
-/// and returns `true` if the branch of the directive is taken.
+/// Reads the condition of `directive` and the newlines after it, and returns whether it holds.
 ///
+/// For `` `ifndef ``, the result is negated.
 /// The condition is a macro name, or an `ifdef_macro_expression` in parentheses (IEEE 1800-2023
-/// 22.6), such as `(A && !(B || C))`; upstream knows only names.
+/// 22.6), for example `(A && !(B || C))`.
 fn condition(directive: &Token, stream: &mut TokenStream, defines: &Defines) -> Result<bool, Stop> {
     stream.skip_while(&[Kind::Whitespace]);
     let arg = stream.pop()?;
@@ -964,16 +988,17 @@ enum Condition {
     Close,
 }
 
-/// Reads an `ifdef_macro_expression` after its `(` up to the matching `)`, and returns its
-/// operands and operators, starting with the `(`.
+/// Reads an `ifdef_macro_expression` whose opening `(` was already consumed.
 ///
-/// Returns `None`, without consuming the newline, if the expression has a token that can't be in
-/// it, ends at a newline, or nests parentheses more than [`MAX_DEPTH`] deep.
+/// Returns its operands and operators, from the opening `(` to the matching `)`.
+/// The result is `None` if the expression contains an invalid token or a newline, or if its
+/// parentheses nest more than [`MAX_DEPTH`] deep.
+/// A newline isn't consumed.
 fn condition_operands(
     stream: &mut TokenStream,
     defines: &Defines,
 ) -> Result<Option<Vec<Condition>>, Eof> {
-    /// Pops the next token if it is the punctuation `text`, and returns `true` if it was.
+    /// Consumes the next token if it is the punctuation `text`, and returns whether it was.
     fn next_is(stream: &mut TokenStream, text: &[u8]) -> Result<bool, Eof> {
         let token = stream.pop()?;
         let is = token.kind == Kind::Other && token.text() == text;
@@ -1017,28 +1042,28 @@ fn condition_operands(
     Ok(Some(operands))
 }
 
-/// Evaluates the parenthesized `ifdef_macro_expression` `operands`, or returns `None` if it is
-/// malformed.
+/// Evaluates the `ifdef_macro_expression` `operands`, or returns `None` if it is malformed.
 ///
-/// The operators bind as in IEEE 1800 11.3.2: `!` most tightly, then `&&`, then `||`, then `->`
-/// and `<->`, which are right associative.
-/// Only parentheses recurse, and [`condition_operands`] limits their nesting.
+/// The precedence of the operators is that of IEEE 1800 11.3.2: `!` binds most tightly, then `&&`,
+/// then `||`, and then `->` and `<->`, which are right associative.
+///
+/// The evaluation is recursive only for parentheses, whose nesting [`condition_operands`] limits.
 fn evaluate_condition(operands: &[Condition]) -> Option<bool> {
     /// A parser and evaluator of the operands.
     struct Evaluator<'a> {
         /// The operands and operators.
         operands: &'a [Condition],
-        /// The index of the next one.
+        /// The index of the next operand or operator.
         position: usize,
     }
 
     impl Evaluator<'_> {
-        /// Returns the next operand or operator.
+        /// Returns the next operand or operator without consuming it.
         fn peek(&self) -> Option<Condition> {
             self.operands.get(self.position).copied()
         }
 
-        /// Evaluates `or { (-> | <->) or }`, right associative.
+        /// Evaluates `or { (-> | <->) or }`, with right-associative operators.
         fn implication(&mut self) -> Option<bool> {
             let mut values = vec![self.or()?];
             let mut operators = Vec::new();
@@ -1111,7 +1136,7 @@ fn evaluate_condition(operands: &[Condition]) -> Option<bool> {
     (evaluator.position == operands.len()).then_some(value)
 }
 
-/// Skips a protected region up to `` `pragma protect end_protected ``.
+/// Skips a protected region, including the `` `pragma protect end_protected `` that ends it.
 fn skip_protected_region(stream: &mut TokenStream) -> Result<(), Eof> {
     while !stream.eof() {
         stream.skip_while(&[Kind::Whitespace]);
@@ -1129,7 +1154,9 @@ fn skip_protected_region(stream: &mut TokenStream) -> Result<(), Eof> {
     Ok(())
 }
 
-/// Removes `.` and resolves `..` in `path` without touching the file system, as hydrolyze does.
+/// Removes `.` and `..` from `path` as far as possible, without accessing the file system.
+///
+/// This is how hydrolyze normalizes paths too.
 fn normalize(path: &Utf8Path) -> Utf8PathBuf {
     let mut result = Utf8PathBuf::new();
     for component in path.components() {

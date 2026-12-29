@@ -2,20 +2,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The lexer of the Verilog scanner, its keyword table, and the token stream.
+//! The lexer of the SystemVerilog scanner, with its keyword table, and the token stream.
 //!
-//! A port of `vunit/parsing/verilog/tokenizer.py` and `tokens.py`, with the parts of
+//! This is a port of `vunit/parsing/verilog/tokenizer.py` and `tokens.py`, and of the parts of
 //! `vunit/parsing/tokenizer.py` that they use (`Token`, `TokenStream`, and the locations).
-//! The lexer works on bytes and tries the token kinds in upstream's order: a directive, a string
-//! literal, a line comment, an identifier, an escaped newline (dropped), a newline, white space,
-//! a block comment, punctuation, and any other character.
-//! Like upstream, which reads files with universal newlines, `\r\n` and a lone `\r` are
-//! newlines.
 //!
-//! A token refers to its text in its [`Source`] by a byte range, and its [`Location`] chains the
-//! macro calls and `` `include `` directives that brought it in, as upstream's locations do.
+//! The lexer works on bytes.
+//! It tries the kinds of tokens in the same order as upstream: directive, string literal, line
+//! comment, identifier, escaped newline (which is dropped), newline, white space, block comment,
+//! punctuation, and any other character.
+//! Not only `\n`, but also `\r\n` and a lone `\r` are newlines, because upstream reads files with
+//! universal newlines.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! A token doesn't contain its text, but refers to a byte range of its [`Source`].
+//! Its [`Location`] also has the chain of the macro uses and `` `include `` directives through
+//! which the token got into the file.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -23,7 +24,7 @@ use std::sync::Arc;
 
 use camino::Utf8PathBuf;
 
-/// The keywords that the lexer recognizes.
+/// The set of keywords that the lexer recognizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KeywordSet {
     /// The keywords of IEEE 1800, for SystemVerilog files.
@@ -31,13 +32,13 @@ pub enum KeywordSet {
     Sv,
     /// The keywords of IEEE 1364-2005, for Verilog files.
     ///
-    /// The keywords that only IEEE 1800 reserves, such as `package`, `import`, and `interface`,
-    /// are identifiers.
+    /// Words that only IEEE 1800 reserves, such as `package`, `import`, and `interface`, are
+    /// identifiers.
     Verilog1364,
 }
 
 impl KeywordSet {
-    /// Returns the kind of the identifier or keyword `text`.
+    /// Returns the kind of the word `text`, which is either a keyword or an identifier.
     pub(crate) fn classify(self, text: &[u8]) -> Kind {
         let Ok(index) = KEYWORDS.binary_search_by(|(keyword, _)| keyword.as_bytes().cmp(text))
         else {
@@ -51,7 +52,9 @@ impl KeywordSet {
     }
 }
 
-/// A keyword that the scanner treats specially; all others are [`Keyword::Other`].
+/// A keyword.
+///
+/// Only the keywords that the scanner needs have a variant of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keyword {
     /// `automatic`
@@ -99,7 +102,7 @@ pub(crate) enum Keyword {
 }
 
 impl Keyword {
-    /// Returns the keyword of the reserved word `text`.
+    /// Returns the variant for the reserved word `text`.
     fn from_text(text: &str) -> Self {
         match text {
             "automatic" => Self::Automatic,
@@ -129,13 +132,14 @@ impl Keyword {
 
 /// The kind of a token.
 ///
-/// Upstream gives every keyword a kind of its own; here, the keywords that the scanner doesn't
-/// treat specially share [`Keyword::Other`], and the text tells them apart.
-/// Unlike upstream, where the keyword `string` and string literals share a kind, the keyword is
-/// a keyword.
+/// Upstream has a separate kind for each keyword.
+/// Here, all keywords that the scanner doesn't need are [`Keyword::Other`], and only their text
+/// differs.
+/// The keyword `string` has the kind of a keyword, whereas upstream gives it the same kind as
+/// string literals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// A compiler directive or macro call: `` ` `` and an identifier.
+    /// A compiler directive or a macro use, that is, a `` ` `` and an identifier.
     Preprocessor,
     /// A string literal.
     String,
@@ -173,31 +177,32 @@ pub(crate) enum Kind {
     RBrace,
     /// `,`
     Comma,
-    /// Any other character.
+    /// Any other character, including operators.
     Other,
-    /// A keyword of the [`KeywordSet`] of the lexer.
+    /// A keyword of the [`KeywordSet`] that the lexer uses.
     Keyword(Keyword),
 }
 
 impl Kind {
-    /// Returns `true` for identifiers and keywords, the tokens that can name a design element.
+    /// Returns `true` for identifiers and keywords.
+    ///
+    /// The scanner accepts both as names of design elements.
     pub(crate) const fn is_name(self) -> bool {
         matches!(self, Self::Identifier | Self::Keyword(_))
     }
 }
 
-/// A text that tokens refer to: a file, or the text of a macro defined by an option.
+/// A text to which tokens refer: a file, or the text of a macro that an option defines.
 #[derive(Debug)]
 pub(crate) struct Source {
-    /// The path of the file, or `None` for the text of a macro defined by an option.
+    /// The path of the file, or `None` for the text of a macro that an option defines.
     pub(crate) path: Option<Utf8PathBuf>,
     /// The bytes of the text.
     pub(crate) contents: Arc<[u8]>,
 }
 
 impl Source {
-    /// Returns `true` if `self` and `other` are the same text: the same file, or the same macro
-    /// text.
+    /// Returns `true` if `self` and `other` are the same file or the same macro text.
     fn is_same(&self, other: &Self) -> bool {
         match (&self.path, &other.path) {
             (Some(path), Some(other_path)) => path == other_path,
@@ -206,15 +211,17 @@ impl Source {
     }
 }
 
-/// Where a token is: its bytes in its source, and where the macro call or `` `include ``
-/// directive that brought it in is (upstream's `previous`).
+/// The location of a token, and how the token got there.
 #[derive(Debug, Clone)]
 pub(crate) struct Location {
     /// The source of the token.
     pub(crate) source: Arc<Source>,
-    /// The bytes of the token in its source.
+    /// The byte range of the token in its source.
     pub(crate) range: Range<usize>,
-    /// The location of the macro call or `` `include `` directive that brought the token in.
+    /// The location of the macro use or `` `include `` directive that inserted the token.
+    ///
+    /// It can have a `previous` location too, so the locations form a chain.
+    /// The chain ends at the file that is scanned.
     pub(crate) previous: Option<Arc<Self>>,
 }
 
@@ -232,19 +239,21 @@ impl Location {
         }
     }
 
-    /// Returns `true` if `self` and `other` are at the same bytes of the same source, regardless
-    /// of their chains (upstream compares `strip_previous` of both).
+    /// Returns `true` if `self` and `other` have the same byte range in the same source.
+    ///
+    /// The chains aren't compared (upstream applies `strip_previous` to both).
     pub(crate) fn is_same_point(&self, other: &Self) -> bool {
         self.range == other.range && self.source.is_same(&other.source)
     }
 
-    /// Returns `true` if the token is spelled in `source` itself, not brought in by a macro call
-    /// or an `` `include `` directive.
+    /// Returns `true` if the token is written in `source` itself.
+    ///
+    /// This isn't the case if a macro use or an `` `include `` directive inserted it.
     pub(crate) fn is_spelled_in(&self, source: &Arc<Source>) -> bool {
         self.previous.is_none() && Arc::ptr_eq(&self.source, source)
     }
 
-    /// Describes the location and its chain, innermost first, as `path:line` items.
+    /// Describes the location and its chain as `path:line` items, innermost first.
     pub(crate) fn describe(&self) -> String {
         let mut description = self.describe_one();
         let mut previous = self.previous.as_deref();
@@ -256,7 +265,7 @@ impl Location {
         description
     }
 
-    /// Describes the location without its chain as `path:line`.
+    /// Describes the location as `path:line`, without its chain.
     fn describe_one(&self) -> String {
         let contents = &self.source.contents;
         let end = self.range.start.min(contents.len());
@@ -270,20 +279,21 @@ impl Location {
     }
 }
 
-/// A token: its kind and its location.
+/// A token, which consists of its kind and its location.
 #[derive(Debug, Clone)]
 pub(crate) struct Token {
     /// The kind of the token.
     pub(crate) kind: Kind,
-    /// Where the token is.
+    /// The location of the token.
     pub(crate) location: Location,
 }
 
 impl Token {
-    /// Returns the raw bytes of the value of the token.
+    /// Returns the value of the token as raw bytes.
     ///
-    /// The value of a directive leaves out the `` ` ``, that of a string literal its quotes,
-    /// that of a comment its delimiters; newlines and punctuation have an empty value.
+    /// The value doesn't include the `` ` `` of a directive, the quotes of a string literal, or the
+    /// delimiters of a comment.
+    /// Newlines and punctuation have an empty value.
     pub(crate) fn text(&self) -> &[u8] {
         let Range { start, end } = self.location.range;
         let (start, end) = match self.kind {
@@ -309,9 +319,9 @@ impl Token {
         &self.location.source.contents[start..end]
     }
 
-    /// Returns the value of the token as upstream has it.
+    /// Returns the value of the token in the same form as upstream.
     ///
-    /// In a string literal, escaped newlines are removed and `\"` becomes `"`.
+    /// In a string literal, escaped newlines are removed, and `\"` becomes `"`.
     pub(crate) fn value(&self) -> Cow<'_, str> {
         let text = self.text();
         if self.kind == Kind::String && text.contains(&b'\\') {
@@ -324,7 +334,7 @@ impl Token {
         String::from_utf8_lossy(text)
     }
 
-    /// Returns `true` if the token is the directive or macro call `name`.
+    /// Returns `true` if the token is the directive or macro use `name`.
     pub(crate) fn is_directive(&self, name: &str) -> bool {
         self.kind == Kind::Preprocessor && self.text() == name.as_bytes()
     }
@@ -346,9 +356,10 @@ fn replace(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     result
 }
 
-/// Splits the text of `source` into tokens, with `previous` as the end of each token's chain.
+/// Splits the text of `source` into tokens, and drops escaped newlines.
 ///
-/// Escaped newlines are dropped, as upstream drops them.
+/// `previous` is the location of the `` `include `` directive through which `source` is read, if
+/// there is one.
 pub(crate) fn tokenize(
     source: &Arc<Source>,
     keywords: KeywordSet,
@@ -375,11 +386,12 @@ pub(crate) fn tokenize(
     tokens
 }
 
-/// Lexes the token at `start` of `contents`, and returns its kind, `None` for an escaped
-/// newline, and its end.
+/// Reads the token that starts at `start`, and returns its kind and its end.
 ///
-/// `comments_end` is `false` once a `/*` had no `*/` after it, so that the lexer doesn't search
-/// the rest of the text again for the next `/*`.
+/// The kind is `None` for an escaped newline.
+///
+/// The function sets `comments_end` to `false` when it finds a `/*` without a `*/` after it.
+/// Later calls then don't search the rest of the text again, which would take quadratic time.
 fn lex(
     contents: &[u8],
     start: usize,
@@ -447,7 +459,7 @@ fn lex(
         b'}' => Kind::RBrace,
         b',' => Kind::Comma,
         _ => {
-            // One character, with the continuation bytes of its UTF-8 encoding.
+            // Take one whole character, including the continuation bytes of its UTF-8 encoding.
             let length = 1 + contents[start + 1..]
                 .iter()
                 .take_while(|byte| (0x80..0xc0).contains(*byte))
@@ -459,7 +471,7 @@ fn lex(
     (Some(kind), start + 1)
 }
 
-/// Returns the end of the newline at `start`: `\r\n`, `\n`, or `\r`.
+/// Returns the end of the newline (`\r\n`, `\n`, or `\r`) that starts at `start`.
 fn newline_end(contents: &[u8], start: usize) -> usize {
     if contents[start] == b'\r' && contents.get(start + 1) == Some(&b'\n') {
         start + 2
@@ -468,8 +480,9 @@ fn newline_end(contents: &[u8], start: usize) -> usize {
     }
 }
 
-/// Returns the end of the string literal whose text starts at `start`: after the first `"`
-/// that doesn't follow a `\`.
+/// Returns the end of the string literal whose text starts at `start`.
+///
+/// The literal ends with the first `"` that doesn't follow a `\`.
 fn string_end(contents: &[u8], start: usize) -> Option<usize> {
     (start..contents.len())
         .find(|&index| contents[index] == b'"' && contents[index - 1] != b'\\')
@@ -491,17 +504,17 @@ pub(crate) struct TokenStream {
     index: usize,
 }
 
-/// The end of a [`TokenStream`] was reached (upstream's `EOFException`).
+/// The error for reaching the end of a [`TokenStream`] (upstream's `EOFException`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Eof;
 
 impl TokenStream {
-    /// Creates the stream of `tokens`.
+    /// Creates a stream of `tokens`.
     pub(crate) const fn new(tokens: Vec<Token>) -> Self {
         Self { tokens, index: 0 }
     }
 
-    /// Returns `true` if every token has been popped.
+    /// Returns `true` if the end of the stream is reached.
     pub(crate) const fn eof(&self) -> bool {
         self.index >= self.tokens.len()
     }
@@ -511,7 +524,7 @@ impl TokenStream {
         self.index
     }
 
-    /// Skips tokens of the kinds `kinds`, and returns the index of the current token.
+    /// Skips the tokens that have one of `kinds`, and returns the index of the first other token.
     pub(crate) fn skip_while(&mut self, kinds: &[Kind]) -> usize {
         while self
             .tokens
@@ -523,7 +536,8 @@ impl TokenStream {
         self.index
     }
 
-    /// Skips tokens until one of the kinds `kinds`, and returns the index of the current token.
+    /// Skips the tokens up to the next one that has one of `kinds`, and returns the index of that
+    /// token.
     pub(crate) fn skip_until(&mut self, kinds: &[Kind]) -> usize {
         while self
             .tokens
@@ -542,19 +556,20 @@ impl TokenStream {
         Ok(token)
     }
 
-    /// Steps back to the token popped last.
+    /// Steps back by one token, so that the next [`pop`](Self::pop) returns the same token again.
     pub(crate) const fn unpop(&mut self) {
         self.index -= 1;
     }
 
-    /// Returns the tokens from `start` to `end`.
+    /// Returns the tokens from `start` up to, but not including, `end`.
     pub(crate) fn slice(&self, start: usize, end: usize) -> Vec<Token> {
         self.tokens[start..end].to_vec()
     }
 }
 
-/// The reserved words of IEEE 1800-2023 (Annex B) in byte order, each with whether IEEE
-/// 1364-2005 reserves it too.
+/// The reserved words of IEEE 1800-2023 (Annex B), in byte order.
+///
+/// The second value tells whether IEEE 1364-2005 reserves the word too.
 const KEYWORDS: [(&str, bool); 248] = [
     ("accept_on", false),
     ("alias", false),

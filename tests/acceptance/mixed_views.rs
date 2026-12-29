@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! `tests/acceptance/mixed_views`: VHDL and SystemVerilog that name each other's design units
-//! through their views, across libraries.
+//! The project in `tests/acceptance/mixed_views`, in which VHDL and SystemVerilog name each other's
+//! design units.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! A unit is visible to the other language through its *view*, a design unit that the analyzer
+//! generates in that language.
 
 use risim_vunit_frontend::TestOutcome;
 use risim_vunit_frontend::spec::ProjectSpec;
@@ -13,12 +14,13 @@ use risim_vunit_frontend::spec::ProjectSpec;
 use crate::harness;
 use crate::harness::RisimDeviations;
 
-/// A VHDL testbench in library `tb` instantiates the module `rtl.Counter` as
-/// `entity rtl.counter` and uses the SystemVerilog package `rtl.types_pkg`; the module imports
-/// the VHDL package `cfg.Cfg_Pkg`.
+/// Checks that the libraries are compiled in the order that the views need: `cfg`, `rtl`, `tb`.
 ///
-/// No `sv-libraries` option names `cfg`, so the testbench passes only if VUnit derives it for
-/// `rtl` and compiles the libraries in the order that the views need: `cfg`, `rtl`, `tb`.
+/// A VHDL testbench in library `tb` instantiates the SystemVerilog module `rtl.Counter` as
+/// `entity rtl.counter`, and uses the SystemVerilog package `rtl.types_pkg`.
+/// The module imports the VHDL package `cfg.Cfg_Pkg`.
+///
+/// No `sv-libraries` option of `rtl` names `cfg`, so the frontend has to derive this dependency.
 pub async fn mixed_views() {
     let runtime = harness::runtime().await;
     let root = harness::Root::new();

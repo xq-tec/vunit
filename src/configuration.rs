@@ -2,20 +2,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Configurations of testbenches and tests: generics, simulation options, attributes and the
-//! VHDL configuration to elaborate.
+//! Configurations of testbenches and tests.
 //!
-//! A port of `configuration.py` without `pre_config` and `post_check` hooks. VUnit changes
-//! configurations through imperative setters; here, [`ConfigurationSet`] applies the
-//! declarative [`ConfigurationSpec`]s of a [`ProjectSpec`](crate::spec::ProjectSpec) in order.
+//! A *configuration* sets the generics, simulation options, and attributes for a run of a test, and
+//! optionally the VHDL configuration to elaborate.
+//! This module is a port of `configuration.py`, without the hooks `pre_config` and `post_check`.
+//! In VUnit, a script changes the configurations by calling setters.
+//! Here, a [`ProjectSpec`](crate::spec::ProjectSpec) declares them as [`ConfigurationSpec`]s, which
+//! are applied to a [`ConfigurationSet`] in order.
 //!
 //! Differences from VUnit:
 //!
-//! - Generic names are compared case-insensitively, since VHDL identifiers are.
-//! - A `fail_on_warning` attribute of a configuration only affects that configuration; VUnit
-//!   applies it to the whole testbench. `run_all_in_same_sim` is ignored.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! - Names of generics are compared case-insensitively, because VHDL identifiers are.
+//! - The attribute `fail_on_warning` of a configuration affects only that configuration. In VUnit,
+//!   it affects the whole testbench.
+//! - The attribute `run_all_in_same_sim` is ignored.
 
 use std::collections::BTreeMap;
 
@@ -31,10 +32,11 @@ use crate::spec::SimOptions;
 /// The attribute that makes warnings stop the simulation.
 pub const FAIL_ON_WARNING: &str = "fail_on_warning";
 
-/// The attribute that runs all tests of a testbench in one simulation; ignored.
+/// The attribute that makes VUnit run all tests of a testbench in one simulation; it is ignored
+/// here.
 pub const RUN_ALL_IN_SAME_SIM: &str = "run_all_in_same_sim";
 
-/// Whether `name` is a user attribute (starting with `.`).
+/// Returns whether `name` is the name of a user attribute, which starts with `.`.
 pub fn is_user_attribute(name: &str) -> bool {
     name.starts_with('.')
 }
@@ -46,9 +48,9 @@ pub struct TestbenchInfo<'a> {
     pub library: &'a str,
     /// The entity or module name.
     pub name: &'a str,
-    /// What the testbench is, for messages: `entity` or `module`.
+    /// The word for the testbench in messages: `entity` or `module`.
     pub kind: &'static str,
-    /// What its generics are called, for messages: `generic` or `parameter`.
+    /// The word for its generics in messages: `generic` or `parameter`.
     pub generic_word: &'static str,
     /// The lowercase names of the testbench's generics or parameters.
     pub generic_names: &'a [String],
@@ -57,8 +59,7 @@ pub struct TestbenchInfo<'a> {
 }
 
 impl TestbenchInfo<'_> {
-    /// Whether the testbench declares the generic or parameter `name` (compared
-    /// case-insensitively).
+    /// Returns whether the testbench declares the generic or parameter `name`, ignoring case.
     pub fn has_generic(&self, name: &str) -> bool {
         self.generic_names
             .iter()
@@ -66,19 +67,20 @@ impl TestbenchInfo<'_> {
     }
 }
 
-/// A configuration of a testbench or test: one simulation run per test.
+/// A configuration of a testbench or test.
+///
+/// A testbench runs each of its tests once per configuration, each time in a simulation of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Configuration {
-    /// The name, which becomes part of the testcase names; `None` for the default
-    /// configuration.
+    /// The name, which becomes part of the testcase names; `None` for the default configuration.
     pub name: Option<String>,
-    /// Generic values.
+    /// The values of the generics, by name.
     pub generics: BTreeMap<String, String>,
-    /// Simulation options on top of the project's.
+    /// Simulation options, which override those of the project.
     pub sim_options: SimOptions,
-    /// User attributes (names starting with `.`) and their values.
+    /// The user attributes, whose names start with `.`, and their values.
     pub attributes: BTreeMap<String, String>,
-    /// A VHDL configuration to elaborate instead of the testbench entity.
+    /// The VHDL configuration to elaborate instead of the testbench entity.
     pub vhdl_configuration_name: Option<String>,
     /// The directory of the testbench file.
     pub tb_path: Utf8PathBuf,
@@ -87,7 +89,8 @@ pub struct Configuration {
 impl Configuration {
     /// Creates the default configuration of a testbench.
     ///
-    /// The `tb_path` generic is set if the testbench declares it.
+    /// If the testbench declares the generic `tb_path`, it is set to the directory of the
+    /// testbench.
     pub fn default_for(testbench: &TestbenchInfo<'_>) -> Self {
         let tb_path = testbench
             .file
@@ -107,7 +110,7 @@ impl Configuration {
         }
     }
 
-    /// Whether this is the default configuration.
+    /// Returns whether this is the default configuration.
     pub const fn is_default(&self) -> bool {
         self.name.is_none()
     }
@@ -116,7 +119,8 @@ impl Configuration {
     ///
     /// # Errors
     ///
-    /// Returns a warning, and leaves the generics unchanged, if the testbench doesn't declare it.
+    /// Returns a warning if the testbench doesn't declare the generic, and leaves the generics
+    /// unchanged.
     pub fn set_generic(
         &mut self,
         testbench: &TestbenchInfo<'_>,
@@ -134,20 +138,21 @@ impl Configuration {
                 testbench.generic_names.join(", ")
             )));
         }
-        // A generic set with a different case replaces the existing value.
+        // The name may differ in case from the one that is already set.
         self.generics
             .retain(|existing, _| !existing.eq_ignore_ascii_case(name));
         self.generics.insert(name.to_owned(), value.to_owned());
         Ok(())
     }
 
-    /// The lowest assertion severity that stops the simulation, if this configuration sets it.
+    /// Returns the lowest assertion severity that stops the simulation, if this configuration sets
+    /// it.
     pub const fn vhdl_assert_stop_level(&self) -> Option<AssertLevel> {
         self.sim_options.vhdl_assert_stop_level
     }
 }
 
-/// Formats a directory for a generic: forward slashes and a trailing `/`, as VUnit does.
+/// Formats a directory as the value of a generic, with forward slashes and a trailing `/`.
 pub fn directory_generic(path: &Utf8Path) -> String {
     let mut value = path.as_str().replace('\\', "/");
     if !value.ends_with('/') {
@@ -156,16 +161,16 @@ pub fn directory_generic(path: &Utf8Path) -> String {
     value
 }
 
-/// A configuration can't be added.
+/// The reason why a configuration can't be added.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigurationError {
-    /// Configuration names must be non-empty.
+    /// The name is empty.
     #[error("illegal configuration name '': must be a non-empty string")]
     EmptyName,
-    /// Configuration names must be unique per testbench or test.
+    /// The testbench or test already has a configuration with this name.
     #[error("configuration name '{0}' already defined")]
     Duplicate(String),
-    /// Attributes of configurations must be user attributes.
+    /// The configuration has an attribute that isn't a user attribute.
     #[error("invalid attribute '{0}': attributes of configurations must start with '.'")]
     InvalidAttribute(String),
 }
@@ -184,12 +189,14 @@ impl ConfigurationSet {
         }
     }
 
-    /// All configurations, the default first.
+    /// Returns all configurations, with the default configuration first.
     pub fn all(&self) -> &[Configuration] {
         &self.configurations
     }
 
-    /// The configurations to run: the default configuration is dropped if there are others.
+    /// Returns the configurations to run.
+    ///
+    /// The default configuration runs only if there are no others.
     pub const fn to_run(&self) -> &[Configuration] {
         match self.configurations.as_slice() {
             [default] => std::slice::from_ref(default),
@@ -202,7 +209,8 @@ impl ConfigurationSet {
     ///
     /// # Errors
     ///
-    /// Returns a warning, and leaves the generics unchanged, if the entity doesn't declare it.
+    /// Returns a warning if the testbench doesn't declare the generic, and leaves the generics
+    /// unchanged.
     pub fn set_generic(
         &mut self,
         testbench: &TestbenchInfo<'_>,
@@ -229,14 +237,15 @@ impl ConfigurationSet {
         }
     }
 
-    /// Adds a configuration that starts as a copy of the default configuration
-    /// (`ConfigurationVisitor.add_config`).
+    /// Adds a configuration that starts as a copy of the default configuration.
     ///
-    /// Generics the entity doesn't declare are skipped, and returned as warnings.
+    /// Generics that the testbench doesn't declare are skipped, and a warning is returned for each.
+    /// This is `ConfigurationVisitor.add_config` of VUnit.
     ///
     /// # Errors
     ///
-    /// Fails if the name is empty or already used, or if an attribute isn't a user attribute.
+    /// Fails if the name is empty or already used, or if an attribute has no special meaning and
+    /// isn't a user attribute.
     pub fn add(
         &mut self,
         testbench: &TestbenchInfo<'_>,
@@ -258,8 +267,8 @@ impl ConfigurationSet {
         for (name, value) in &spec.attributes {
             match name.as_str() {
                 FAIL_ON_WARNING => {
-                    // An empty value means the attribute is set without a value, as in a source
-                    // comment; only `false` disables it.
+                    // An attribute in a source comment has no value, which is an empty string here.
+                    // Only the value `false` turns the attribute off.
                     let level = if value.eq_ignore_ascii_case("false") {
                         AssertLevel::Error
                     } else {

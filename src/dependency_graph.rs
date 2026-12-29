@@ -4,10 +4,11 @@
 
 //! A directed graph of dependencies with deterministic topological sorting.
 //!
-//! A port of `dependency_graph.py`. Unlike VUnit, ties in the topological order are broken by
-//! insertion order instead of by sorting the nodes, and only sorting reports cycles.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! This is a port of `dependency_graph.py`, with two differences.
+//! If several nodes could come next in the topological order, the one that was added first does;
+//! VUnit sorts the nodes instead.
+//! Cycles are reported only by [`toposort`](DependencyGraph::toposort), so the queries also work on
+//! a graph with cycles.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -24,19 +25,20 @@ use thiserror::Error;
 pub struct DependencyGraph<N> {
     nodes: Vec<N>,
     indices: FxHashMap<N, usize>,
-    /// Dependents of each node, in insertion order.
+    /// The nodes that depend on each node, in insertion order.
     forward: Vec<Vec<usize>>,
-    /// Dependencies of each node, in insertion order.
+    /// The dependencies of each node, in insertion order.
     backward: Vec<Vec<usize>>,
     edges: FxHashSet<(usize, usize)>,
 }
 
-/// A dependency cycle; the path starts and ends with the same node.
+/// A dependency cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("circular dependency")]
 pub struct CircularDependency<N> {
-    /// The nodes of the cycle, each depending on the previous one, with the first node repeated
-    /// at the end.
+    /// The nodes of the cycle, each of which depends on the previous one.
+    ///
+    /// The first node is repeated at the end.
     pub path: Vec<N>,
 }
 
@@ -58,7 +60,7 @@ impl<N: Copy + Eq + Hash> DependencyGraph<N> {
         Self::default()
     }
 
-    /// Adds a node; adding a node twice has no effect.
+    /// Adds a node, unless the graph already contains it.
     pub fn add_node(&mut self, node: N) {
         self.index_of(node);
     }
@@ -72,7 +74,7 @@ impl<N: Copy + Eq + Hash> DependencyGraph<N> {
         })
     }
 
-    /// Records that `dependent` depends on `dependency`, adding missing nodes.
+    /// Records that `dependent` depends on `dependency`, and adds missing nodes.
     ///
     /// Returns `false` if the edge already existed.
     pub fn add_dependency(&mut self, dependency: N, dependent: N) -> bool {
@@ -86,19 +88,20 @@ impl<N: Copy + Eq + Hash> DependencyGraph<N> {
         true
     }
 
-    /// The nodes in insertion order.
+    /// Returns the nodes in insertion order.
     pub fn nodes(&self) -> &[N] {
         &self.nodes
     }
 
-    /// Whether the graph contains `node`.
+    /// Returns whether the graph contains `node`.
     pub fn contains(&self, node: N) -> bool {
         self.indices.contains_key(&node)
     }
 
     /// Sorts the nodes so that every node comes after its dependencies.
     ///
-    /// Among the nodes whose dependencies are all placed, the one added first comes next.
+    /// If the dependencies of several nodes are already placed, the node that was added first comes
+    /// next.
     ///
     /// # Errors
     ///
@@ -128,10 +131,10 @@ impl<N: Copy + Eq + Hash> DependencyGraph<N> {
         }
     }
 
-    /// Finds a cycle among the nodes that toposort couldn't place.
+    /// Finds a cycle among the nodes that [`toposort`](Self::toposort) couldn't place.
     ///
-    /// Each unplaced node has an unplaced dependency, so walking dependencies from one of them
-    /// must reach a node twice.
+    /// Each of these nodes has a dependency that couldn't be placed either.
+    /// Following such dependencies from node to node therefore reaches a node twice.
     fn find_cycle(&self, missing: &[usize]) -> CircularDependency<N> {
         let unplaced = |index: usize| missing[index] > 0;
         let mut walk = Vec::new();
@@ -139,7 +142,8 @@ impl<N: Copy + Eq + Hash> DependencyGraph<N> {
         let mut current = (0..self.nodes.len()).find(|&index| unplaced(index));
         while let Some(index) = current {
             if let Some(&start) = position_in_walk.get(&index) {
-                // The walk goes against the edges; reverse it so each node depends on the previous.
+                // The walk goes from dependents to dependencies, but the path of the error goes the
+                // other way.
                 let mut cycle: Vec<usize> = walk[start..].to_vec();
                 cycle.reverse();
                 let first = cycle

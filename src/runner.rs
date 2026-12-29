@@ -57,8 +57,6 @@
 //! - The seed `last` (the seed of the testcase's last result) instead of `repeat`.
 //! - Problems that prevent a simulation (unsupported standard, spawn failure, output directory
 //!   errors) fail the test, are written to its `output.txt`, and are reported as diagnostics.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::any::Any;
 use std::collections::BTreeMap;
