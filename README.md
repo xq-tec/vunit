@@ -116,6 +116,7 @@ version = "1.4"
   The scan of the files evaluates the directives too (`vhdl_conditional`), so that design units and tests in excluded text aren't found.
 - `vhdl-standard` is the standard of the library's VHDL files, `"2008"` (the default) or `"2019"`: `--std` for analysis.
   An element of `files` can also be a table, `{ path = "ip/*.vhd", vhdl-standard = "2008" }`, whose standard goes over the library's for the VHDL files that match, also for those that another pattern of the library collects (`--std-file`); two tables that give a file different standards are an error.
+  With `"2019"` for the project, VUnit's own files are VHDL-2019 too, and the messages of its logs and checks name the file and line of the call (`location_pkg-body-2019p.vhd`), as those of upstream do; a library's or file's `"2019"` doesn't change VUnit's files.
   Until riSim's support of VHDL-2019 is complete, only builds with debug assertions take `"2019"` (`simulator::check_standard`).
 
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
