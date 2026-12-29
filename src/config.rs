@@ -102,6 +102,9 @@
 //!   ([`ProjectSpec::vhdl_standard`], [`LibrarySpec::Sources`]); a value that
 //!   [`simulator::check_standard`] rejects is an error, so VHDL-2019 is only available in builds
 //!   with debug assertions, until riSim's support is complete;
+//! - `integer-bits`, 32 or 64, is the number of bits of the type `INTEGER` in all libraries
+//!   ([`ProjectSpec::integer_width`]), project level only; 64 is only available where VHDL-2019 is
+//!   ([`simulator::check_integer_width`]);
 //! - `vhdl-defines` is a table of the identifiers that the conditional analysis of the VHDL files
 //!   compares, whose values are strings ([`Options::vhdl_defines`], [`crate::vhdl_conditional`]);
 //!   `false` in a library removes the project's identifier, and is an error in `[options]`; names
@@ -161,6 +164,7 @@ use crate::spec::Feature;
 use crate::spec::FilePattern;
 use crate::spec::IeeeAsserts;
 use crate::spec::IncludeDir;
+use crate::spec::IntegerWidth;
 use crate::spec::KEYWORD_VERSIONS;
 use crate::spec::LibrarySpec;
 use crate::spec::Options;
@@ -244,10 +248,11 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 }
 
 /// The keys of `[options]` that are project level only: the run options, `max-nesting-depth`,
-/// which only analysis takes, and `ieee-asserts`, which every simulation sets.
-const PROJECT_KEYS: [&str; 24] = [
+/// and `integer-bits`, which only analysis takes, and `ieee-asserts`, which every simulation sets.
+const PROJECT_KEYS: [&str; 25] = [
     "relaxed",
     MAX_NESTING_DEPTH,
+    INTEGER_BITS,
     "opt-level",
     "opt",
     "snapshots",
@@ -278,6 +283,9 @@ const IEEE_ASSERTS: &str = "ieee-asserts";
 
 /// The analysis option of the deepest nesting of VHDL constructs, an integer from 64 to 10000.
 const MAX_NESTING_DEPTH: &str = "max-nesting-depth";
+
+/// The analysis option of the number of bits of the type `INTEGER`, 32 or 64.
+const INTEGER_BITS: &str = "integer-bits";
 
 /// The lowest value of [`MAX_NESTING_DEPTH`], that of hydrolyze's `AnalysisOptions`.
 const LOWEST_MAX_NESTING_DEPTH: i64 = 64;
@@ -603,6 +611,7 @@ impl Parser<'_> {
                 &mut run_options,
                 &mut ieee_asserts,
                 &mut spec.vhdl_standard,
+                &mut spec.integer_width,
             );
         }
         if raw.run.is_some() {
@@ -704,8 +713,8 @@ impl Parser<'_> {
     }
 
     /// Reads `[options]` from `value`: its analysis options, its run options into `run_options`,
-    /// those that the check accepts, `ieee-asserts` into `ieee_asserts`, and `vhdl-standard` into
-    /// `vhdl_standard`.
+    /// those that the check accepts, `ieee-asserts` into `ieee_asserts`, `vhdl-standard` into
+    /// `vhdl_standard`, and `integer-bits` into `integer_width`.
     fn options(
         &mut self,
         value: Spanned<toml::Value>,
@@ -713,6 +722,7 @@ impl Parser<'_> {
         run_options: &mut RunOptions,
         ieee_asserts: &mut Option<IeeeAsserts>,
         vhdl_standard: &mut VhdlStandard,
+        integer_width: &mut Option<IntegerWidth>,
     ) -> Options {
         let mut options = Options::default();
         let span = value.span();
@@ -747,6 +757,7 @@ impl Parser<'_> {
                 MAX_NESTING_DEPTH => {
                     options.max_nesting_depth = self.nesting_depth_option(&entry, value_span);
                 },
+                INTEGER_BITS => *integer_width = self.integer_bits_option(&entry, value_span),
                 IEEE_ASSERTS => *ieee_asserts = self.ieee_asserts_option(&entry, value_span),
                 "unbuffered-reads" | "no-vunits" => {
                     self.flag_option(key, &entry, value_span, run_options);
@@ -908,6 +919,32 @@ impl Parser<'_> {
                     "\"2008\""
                 };
                 format!("{what} is {expected}, not {entry}")
+            },
+        };
+        self.diagnostic(Severity::Error, message, span);
+        None
+    }
+
+    /// Returns the width that the value `entry` of `integer-bits` in `[options]` at `span` gives,
+    /// or reports it if it is none that riSim supports.
+    fn integer_bits_option(
+        &mut self,
+        entry: &toml::Value,
+        span: Option<ops::Range<usize>>,
+    ) -> Option<IntegerWidth> {
+        let width = [IntegerWidth::Bits32, IntegerWidth::Bits64]
+            .into_iter()
+            .find(|width| entry.as_integer() == Some(i64::from(width.bits())));
+        let message = match width.map(simulator::check_integer_width) {
+            Some(Ok(())) => return width,
+            Some(Err(error)) => format!("'{INTEGER_BITS}' in [options]: {error}"),
+            None => {
+                let expected = if simulator::vhdl_2019_available() {
+                    "32 or 64"
+                } else {
+                    "32"
+                };
+                format!("'{INTEGER_BITS}' in [options] is {expected}, not {entry}")
             },
         };
         self.diagnostic(Severity::Error, message, span);
@@ -1629,13 +1666,18 @@ fn shared_keys() -> impl Iterator<Item = &'static str> {
         .filter(|&key| key != VHDL_STANDARD || simulator::vhdl_2019_available())
 }
 
+/// Returns the [`PROJECT_KEYS`] for messages, without `integer-bits` where it has only one value.
+fn project_keys() -> impl Iterator<Item = &'static str> {
+    PROJECT_KEYS
+        .into_iter()
+        .filter(|&key| key != INTEGER_BITS || simulator::vhdl_2019_available())
+}
+
 /// Returns the message of the unknown key `key` of `[options]`.
 fn unknown_project_option(key: &str) -> String {
     let mut message = format!(
         "unknown option '{key}' in [options]; expected one of: {}",
-        PROJECT_KEYS
-            .iter()
-            .copied()
+        project_keys()
             .chain(shared_keys())
             .collect::<Vec<_>>()
             .join(", ")
@@ -1818,6 +1860,20 @@ mod tests {
         };
     }
 
+    /// The part of a list of keys that names `integer-bits`: nothing in builds without VHDL-2019.
+    #[cfg(debug_assertions)]
+    macro_rules! integer_bits_key {
+        () => {
+            "integer-bits, "
+        };
+    }
+    #[cfg(not(debug_assertions))]
+    macro_rules! integer_bits_key {
+        () => {
+            ""
+        };
+    }
+
     fn parse_str(content: &str) -> Config {
         parse(Utf8Path::new(PATH), content, None)
     }
@@ -1986,7 +2042,9 @@ files = []
                     Severity::Error,
                     concat!(
                         "unknown option 'colour' in [options]; expected one of: relaxed, \
-                     max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
+                     max-nesting-depth, ",
+                        integer_bits_key!(),
+                        "opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
@@ -2001,7 +2059,9 @@ files = []
                     Severity::Error,
                     concat!(
                         "unknown option 'top' in [options]; expected one of: relaxed, \
-                     max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
+                     max-nesting-depth, ",
+                        integer_bits_key!(),
+                        "opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
@@ -2105,7 +2165,9 @@ files = []
                 Severity::Error,
                 concat!(
                     "unknown option 'libraries' in [options]; expected one of: relaxed, \
-                 max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
+                 max-nesting-depth, ",
+                    integer_bits_key!(),
+                    "opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
                  snapshot-memory, unbuffered-reads, skipped-constructs, program-finish, \
                  sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
                  max-stack-size, max-call-depth, max-solver-steps, wave, wave-signals, wave-depth, \
@@ -2512,6 +2574,65 @@ vhdl-standard = "NEW"
                 ),
                 (Some(old), vec![("d.vhd", Some(new), Position::new(9, 8))]),
             ]
+        );
+    }
+
+    /// `integer-bits` takes 32 and 64, and is a project option.
+    #[test]
+    fn integer_bits() {
+        let width = |options: &str| {
+            let config = parse_str(options);
+            let messages: Vec<String> = messages(&config)
+                .iter()
+                .map(|&(_, message, _)| message.to_owned())
+                .collect();
+            let spec = config.spec.unwrap();
+            (spec.integer_width, spec.integer_width(), messages)
+        };
+        let (narrow, wide) = (IntegerWidth::Bits32, IntegerWidth::Bits64);
+        assert_eq!(width(""), (None, narrow, Vec::new()));
+        assert_eq!(
+            width("options = { vhdl-standard = \"2008\", integer-bits = 32 }"),
+            (Some(narrow), narrow, Vec::new())
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            width("options = { vhdl-standard = \"2008\", integer-bits = 64 }"),
+            (Some(wide), wide, Vec::new())
+        );
+        #[cfg(not(debug_assertions))]
+        assert_eq!(
+            width("options = { integer-bits = 64 }"),
+            (
+                None,
+                narrow,
+                vec![
+                    "'integer-bits' in [options]: risim supports only a 32-bit INTEGER, not one \
+                     of 64 bits"
+                        .to_owned()
+                ]
+            )
+        );
+        let expected = if cfg!(debug_assertions) {
+            "32 or 64"
+        } else {
+            "32"
+        };
+        for invalid in ["16", "\"64\"", "true"] {
+            assert_eq!(
+                width(&format!("options = {{ integer-bits = {invalid} }}")),
+                (
+                    None,
+                    narrow,
+                    vec![format!(
+                        "'integer-bits' in [options] is {expected}, not {invalid}"
+                    )]
+                )
+            );
+        }
+        assert_eq!(
+            width("[libraries.lib]\nfiles = []\noptions = { integer-bits = 32 }").2,
+            ["'integer-bits' is a project option; set it in [options]"]
         );
     }
 
@@ -4047,7 +4168,9 @@ loops = "on"
                     Severity::Error,
                     concat!(
                         "unknown option 'finish-after' in [options]; expected one of: relaxed, \
-                     max-nesting-depth, opt-level, opt, snapshots, snapshot-interval, \
+                     max-nesting-depth, ",
+                        integer_bits_key!(),
+                        "opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
                      program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \

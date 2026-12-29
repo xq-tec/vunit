@@ -59,6 +59,7 @@ use crate::library_name::LibraryName;
 use crate::library_name::LibraryNameError;
 use crate::sources::ContentHash;
 use crate::sources::FileKind;
+use crate::spec::IntegerWidth;
 use crate::spec::Options;
 use crate::verilog_parser::SvDefinitionKind;
 use crate::verilog_parser::SvDesignFile;
@@ -590,6 +591,8 @@ impl LibraryNames {
 /// The libraries and source files of a project.
 #[derive(Debug, Clone, Default)]
 pub struct Project {
+    /// The width of the type `INTEGER` in all libraries.
+    integer_width: IntegerWidth,
     libraries: Vec<Library>,
     /// The libraries by the [key](LibraryName::key) of their names.
     libraries_by_key: FxHashMap<String, LibraryId>,
@@ -631,6 +634,16 @@ impl Project {
     /// Creates an empty project.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the width of the type `INTEGER`, with which every library is analyzed.
+    pub const fn set_integer_width(&mut self, width: IntegerWidth) {
+        self.integer_width = width;
+    }
+
+    /// The width of the type `INTEGER` in all libraries.
+    pub const fn integer_width(&self) -> IntegerWidth {
+        self.integer_width
     }
 
     /// Adds a library.

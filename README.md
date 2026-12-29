@@ -81,6 +81,9 @@ version = "1.4"
 
 - `relaxed = true` is `--relaxed` for analysis (`Options::analyze_args`) and the run option `relaxed` for elaboration; `relaxed = false` is the same as no key.
 - `max-nesting-depth` is `--max-nesting-depth` for analysis, an integer from 64 to 10000, and no run option.
+- `integer-bits` is the width of the type `INTEGER` in all libraries, VUnit's included, 32 (the default) or 64: `--integer-bits` for analysis, if it differs from the default of the call's `--std`, and no run option, since the simulator reads it from the libraries (`ProjectSpec::integer_width`).
+  Libraries of different widths can't be combined, so changing it discards all compiled libraries (`CompileState::use_simulator`).
+  Until riSim's support of VHDL-2019 is complete, only builds with debug assertions take 64 (`simulator::check_integer_width`).
 - `ieee-asserts` is `"enable"`, `"warnings-off"`, or `"disable"`: which failed assertions of library `ieee` every simulation reports, all, errors and failures only, or none.
   It sets `SimOptions::ieee_asserts`, which a configuration's simulation options override, and is no run option of `[options]`, since every simulation sets the run option `ieee-asserts`; upstream's `disable_ieee_warnings = true` is `"warnings-off"`.
 - `opt-level` is the run option `opt-level`, a preset name or its number.
@@ -126,7 +129,7 @@ Two names that differ only in case are an error, also two extended ones such as 
 The library's directory under `risim-out/libraries/` and its archive have the file name that `risim analyze` gives the archive, such as `%E4lib` for `ÄLib` and `%5C%4Dy%20%4Cib%5C` for `\My Lib\`, and `risim analyze` and `risim-runner` get the name as configured.
 
 `[libraries.NAME.options]` holds a library's own options, over the project's (`Options::for_library`): a key of the library replaces the project's, except `defines` and `vhdl-defines`, which merge by name, and where `false` removes the project's macro or identifier of that name.
-`relaxed`, `max-nesting-depth`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `program-finish`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the wave keys are project level only.
+`relaxed`, `max-nesting-depth`, `integer-bits`, `ieee-asserts`, `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`, `program-finish`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the wave keys are project level only.
 `sv-libraries` is library level only: the libraries, in order, that the library's SystemVerilog files search for packages and definitions after their own library.
 It can't name the library itself, and accepts `vunit_lib`, a library of every project.
 Without it, the libraries are derived from the packages that the library's files import or refer to, the interfaces they use, and the modules, programs, primitives, and entities they instantiate, that other libraries define, in the order of their first use; `vunit_lib` is added last either way, so naming it is optional.
@@ -134,7 +137,7 @@ A package is a SystemVerilog package of its name, else a VHDL package declared w
 An instantiated name adds a library only if that library is the only other one that defines the name, the library itself defines it neither as a SystemVerilog definition nor as an entity, and the other library's VHDL files don't name the library in a library clause, which would form a cycle; precompiled libraries, whose units aren't scanned, are named in `sv-libraries`.
 Libraries that depend on each other in a cycle, also through VHDL files that name SystemVerilog units of another library, are a project error, which names the uses that formed it, and nothing is compiled; an explicit list breaks a cycle through the derived libraries.
 Instead of upstream's `include_dirs` and `defines` per file (`add_source_file`), these options are per library, as `risim analyze` takes them per call.
-The builtin libraries take the project's `relaxed` (`Options::for_builtins`) and `vhdl-standard` only, and keep the default nesting limit, no PSL comments, and no `vhdl-defines`, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
+The builtin libraries take the project's `relaxed` (`Options::for_builtins`), `vhdl-standard`, and `integer-bits` only, and keep the default nesting limit, no PSL comments, and no `vhdl-defines`, and the files of a user library `vunit_lib` join VUnit's library and take its options, so `[libraries.vunit_lib.options]` has no valid keys.
 `Project::analyze_args` gives every library its arguments, for the files of both languages: a library without SystemVerilog or Verilog files gets `relaxed`, `max-nesting-depth`, `psl-comments`, `vhdl-defines`, and `encoding` only (`Options::without_sv_keys`), so that the other keys don't change its compile keys, and one with such files also gets the derived or listed libraries as `--sv-library`.
 
 Unknown keys and wrong types in the options tables are configuration errors at their keys or values; the rest of the file still loads.

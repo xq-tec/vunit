@@ -936,6 +936,7 @@ pub fn build_project(
     let mut scanned = scan_sv_files(&collected.libraries, &mut cache.sv);
 
     let mut project = Project::new();
+    project.set_integer_width(spec.integer_width());
     let mut config_diagnostics = collected.config_diagnostics;
     let mut project_diagnostics = collected.project_diagnostics;
     // The files with a reported problem: a file in two libraries is read once, so its problems are

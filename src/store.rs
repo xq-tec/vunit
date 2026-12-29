@@ -63,6 +63,7 @@ use crate::digest::TestDigest;
 use crate::library_name;
 use crate::simulator::SimulatorIdentity;
 pub use crate::sources::OUTPUT_DIR;
+use crate::spec::IntegerWidth;
 use crate::sync::lock_unpoisoned;
 
 /// The paths inside `risim-out/`, and whether the state files may be written there.
@@ -758,6 +759,9 @@ pub struct FileState {
 pub struct CompileState {
     /// The simulator the libraries were compiled with.
     pub simulator: Option<SimulatorIdentity>,
+    /// The width of the type `INTEGER` that the libraries were compiled with.
+    #[serde(default)]
+    pub integer_width: IntegerWidth,
     /// The successfully compiled files.
     pub files: BTreeMap<FileKey, FileState>,
     /// Set in the saved state while compile processes may change the libraries, so that the
@@ -790,10 +794,11 @@ impl CompileState {
         write_json(&layout.state_file(), STATE_VERSION, self)
     }
 
-    /// Prepares the state for compiling with `simulator`.
+    /// Prepares the state for compiling with `simulator` and an `INTEGER` of `integer_width`.
     ///
-    /// If the libraries were compiled with another simulator, or the identity is unknown, the
-    /// state and all compiled libraries are discarded.
+    /// If the libraries were compiled with another simulator or width, or the identity is
+    /// unknown, the state and all compiled libraries are discarded: libraries of different widths
+    /// can't be combined, and the simulator reads the width from them.
     ///
     /// # Errors
     ///
@@ -801,17 +806,25 @@ impl CompileState {
     pub fn use_simulator(
         &mut self,
         simulator: &SimulatorIdentity,
+        integer_width: IntegerWidth,
         layout: &OutputLayout,
     ) -> io::Result<()> {
-        if self.simulator.as_ref() == Some(simulator) {
+        let same_simulator = self.simulator.as_ref() == Some(simulator);
+        if same_simulator && self.integer_width == integer_width {
             return Ok(());
         }
-        if self.simulator.is_some() {
+        if same_simulator {
+            tracing::info!(
+                bits = integer_width.bits(),
+                "width of INTEGER changed; recompiling everything"
+            );
+        } else if self.simulator.is_some() {
             tracing::info!(path = %simulator.path, "simulator changed; recompiling everything");
         }
         self.files.clear();
         remove_path(&layout.libraries_dir())?;
         self.simulator = Some(simulator.clone());
+        self.integer_width = integer_width;
         Ok(())
     }
 }
@@ -1671,33 +1684,41 @@ mod tests {
     }
 
     #[test]
-    fn simulator_change_discards_state() {
+    fn a_change_of_the_simulator_or_the_width_of_integer_discards_the_state() {
         let temp = TempRoot::new();
         let layout = OutputLayout::new(&temp.root);
         let mut state = CompileState::default();
         state
-            .use_simulator(&simulator_identity("1"), &layout)
+            .use_simulator(&simulator_identity("1"), IntegerWidth::Bits32, &layout)
             .unwrap();
-        state.files.insert(
-            FileKey::new("lib", Utf8Path::new("/a.vhd")),
-            FileState {
-                compile_key: CompileKey([0; 32]),
-                diagnostics: Vec::new(),
-            },
-        );
+        let key = FileKey::new("lib", Utf8Path::new("/a.vhd"));
+        let file_state = || FileState {
+            compile_key: CompileKey([0; 32]),
+            diagnostics: Vec::new(),
+        };
+        state.files.insert(key.clone(), file_state());
         fs::create_dir_all(layout.library_dir("lib")).unwrap();
 
         state
-            .use_simulator(&simulator_identity("1"), &layout)
+            .use_simulator(&simulator_identity("1"), IntegerWidth::Bits32, &layout)
             .unwrap();
         assert_eq!(state.files.len(), 1);
         assert!(layout.library_dir("lib").exists());
 
-        state
-            .use_simulator(&simulator_identity("2"), &layout)
-            .unwrap();
-        assert!(state.files.is_empty());
-        assert!(!layout.libraries_dir().exists());
-        assert_eq!(state.simulator, Some(simulator_identity("2")));
+        for (simulator, width) in [
+            ("2", IntegerWidth::Bits32),
+            ("2", IntegerWidth::Bits64),
+            ("2", IntegerWidth::Bits32),
+        ] {
+            state
+                .use_simulator(&simulator_identity(simulator), width, &layout)
+                .unwrap();
+            assert!(state.files.is_empty());
+            assert!(!layout.libraries_dir().exists());
+            assert_eq!(state.simulator, Some(simulator_identity(simulator)));
+            assert_eq!(state.integer_width, width);
+            state.files.insert(key.clone(), file_state());
+            fs::create_dir_all(layout.library_dir("lib")).unwrap();
+        }
     }
 }

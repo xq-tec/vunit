@@ -38,6 +38,9 @@ use crate::vhdl_standard::VhdlStandard;
 pub struct ProjectSpec {
     /// The standard for all files that don't override it.
     pub vhdl_standard: VhdlStandard,
+    /// The width of the type `INTEGER` (`integer-bits`), or `None` for that of the standard
+    /// ([`Self::integer_width`]).
+    pub integer_width: Option<IntegerWidth>,
     /// Optional VUnit features. The VUnit core libraries, com and OSVVM are always added.
     pub features: BTreeSet<Feature>,
     /// User libraries, in the order they are added to the project.
@@ -54,6 +57,13 @@ impl ProjectSpec {
     /// Creates an empty VHDL-2008 project.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The width of the type `INTEGER` in all libraries: the configured one, else the default of
+    /// the project's standard.
+    pub fn integer_width(&self) -> IntegerWidth {
+        self.integer_width
+            .unwrap_or_else(|| IntegerWidth::default_of(self.vhdl_standard))
     }
 
     /// Adds a library with sources matching `patterns`.
@@ -206,6 +216,42 @@ impl FilePattern {
     }
 }
 
+/// The width of the type `INTEGER` of a project (`integer-bits`, `--integer-bits`).
+///
+/// All libraries of a project have the same one, since libraries that were analyzed with
+/// different widths can't be combined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegerWidth {
+    /// 32 bits.
+    #[default]
+    Bits32,
+    /// 64 bits.
+    Bits64,
+}
+
+impl IntegerWidth {
+    /// Returns the default of `standard`, the same as that of `risim analyze`.
+    // TODO: VHDL-2019 gets 64 bits once riSim simulates them, together with risim-analyze's
+    // `default_integer_width`.
+    pub const fn default_of(standard: VhdlStandard) -> Self {
+        match standard {
+            VhdlStandard::Vhdl1993
+            | VhdlStandard::Vhdl2002
+            | VhdlStandard::Vhdl2008
+            | VhdlStandard::Vhdl2019 => Self::Bits32,
+        }
+    }
+
+    /// Returns the number of bits.
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Bits32 => 32,
+            Self::Bits64 => 64,
+        }
+    }
+}
+
 /// The location of a [`FilePattern`] or an [`IncludeDir`] in a configuration file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PatternLocation {
@@ -220,7 +266,8 @@ pub struct PatternLocation {
 /// They hold what analysis needs; the run options of the same table, such as `opt-level`, are
 /// in [`SimOptions::run_options`].
 /// The standard of the VHDL files isn't among them ([`ProjectSpec::vhdl_standard`],
-/// [`LibrarySpec::Sources`], [`FilePattern::vhdl_standard`]), since files can differ in it.
+/// [`LibrarySpec::Sources`], [`FilePattern::vhdl_standard`]), since files can differ in it, and
+/// neither is the width of `INTEGER` ([`ProjectSpec::integer_width`]), which all libraries share.
 /// Apart from `relaxed`, `max_nesting_depth`, `psl_comments`, `vhdl_defines`, and `encoding`, they
 /// are options of SystemVerilog and Verilog files only, which reach `risim analyze` only for
 /// libraries with such files ([`Options::without_sv_keys`]).

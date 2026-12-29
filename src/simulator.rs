@@ -37,6 +37,7 @@ use thiserror::Error;
 use crate::process;
 use crate::spec::AssertLevel;
 use crate::spec::IeeeAsserts;
+use crate::spec::IntegerWidth;
 use crate::vhdl_standard::VhdlStandard;
 
 /// The format of the run options that [`Simulator::simulate_command`] writes, their key `format`.
@@ -192,6 +193,12 @@ pub enum CommandError {
         /// The standard.
         standard: VhdlStandard,
     },
+    /// The width of `INTEGER` isn't supported by riSim.
+    #[error("risim supports only a 32-bit INTEGER, not one of {} bits", .width.bits())]
+    UnsupportedIntegerWidth {
+        /// The width.
+        width: IntegerWidth,
+    },
     /// The run options of a configuration set a key that every simulation sets
     /// ([`SIMULATION_KEYS`]).
     #[error("the run options can't set `{key}`, which every simulation sets itself")]
@@ -228,6 +235,19 @@ pub const fn check_standard(standard: VhdlStandard) -> Result<(), CommandError> 
         VhdlStandard::Vhdl1993 | VhdlStandard::Vhdl2002 | VhdlStandard::Vhdl2019 => {
             Err(CommandError::UnsupportedStandard { standard })
         },
+    }
+}
+
+/// Checks that riSim supports an `INTEGER` of `width`.
+///
+/// # Errors
+///
+/// Fails for 64 bits where VHDL-2019 isn't available, whose support includes them.
+pub const fn check_integer_width(width: IntegerWidth) -> Result<(), CommandError> {
+    match width {
+        IntegerWidth::Bits32 => Ok(()),
+        IntegerWidth::Bits64 if vhdl_2019_available() => Ok(()),
+        IntegerWidth::Bits64 => Err(CommandError::UnsupportedIntegerWidth { width }),
     }
 }
 
@@ -356,10 +376,12 @@ impl Simulator {
     /// language server don't see it.
     /// The standard of the library becomes `--std`, unless it is VHDL-2008, the default of
     /// `risim analyze`, and each file with another one gets a `--std-file`.
+    /// The width of `INTEGER` becomes `--integer-bits`, unless it is the default of the call's
+    /// `--std`.
     ///
     /// # Errors
     ///
-    /// Fails if a standard of the VHDL files isn't supported.
+    /// Fails if a standard of the VHDL files or the width of `INTEGER` isn't supported.
     pub fn compile_command(&self, args: &CompileArgs<'_>) -> Result<Vec<String>, CommandError> {
         for &standard in args
             .vhdl_standard
@@ -368,6 +390,7 @@ impl Simulator {
         {
             check_standard(standard)?;
         }
+        check_integer_width(args.integer_width)?;
         let mut command = vec![
             self.analyzer().to_string(),
             "analyze".to_owned(),
@@ -386,6 +409,9 @@ impl Simulator {
         }
         for (file, standard) in args.file_standards {
             command.push(format!("--std-file={}:{file}", standard.option_name()));
+        }
+        if args.integer_width != IntegerWidth::default_of(args.vhdl_standard.unwrap_or_default()) {
+            command.push(format!("--integer-bits={}", args.integer_width.bits()));
         }
         command.extend(args.analyze_args.iter().cloned());
         command.extend(args.files.iter().map(ToString::to_string));
@@ -473,6 +499,8 @@ pub struct CompileArgs<'a> {
     pub vhdl_standard: Option<VhdlStandard>,
     /// The VHDL files among `files` whose standard differs from the library's, with theirs.
     pub file_standards: &'a [(&'a Utf8Path, VhdlStandard)],
+    /// The width of the type `INTEGER` in all libraries.
+    pub integer_width: IntegerWidth,
     /// The directories of all libraries, passed with `-L`.
     pub library_dirs: &'a [Utf8PathBuf],
     /// The arguments of the library's options, [`Project::analyze_args`].
@@ -637,6 +665,7 @@ mod tests {
             library_dir: Utf8Path::new("/out/libraries/lib"),
             vhdl_standard: Some(VhdlStandard::Vhdl2008),
             file_standards: &[],
+            integer_width: IntegerWidth::Bits32,
             library_dirs: &library_dirs,
             analyze_args: &["--relaxed".to_owned()],
             files: &[Utf8Path::new("/src/a.vhd"), Utf8Path::new("/src/b.vhd")],
@@ -671,6 +700,48 @@ mod tests {
         // SystemVerilog and Verilog files have no VHDL standard.
         args.vhdl_standard = None;
         simulator().compile_command(&args).unwrap();
+    }
+
+    /// `--integer-bits` is passed if the width isn't the default of `--std`.
+    #[test]
+    fn integer_width_of_the_compile_command() {
+        let command = |vhdl_standard, integer_width| {
+            simulator().compile_command(&CompileArgs {
+                library: "lib",
+                library_dir: Utf8Path::new("/out/libraries/lib"),
+                vhdl_standard,
+                file_standards: &[],
+                integer_width,
+                library_dirs: &[],
+                analyze_args: &["--relaxed".to_owned()],
+                files: &[Utf8Path::new("/src/a.vhd")],
+            })
+        };
+        let mut standards = vec![None, Some(VhdlStandard::Vhdl2008)];
+        if vhdl_2019_available() {
+            standards.push(Some(VhdlStandard::Vhdl2019));
+        }
+        for standard in standards {
+            let plain = command(standard, IntegerWidth::Bits32).unwrap();
+            assert!(
+                !plain
+                    .iter()
+                    .any(|argument| argument.starts_with("--integer-bits")),
+                "{plain:?}"
+            );
+            let wide = command(standard, IntegerWidth::Bits64);
+            if vhdl_2019_available() {
+                let wide = wide.unwrap();
+                assert_eq!(
+                    wide[wide.len() - 3..],
+                    ["--integer-bits=64", "--relaxed", "/src/a.vhd"]
+                );
+            } else {
+                let width = IntegerWidth::Bits64;
+                let error = CommandError::UnsupportedIntegerWidth { width };
+                assert_eq!(wide, Err(error));
+            }
+        }
     }
 
     /// The runner must name the format of the run options that this build writes.

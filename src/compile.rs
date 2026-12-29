@@ -103,6 +103,7 @@ use crate::simulator::overlay_run_options;
 use crate::sources::ContentHash;
 use crate::sources::FileKind;
 use crate::spec::CompilationUnit;
+use crate::spec::IntegerWidth;
 use crate::spec::SimOptions;
 use crate::store::CompileKey;
 use crate::store::CompileState;
@@ -356,9 +357,12 @@ pub struct CompilePlan {
     builtins_root: Utf8PathBuf,
     /// The simulator that compiles, once the files are added.
     simulator: Option<Simulator>,
+    /// The width of the type `INTEGER` in all libraries.
+    integer_width: IntegerWidth,
     /// The directories of all libraries.
     library_dirs: Vec<Utf8PathBuf>,
-    /// Errors that prevent compiling: dependency cycles, unsupported standards.
+    /// Errors that prevent compiling: dependency cycles, an unsupported standard or width of
+    /// `INTEGER`.
     pub errors: Vec<Diagnostic>,
     /// Errors among the project's own diagnostics that prevent compiling, which the compile
     /// doesn't report again: cycles between the SystemVerilog dependencies of libraries
@@ -414,6 +418,7 @@ impl CompilePlan {
                 library_dir: &file.library_dir,
                 vhdl_standard: vhdl_files.first().map(|member| member.library_standard),
                 file_standards: &file_standards,
+                integer_width: self.integer_width,
                 library_dirs: &self.library_dirs,
                 analyze_args: &file.analyze_args,
                 files: &paths,
@@ -484,6 +489,7 @@ impl CompilePlan {
             standards
                 .into_iter()
                 .filter_map(|standard| simulator::check_standard(standard).err())
+                .chain(simulator::check_integer_width(project.integer_width()).err())
                 .map(|error| Diagnostic::error(error.to_string())),
         );
         if !plan.errors.is_empty() {
@@ -506,6 +512,7 @@ impl CompilePlan {
     ) {
         let project = input.project;
         self.simulator = Some(input.simulator.clone());
+        self.integer_width = project.integer_width();
         self.library_dirs = library_dirs(project, input.layout);
         let simulator_hash = identity_hash(input.simulator.identity());
         let mut analyze_args: FxHashMap<LibraryId, Arc<[String]>> = FxHashMap::default();
@@ -563,6 +570,7 @@ impl CompilePlan {
                     .collect(),
                 library,
                 args: &library_args,
+                integer_width: self.integer_width,
                 simulator_hash,
                 dependencies: dependencies
                     .iter()
@@ -855,6 +863,7 @@ struct CompileKeyInput<'a> {
     library: &'a str,
     /// The `risim analyze` arguments of the files' library ([`Project::analyze_args`]).
     args: &'a [String],
+    integer_width: IntegerWidth,
     simulator_hash: [u8; 32],
     dependencies: Vec<CompileKey>,
 }
@@ -896,7 +905,7 @@ fn update_str(hasher: &mut blake3::Hasher, text: &str) {
 
 fn compile_key(input: &CompileKeyInput<'_>) -> CompileKey {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"risim-vunit compile key 3\0");
+    hasher.update(b"risim-vunit compile key 4\0");
     hasher.update(&(input.files.len() as u64).to_le_bytes());
     for file in &input.files {
         hasher.update(&file.content_hash.0);
@@ -928,6 +937,7 @@ fn compile_key(input: &CompileKeyInput<'_>) -> CompileKey {
     for arg in input.args {
         update_str(&mut hasher, arg);
     }
+    hasher.update(&input.integer_width.bits().to_le_bytes());
     hasher.update(&input.simulator_hash);
     let mut dependencies = input.dependencies.clone();
     dependencies.sort_unstable();
@@ -1053,8 +1063,8 @@ pub struct CompileContext {
     pub cancel: CancellationToken,
 }
 
-/// Compiles the compile set of `input`: adopts the simulator, plans, runs the compile
-/// processes, updates `state` and saves it.
+/// Compiles the compile set of `input`: adopts the simulator and the width of `INTEGER`, plans,
+/// runs the compile processes, updates `state` and saves it.
 ///
 /// While compile processes run, the saved state has [`CompileState::compiling`] set, so that a
 /// crash in the meantime discards the libraries.
@@ -1064,9 +1074,13 @@ pub async fn compile(
     context: &CompileContext,
 ) -> CompileReport {
     let mut setup_errors = Vec::new();
-    if let Err(error) = state.use_simulator(input.simulator.identity(), input.layout) {
+    if let Err(error) = state.use_simulator(
+        input.simulator.identity(),
+        input.project.integer_width(),
+        input.layout,
+    ) {
         setup_errors.push(Diagnostic::error(format!(
-            "failed to delete the libraries of the previous simulator: {error}"
+            "failed to delete the libraries of the previous simulator or width of INTEGER: {error}"
         )));
     }
     let prune_diagnostics = prune_deleted_files(input, state, context).await;
@@ -1176,6 +1190,7 @@ async fn prune_library(
         library_dir: &layout.library_dir(name),
         vhdl_standard: None,
         file_standards: &[],
+        integer_width: project.integer_width(),
         library_dirs: &library_dirs,
         analyze_args: &analyze_args,
         files: &files,
