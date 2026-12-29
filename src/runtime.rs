@@ -11,8 +11,6 @@
 //! Every workspace of a process should be opened through the same [`Runtime`],
 //! so that the limits apply across workspaces. An operation can lower them for its own
 //! processes with a [`ProcessLimit`] or a [`SimulationLimit`].
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;

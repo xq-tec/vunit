@@ -3,14 +3,12 @@
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
 //! Helpers shared by the test binaries.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::future::Future;
 
 use libtest_mimic::Trial;
 
-/// A trial that runs the future of `test` on its own multi-threaded runtime.
+/// Creates a trial that runs the future of `test` on a multi-threaded runtime of its own.
 pub fn trial<F: Future<Output = ()>>(
     name: &str,
     test: impl FnOnce() -> F + Send + 'static,

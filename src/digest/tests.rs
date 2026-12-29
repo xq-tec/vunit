@@ -3,22 +3,20 @@
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
 //! Tests of the digest of `output.txt`.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::fmt::Write as _;
 
 use super::*;
 
-/// The digest of `text` with the stop level `stop_level`.
+/// Reads the digest of `text`, for a simulation that stops on reports from `stop_level` on.
 fn digest_text(text: &str, stop_level: ReportSeverity) -> TestDigest {
     digest_of(text.as_bytes(), stop_level).unwrap()
 }
 
-/// The header of every output file.
+/// The first line of every output file.
 const HEADER: &str = "Seed for lib.tb.test: 0123456789abcdef\n";
 
-/// VUnit's stop, as `core_failure` reports it.
+/// The report with which VUnit stops the simulation (`core_failure`).
 const VUNIT_STOP: &str = "/ws/risim-out/builtins/0123/vhdl/core/src/core_pkg.vhd:85:7:@28000156250000 fs:(report failure): Stop simulation on log level error (core_pkg)\n";
 
 #[test]
@@ -110,7 +108,7 @@ fn a_log_entry_of_another_level_is_not_promoted() {
     let digest = digest_text(&text, ReportSeverity::Error);
     assert_eq!(digest.log_entry.unwrap().message, "the cause");
 
-    // A stop on another level has no entry of that level.
+    // Without an entry of the level that the stop names, the digest has no log entry.
     let other_level = format!(
         "{HEADER}1 ns - check - ERROR - not the cause\n{}",
         VUNIT_STOP.replace("level error", "level warning")
@@ -189,7 +187,7 @@ fn an_execution_error_stops_without_counting() {
     );
     assert_eq!(digest.counts, ReportCounts::default());
 
-    // Without a site, there is neither a location nor a design unit.
+    // Some execution errors have neither a location nor a design unit.
     let without_site = format!("{HEADER}@7 fs:(error): delta cycle limit exceeded\n");
     let stop = digest_of(without_site.as_bytes(), ReportSeverity::Error)
         .unwrap()

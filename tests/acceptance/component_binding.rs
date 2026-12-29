@@ -2,10 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! `tests/acceptance/component_binding`: component instantiations bound to an entity in another
-//! library.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! The project in `tests/acceptance/component_binding`, whose component instances are bound to an
+//! entity in another library.
 
 use risim_vunit_frontend::TestOutcome;
 use risim_vunit_frontend::spec::ProjectSpec;
@@ -13,12 +11,15 @@ use risim_vunit_frontend::spec::ProjectSpec;
 use crate::harness;
 use crate::harness::RisimDeviations;
 
-/// A testbench in library `top` instantiates the component `cell` of library `cells`, once
-/// through a use clause and once as `cells.cells_pkg.cell`.
+/// Checks that the entity of a component in another library is found and compiled.
 ///
-/// The entity `cells.cell` is reached only through the default binding of these instances, so it
-/// is compiled only if component resolution looks beyond the testbench's own library. An unbound
-/// instance leaves its output at `'U'`, which fails the testbench.
+/// A testbench in library `top` instantiates the component `cell` of library `cells` twice, once
+/// through a use clause and once as `cells.cells_pkg.cell`.
+/// Only the default binding of these instances refers to the entity `cells.cell`.
+/// The entity is therefore compiled only if the search for the component's entity goes beyond the
+/// library of the testbench.
+/// Without the entity, the instances are unbound, their outputs stay at `'U'`, and the testbench
+/// fails.
 pub async fn component_binding() {
     let runtime = harness::runtime().await;
     let root = harness::Root::new();

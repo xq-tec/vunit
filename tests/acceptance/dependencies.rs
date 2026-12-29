@@ -2,9 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! `tests/acceptance/dependencies`, ported from `test_dependencies.py`.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! The project in `tests/acceptance/dependencies`, ported from VUnit's `test_dependencies.py`.
 
 use risim_vunit_frontend::TestOutcome;
 use risim_vunit_frontend::spec::ProjectSpec;
@@ -15,8 +13,10 @@ use crate::harness::RisimDeviations;
 use crate::harness::generics;
 use crate::harness::target;
 
-/// Some simulators require package users to be recompiled when only the package body changed.
-/// The second run swaps the package body in the same workspace and must see the new body.
+/// Checks that a testbench sees a changed package body, although the package declaration is the
+/// same.
+///
+/// The second run uses the same workspace as the first one, but another package body.
 pub async fn package_body_dependencies() {
     let runtime = harness::runtime().await;
     let root = harness::Root::new();

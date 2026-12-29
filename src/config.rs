@@ -129,8 +129,6 @@
 //! Problems become diagnostics with ranges in the file. Only syntax and type errors prevent a
 //! [`ProjectSpec`]; invalid libraries, features, and options are left out of it, also the run
 //! options that the check of [`load`] rejects.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::fs;

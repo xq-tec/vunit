@@ -37,8 +37,6 @@
 //! reference that finds no SystemVerilog package in its search goes to the VHDL package spelled
 //! exactly so. Libraries that depend on each other in a cycle through SystemVerilog dependencies
 //! and such VHDL references are an error ([`Project::finish`]).
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::fmt;
 use std::sync::Arc;

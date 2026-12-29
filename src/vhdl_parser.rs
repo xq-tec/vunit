@@ -4,43 +4,40 @@
 
 //! Regex-based extraction of design units and references from VHDL source files.
 //!
-//! A port of `vhdl_parser.py`. Like VUnit, the parser doesn't understand VHDL; it finds
-//! design units, generics, ports, references, component instantiations, and library clauses
-//! with regular expressions on the source text after comments are blanked out and the text is
-//! lowercased. Library clauses are riSim's addition: they order the compile of libraries.
+//! This is a port of VUnit's `vhdl_parser.py`.
+//! Like the original, it doesn't understand VHDL: it blanks out comments, lowercases the text, and
+//! searches it with regular expressions.
+//! [`VhdlDesignFile::parse`] is the entry point.
+//! The port leaves out the enumeration, record, and array types of packages, because VUnit only
+//! needs them to generate com codecs, which isn't supported.
 //!
-//! Source files are Latin-1 (VUnit's `HDL_FILE_ENCODING`), so the regular expressions run on
-//! bytes with Unicode disabled, and offsets are byte offsets. `\w` and `\s` are expanded to the
-//! Latin-1 characters Python matches for them. Word boundaries (`\b`) only treat ASCII
-//! characters as word characters, unlike Python.
+//! The parser doesn't know the directives of the conditional analysis.
+//! Before it runs, `sources` therefore blanks out the directives and the text that they exclude;
+//! see [`vhdl_conditional`](crate::vhdl_conditional).
 //!
-//! Component instantiations deviate from VUnit. The regular expression stops at the opening
-//! parenthesis of the first generic or port map instead of matching the map body, so maps
-//! with extended identifiers, string literals or operators don't hide an instantiation. The
-//! component name may have up to two prefixes (`pkg.comp`, `lib.pkg.comp`), and
-//! `lib.pkg.comp` also counts as a `use lib.pkg.comp` reference. An instantiation without
-//! maps is found only with the `component` keyword, since `label : comp;` looks like an
-//! object declaration. An incremental binding indication (`for u : comp port map (…);`)
-//! isn't taken for an instantiation.
+//! As in VUnit, source files are Latin-1 (`HDL_FILE_ENCODING`).
+//! The regular expressions run on bytes with Unicode disabled, so all offsets are byte offsets.
+//! `python_regex` expands `\w` and `\s` to the Latin-1 characters that Python matches for them.
+//! Word boundaries (`\b`) still differ from Python, because they treat only ASCII characters as
+//! word characters.
 //!
-//! References keep the spelling of the unit's name, since a SystemVerilog module or package
-//! that VHDL names is found by its case (see `project`). Selected names `lib.pkg.x` outside use
-//! clauses, of the libraries of the file's library clauses and of `work`, are references too,
-//! which VUnit doesn't find.
+//! The parser finds more than the original:
 //!
-//! PSL verification units (`vunit`, `vprop`, and `vmode`, PSL 7.2) are riSim's addition too: the
-//! parser finds their names, the entity and architecture of their bindings, the units that their
-//! inherit specifications name, and the units that `use vunit` names in configurations (LRM
-//! 7.3.4), so that a file that holds only verification units still joins the compile set.
-//! Verification units in `-- psl` comments aren't found, since comments are blanked out.
-//!
-//! The parser doesn't know the directives of the conditional analysis: `sources` blanks them and
-//! the text that they exclude out first ([`vhdl_conditional`](crate::vhdl_conditional)).
-//!
-//! Not ported: parsing of enumeration, record and array types in packages. VUnit only uses
-//! them for com codec generation, which isn't supported.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! - **Component instantiations:** generic and port maps may contain anything, such as extended
+//!   identifiers, string literals, and operators, and the component's name may have up to two
+//!   prefixes (`pkg.comp`, `lib.pkg.comp`).
+//!   `lib.pkg.comp` also counts as a reference like `use lib.pkg.comp`.
+//! - **Library clauses:** they determine the order in which the libraries are compiled.
+//! - **Spelling:** references keep the name of the unit as it is written, because a SystemVerilog
+//!   module or package that VHDL names is found by its case; see [`project`](crate::project).
+//! - **Selected names:** a name `lib.pkg.x` outside a use clause is a reference, too; see
+//!   [`ReferenceType::SelectedName`].
+//! - **PSL verification units** (`vunit`, `vprop`, and `vmode`, PSL 7.2): the parser finds the
+//!   units, the design units to which they are bound, and the references to them in inherit
+//!   specifications and in the `use vunit` of configurations (LRM 7.3.4).
+//!   A file that contains only verification units can therefore still be part of the files to
+//!   compile.
+//!   Units in `-- psl` comments aren't found, because comments are blanked out.
 
 use std::fmt::Write as _;
 use std::sync::LazyLock;
@@ -61,7 +58,7 @@ use crate::discovery::TestScan;
 #[cfg(test)]
 mod tests;
 
-/// The design units, references and component instantiations found in a VHDL file.
+/// The design units, references, and component instantiations found in a VHDL file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VhdlDesignFile {
     /// Entity declarations.
@@ -76,8 +73,7 @@ pub struct VhdlDesignFile {
     pub contexts: Vec<VhdlContext>,
     /// Component instantiations, in source order.
     ///
-    /// Only instantiations with a generic or port map, or with the `component` keyword, are
-    /// found.
+    /// Only instantiations with a generic or port map, or with the `component` keyword, are found.
     pub component_instantiations: Vec<VhdlComponentInstantiation>,
     /// Component declarations, in source order.
     pub component_declarations: Vec<VhdlComponentDeclaration>,
@@ -87,8 +83,9 @@ pub struct VhdlDesignFile {
     pub verification_units: Vec<VhdlVerificationUnit>,
     /// References to other design units.
     pub references: Vec<VhdlReference>,
-    /// The lowercase names of the libraries that library clauses name, `work` included, in
-    /// source order and without duplicates.
+    /// The lowercase names of the libraries that library clauses name, including `work`.
+    ///
+    /// They are in source order and have no duplicates.
     pub library_clauses: Vec<String>,
     /// Test markers, for test discovery if the file contains a testbench architecture.
     pub tests: TestScan,
@@ -103,7 +100,7 @@ pub struct VhdlEntity {
     pub declared_name: String,
     /// The location of the name.
     pub range: Range,
-    /// Constant generics; type, package and subprogram generics are skipped.
+    /// The constant generics, without type, package, and subprogram generics.
     pub generics: Vec<VhdlInterfaceElement>,
     /// Ports.
     pub ports: Vec<VhdlInterfaceElement>,
@@ -114,7 +111,8 @@ pub struct VhdlEntity {
 pub struct VhdlNamedUnit {
     /// The lowercase name; for a package body, the name of its package.
     pub identifier: String,
-    /// The name in the case it is declared with, backslashes of an extended identifier kept.
+    /// The name in the case it is declared with, including the backslashes of an extended
+    /// identifier.
     pub declared_name: String,
     /// The location of the name.
     pub range: Range,
@@ -165,31 +163,36 @@ pub enum VhdlVunitKind {
 pub struct VhdlVerificationUnit {
     /// The type of the unit.
     pub kind: VhdlVunitKind,
-    /// The lowercase name; `default` for the default verification unit.
+    /// The lowercase name, which is `default` for the default verification unit.
     pub identifier: String,
-    /// The name in the case it is declared with, backslashes of an extended identifier kept.
+    /// The name in the case it is declared with, including the backslashes of an extended
+    /// identifier.
     pub declared_name: String,
     /// The location of the name.
     pub range: Range,
-    /// The design unit that the unit's header binds it to, if any.
+    /// The design unit to which the unit's header binds it, if any.
     pub binding: Option<VhdlVunitBinding>,
 }
 
-/// The design unit that the binding of a verification unit names: the entity at the root of its
-/// hierarchical name, and the architecture, if given; the labels of an instance path after it are
-/// left out.
+/// The design unit to which a verification unit is bound.
+///
+/// A binding can name an instance by its path.
+/// Only the entity at the root of the path and its architecture are kept, without the labels of the
+/// instances.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VhdlVunitBinding {
-    /// The lowercase library of a selected entity name, possibly `work`; `None` for a simple
-    /// name, which names an entity of the unit's own library.
+    /// The lowercase library of the entity, possibly `work`.
     ///
-    /// `lib.e` without an architecture is the entity `e` of `lib` if a library clause of the file
-    /// names `lib` or it is `work`, and else the entity `lib` with the label `e`, as hydrolyze
-    /// reads it.
+    /// `None` stands for the library of the verification unit.
+    /// Without an architecture, `x.e` can mean two things.
+    /// It is the entity `e` of the library `x` if `x` is `work` or a library clause of the file
+    /// names it.
+    /// Otherwise, it is the instance `e` in the entity `x`.
+    /// hydrolyze reads such names in the same way.
     pub library: Option<String>,
     /// The lowercase entity name.
     pub entity: String,
-    /// The entity name as written, backslashes of an extended identifier kept.
+    /// The entity name as written, including the backslashes of an extended identifier.
     pub spelling: String,
     /// The lowercase architecture name, if given.
     pub architecture: Option<String>,
@@ -211,19 +214,22 @@ pub struct VhdlComponentInstantiation {
 pub struct VhdlComponentDeclaration {
     /// The lowercase name.
     pub identifier: String,
-    /// The name in the case it is declared with, backslashes of an extended identifier kept.
+    /// The name in the case it is declared with, including the backslashes of an extended
+    /// identifier.
     pub declared_name: String,
 }
 
 /// A generic or port of an entity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VhdlInterfaceElement {
-    /// The lowercase name (all names, if the element declares several).
+    /// The lowercase name, or the list of names if the element declares several.
     pub identifier: String,
-    /// The mode (`in`, `out`, …), if given; `view` for a mode view indication of VHDL-2019.
+    /// The mode (`in`, `out`, …), if given, or `view` for a mode view indication of VHDL-2019.
     pub mode: Option<String>,
-    /// The subtype indication. For a mode view indication without one, it is the name of the view,
-    /// and for an unspecified type of VHDL-2019, the text from `type` on.
+    /// The subtype indication.
+    ///
+    /// For a mode view indication without a subtype, this is the name of the view.
+    /// For an unspecified type of VHDL-2019, it is the text from `type` on.
     pub subtype_indication: VhdlSubtypeIndication,
     /// The default value, if given.
     pub init_value: Option<String>,
@@ -255,16 +261,17 @@ pub enum ReferenceType {
     Entity,
     /// A configuration aspect.
     Configuration,
-    /// A PSL verification unit that an inherit specification of a verification unit, or a
-    /// verification unit binding indication of a configuration (`use vunit`), names; a simple
-    /// name is in the library `work`.
-    VerificationUnit,
-    /// A selected name `lib.pkg.x` outside a use clause, such as an expanded name of a
-    /// declaration of a package, whose prefix names a library of a library clause of the file or
-    /// `work`.
+    /// A PSL verification unit that an inherit specification or the `use vunit` of a configuration
+    /// names.
     ///
-    /// Unlike a use clause, it makes no library visible, and it may be a record element of an
-    /// object named like a library.
+    /// A name without a library refers to the library `work`.
+    VerificationUnit,
+    /// The prefix `lib.pkg` of a selected name `lib.pkg.x` outside a use clause.
+    ///
+    /// `lib` is `work` or a library that a library clause of the file names.
+    /// Unlike a use clause, a selected name doesn't make a library visible.
+    /// It may also not refer to a design unit at all, but to an element of a record object that has
+    /// the name of a library.
     SelectedName,
 }
 
@@ -279,8 +286,11 @@ pub struct VhdlReference {
     pub design_unit: String,
     /// The name selected within the unit (`all`, an architecture, a package item), if any.
     pub name_within: Option<String>,
-    /// The name of the referenced primary unit as written, backslashes of an extended identifier
-    /// kept; [`design_unit`](Self::design_unit) for references the parser derives.
+    /// The name of the referenced primary unit as written, including the backslashes of an extended
+    /// identifier.
+    ///
+    /// For a reference that the parser derives from a component instantiation, this is
+    /// [`design_unit`](Self::design_unit).
     pub spelling: String,
 }
 
@@ -313,8 +323,7 @@ impl VhdlReference {
         self.reference_type == ReferenceType::Entity
     }
 
-    /// Whether this references a package: by a use clause, a package instantiation, or a
-    /// selected name.
+    /// Whether this references a package, either directly or with a selected name.
     pub const fn is_package_reference(&self) -> bool {
         matches!(
             self.reference_type,
@@ -330,7 +339,7 @@ impl VhdlReference {
 
 /// The file can't be parsed.
 ///
-/// VUnit then treats it as having no design units.
+/// As in VUnit, such a file has no design units.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("{0}")]
 pub struct ParseError(String);
@@ -466,8 +475,10 @@ const WORD_CLASS: &str = r"0-9A-Za-z_\xAA\xB2\xB3\xB5\xB9\xBA\xBC-\xBE\xC0-\xD6\
 /// Python's `\s` for Latin-1 text, as the body of a character class.
 const SPACE_CLASS: &str = r"\t\n\x0B\x0C\r \x1C-\x1F\x85\xA0";
 
-/// A VHDL identifier: a basic identifier, which starts with a Latin-1 letter, or an extended
-/// identifier, whose inner backslashes are doubled.
+/// A VHDL identifier, either basic or extended.
+///
+/// A basic identifier starts with a Latin-1 letter.
+/// Backslashes inside an extended identifier are doubled.
 const ID_PATTERN: &str = r"[A-Za-z\xC0-\xD6\xD8-\xF6\xF8-\xFF]\w*|\\(?:[^\n\r\\]|\\\\)+\\";
 
 const PACKAGE_INSTANCE_PATTERN: &str =
@@ -494,8 +505,9 @@ const MULTILINE_DOTALL: Flags = Flags {
 
 /// Compiles a Python regular expression.
 ///
-/// `<ID>` stands for [`ID_PATTERN`]; `\w` and `\s` get Python's Latin-1 meaning. All
-/// expressions are case-insensitive, as in VUnit (the parsed code is lowercase anyway).
+/// `<ID>` stands for [`ID_PATTERN`], and `\w` and `\s` match the same Latin-1 characters as in
+/// Python.
+/// All expressions are case-insensitive, as in VUnit.
 #[expect(
     clippy::unwrap_used,
     reason = "the patterns are constants; a broken one fails every test"
@@ -575,12 +587,17 @@ const COMPONENT_NAME_PATTERN: &str = r"(?:<ID>)(?:\.(?:<ID>)){0,2}";
 
 /// A component instantiation with a generic or port map, up to the map's opening parenthesis.
 ///
-/// It also matches the `for` and instantiation list of a configuration specification or
-/// component configuration with an incremental binding indication (`for u1, u2 : comp port
-/// map (`, IEEE 1076-2008 §7.3.2.1), which [`parse_component_instantiation`] drops.
+/// The expression doesn't match the map itself, so that extended identifiers, string literals, or
+/// operators in the map can't hide the instantiation.
 ///
-/// The expressions have no capture groups, because resolving them costs five times as much
-/// as the search in large netlists; [`parse_component_instantiation`] splits the match.
+/// An incremental binding indication of a configuration looks like an instantiation, for example
+/// `for u1, u2 : comp port map (` (IEEE 1076-2008 §7.3.2.1).
+/// The expression includes the `for` and the list of instances so that
+/// [`parse_component_instantiation`] recognizes and drops such a match.
+///
+/// There are no capture groups, because resolving them takes five times as long as the search
+/// itself in large netlists.
+/// [`parse_component_instantiation`] splits the match instead.
 static COMPONENT_WITH_MAP_RE: LazyLock<Regex> = LazyLock::new(|| {
     python_regex(
         &format!(
@@ -590,7 +607,9 @@ static COMPONENT_WITH_MAP_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// A component instantiation without maps, which needs the `component` keyword.
+/// A component instantiation without maps.
+///
+/// It needs the `component` keyword, because `label : comp;` looks like an object declaration.
 static COMPONENT_WITHOUT_MAP_RE: LazyLock<Regex> = LazyLock::new(|| {
     python_regex(
         &format!(r"(?:<ID>)\s*:\s*component\b\s*{COMPONENT_NAME_PATTERN}\s*;"),
@@ -622,8 +641,9 @@ static ARCHITECTURE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PACKAGE_START_RE: LazyLock<Regex> =
     LazyLock::new(|| python_regex(r"\bpackage\s+(?P<id><ID>)\s+is", MULTILINE));
 
-/// Package instantiations at the start of a line. The indentation heuristic skips nested
-/// instantiations.
+/// Package instantiations at the start of a line.
+///
+/// An indented one is probably nested in another declarative region, so it is skipped.
 static PACKAGE_INSTANCE_DECLARATION_RE: LazyLock<Regex> =
     LazyLock::new(|| python_regex(&format!("^{PACKAGE_INSTANCE_PATTERN}"), MULTILINE));
 
@@ -681,8 +701,10 @@ static SUBTYPE_INDICATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// A mode view indication (IEEE 1076-2019 6.5.2): `view v`, `view v of t`, or `view (v) of t`. In
-/// VHDL-2008, `view` can be the name of a type, also with a constraint.
+/// A mode view indication (IEEE 1076-2019 6.5.2): `view v`, `view v of t`, or `view (v) of t`.
+///
+/// In VHDL-2008, `view` can also be the name of a type, as in `view (3 downto 0)`, which doesn't
+/// match.
 static MODE_VIEW_RE: LazyLock<Regex> = LazyLock::new(|| {
     python_regex(
         concat!(
@@ -733,8 +755,9 @@ static VERIFICATION_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// A verification unit binding indication of a configuration (LRM 7.3.4), whose names
-/// [`unit_names`] splits.
+/// A verification unit binding indication of a configuration (LRM 7.3.4).
+///
+/// [`unit_names`] splits its list of names.
 static USE_VUNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     python_regex(
         r"\buse\s+vunit\s+(?P<names>(?:<ID>)(?:\.(?:<ID>))?(?:\s*,\s*(?:<ID>)(?:\.(?:<ID>))?)*)\s*;",
@@ -742,9 +765,10 @@ static USE_VUNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// Replaces comments with spaces, so offsets stay the same.
+/// Replaces comments with spaces, so that offsets stay the same.
 ///
-/// String literals are skipped, so `"--"` inside a string isn't a comment.
+/// A `--` inside a string literal doesn't start a comment.
+/// Delimited comments (`/* … */`) aren't recognized and stay.
 pub fn remove_comments(code: &[u8]) -> Vec<u8> {
     let mut result = code.to_vec();
     for captures in COMMENT_RE.captures_iter(code) {
@@ -781,15 +805,18 @@ fn optional_group(captures: &Captures<'_>, name: &str) -> Option<String> {
     captures.name(name).map(|found| latin1(found.as_bytes()))
 }
 
-/// The text of the group `name` of a match on the lowercased code, in the case of `source`.
+/// Returns the text of the group `name` in the case in which it is written in `source`.
+///
+/// `captures` must be a match on the lowercased code, which has the same offsets as `source`.
 fn spelling(source: &[u8], captures: &Captures<'_>, name: &str) -> String {
     captures
         .name(name)
         .map_or_else(String::new, |found| latin1(&source[found.range()]))
 }
 
-/// The text of `part`, a part of `code`, in the case of `source`, which has the offsets of
-/// `code`.
+/// Returns the text of `part` in the case in which it is written in `source`.
+///
+/// `part` must be a slice of `code`, which has the same offsets as `source`.
 fn spelling_of(source: &[u8], code: &[u8], part: &[u8]) -> String {
     let start = part.as_ptr().addr() - code.as_ptr().addr();
     latin1(&source[start..start + part.len()])
@@ -873,8 +900,10 @@ fn find_closing_parenthesis(code: &[u8]) -> Result<usize, ParseError> {
     ))
 }
 
-/// Finds an interface list that starts with `start` (ending in `(`) and is followed by `;`,
-/// and returns the code from `start` up to and including the semicolon.
+/// Returns the generic or port clause that `start` finds, up to and including its semicolon.
+///
+/// `start` must match up to the opening parenthesis of the clause.
+/// The result is `None` if there is no clause, or if no semicolon follows its closing parenthesis.
 fn find_interface_clause<'code>(
     code: &'code [u8],
     start: &Regex,
@@ -894,7 +923,8 @@ fn interface_list(clause: &[u8]) -> &[u8] {
         .iter()
         .position(|&byte| byte == b'(')
         .map_or(0, |index| index + 1);
-    // Python's `rfind` returns -1 when nothing is found, which drops the last character.
+    // VUnit takes the position from Python's `rfind`, which is -1 if there is no `)`.
+    // As the end of a slice, -1 drops the last character.
     let end = clause
         .iter()
         .rposition(|&byte| byte == b')')
@@ -1065,8 +1095,9 @@ fn find_component_instantiations(code: &[u8]) -> Vec<VhdlComponentInstantiation>
         .collect()
 }
 
-/// Compiles a regular expression for the lowercased code like [`python_regex`], but
-/// case-sensitive, which searches faster.
+/// Compiles a regular expression for the lowercased code.
+///
+/// Unlike [`python_regex`], the expression is case-sensitive, which makes the search faster.
 #[expect(
     clippy::unwrap_used,
     reason = "the patterns are built from constants and escaped names; a broken one fails every \
@@ -1079,10 +1110,12 @@ fn lowercase_regex(pattern: &str) -> Regex {
 
 /// Splits a match of [`COMPONENT_WITH_MAP_RE`] or [`COMPONENT_WITHOUT_MAP_RE`].
 ///
-/// `keyword` says whether the match has the `component` keyword for sure. Otherwise a leading
-/// `component` is the keyword if, like in the regular expression, a name and a map follow it.
-/// A match that starts with `for`, a reserved word, belongs to a configuration specification
-/// or component configuration and gives `None`.
+/// The result is `None` for a match that starts with the reserved word `for`, because it belongs to
+/// a configuration specification or a component configuration.
+///
+/// `keyword` says whether the match certainly contains the `component` keyword.
+/// Otherwise, a leading `component` is the keyword only if a name and a map follow it, as in the
+/// regular expression.
 fn parse_component_instantiation(
     matched: &[u8],
     keyword: bool,
@@ -1138,7 +1171,11 @@ fn dotted_name(code: &[u8], start: usize) -> Vec<(usize, usize)> {
     names
 }
 
-/// Returns the end of the identifier (as in [`ID_PATTERN`]) that starts at `start`, if any.
+/// Returns the end of the identifier that starts at `start`, if there is one.
+///
+/// TODO: Accept all identifiers of [`ID_PATTERN`].
+/// A basic identifier that starts with a letter outside ASCII isn't found, and an extended
+/// identifier ends at its first doubled backslash.
 fn identifier_end(code: &[u8], start: usize) -> Option<usize> {
     match *code.get(start)? {
         b'\\' => {
@@ -1167,7 +1204,7 @@ fn skip_python_space(code: &[u8], start: usize) -> usize {
 
 /// Returns a package reference for each distinct `lib.pkg.comp` instantiation.
 ///
-/// Analyzing the file needs `lib.pkg`, as for `use lib.pkg.comp`.
+/// The file can only be analyzed after `lib.pkg`, as if it contained `use lib.pkg.comp`.
 fn component_package_references(
     instantiations: &[VhdlComponentInstantiation],
 ) -> Vec<VhdlReference> {
@@ -1191,8 +1228,9 @@ fn component_package_references(
     references
 }
 
-/// Returns the libraries that the library clauses of `code` name, in source order and without
-/// duplicates.
+/// Returns the libraries that the library clauses of `code` name.
+///
+/// They are in source order and have no duplicates.
 fn find_library_clauses(code: &[u8]) -> Vec<String> {
     let mut libraries: Vec<String> = Vec::new();
     for captures in LIBRARY_CLAUSE_RE.captures_iter(code) {
@@ -1285,16 +1323,18 @@ fn find_references(code: &[u8], source: &[u8]) -> Vec<VhdlReference> {
     references
 }
 
-/// Finds the component declarations, and the selected names that are references, in one pass
-/// over `code`, since a pass costs in large netlists.
+/// Finds the component declarations, and the selected names that are references.
 ///
-/// A component declaration is a `component` keyword that neither a colon (of an instantiation)
-/// nor `end` precedes.
+/// One pass over `code` finds both, because each pass takes time in large netlists.
 ///
-/// A selected name `lib.unit.x` is a [`ReferenceType::SelectedName`] reference if `lib` is one
-/// of `libraries`, the libraries of the file's library clauses, or `work`, once per unit, unless
-/// a package reference of `references` names the unit.
-/// A name whose prefix continues another name, such as `a.lib.unit.x`, isn't one.
+/// The `component` keyword starts a declaration unless it follows a colon, as in an instantiation,
+/// or an `end`.
+///
+/// A selected name `lib.unit.x` is a [`ReferenceType::SelectedName`] reference if `lib` is `work`
+/// or one of `libraries`, the libraries of the file's library clauses.
+/// There is only one such reference per unit, and none if `references` already contains a package
+/// reference to the unit.
+/// A name that continues another one, such as `lib.unit.x` in `a.lib.unit.x`, is skipped.
 fn find_declarations_and_selected_names(
     code: &[u8],
     source: &[u8],
@@ -1316,7 +1356,7 @@ fn find_declarations_and_selected_names(
         .collect();
     let mut declarations = Vec::new();
     let mut selected_names = Vec::new();
-    // Literals alone search fastest; the names after them are parsed here.
+    // A search for literals alone is the fastest, so the names after them are parsed here.
     for matched in lowercase_regex(&alternatives.join("|")).find_iter(code) {
         let start = matched.start();
         if start > 0 && (is_python_word(code[start - 1]) || matches!(code[start - 1], b'.' | b'\\'))
@@ -1361,14 +1401,17 @@ fn find_declarations_and_selected_names(
     (declarations, selected_names)
 }
 
-/// Finds the verification units, and adds the references of their inherit specifications and of
-/// the `use vunit` of configurations to `references`.
+/// Returns the verification units, and adds the references to other verification units to
+/// `references`.
 ///
-/// A unit's binding is the parenthesized hierarchical name before its brace; a parenthesized
-/// formal parameter list, whose first name another name follows, gives a unit without a binding.
-/// Only the inherit specifications at the start of a unit's items are found, where PSL 7.2 puts
-/// them. `libraries` are the libraries of the file's library clauses, which a binding `lib.e`
-/// may name.
+/// These references come from inherit specifications and from the `use vunit` of configurations.
+/// Inherit specifications are only found at the start of a unit's items, where PSL 7.2 puts them.
+///
+/// The parentheses before the brace of a unit contain either the hierarchical name of its binding
+/// or a list of formal parameters.
+/// A unit with formal parameters has no binding.
+/// `libraries` are the libraries of the file's library clauses, which decide how a binding `lib.e`
+/// is read; see [`VhdlVunitBinding::library`].
 fn find_verification_units(
     code: &[u8],
     source: &[u8],
@@ -1418,8 +1461,9 @@ fn find_verification_units(
     units
 }
 
-/// The binding of a verification unit whose parenthesized context specification starts at
-/// `start`, or `None` for a formal parameter list.
+/// Returns the binding of a verification unit, or `None` if it has a formal parameter list instead.
+///
+/// `start` is the offset after the opening parenthesis.
 fn vunit_binding(
     code: &[u8],
     source: &[u8],
@@ -1459,7 +1503,7 @@ fn vunit_binding(
         };
         (names, None, after_names)
     };
-    // A formal parameter list continues with a name after its parameter specification.
+    // In a formal parameter list, another name follows here.
     if !matches!(
         code.get(skip_python_space(code, rest)),
         Some(&(b')' | b'.' | b'/'))
@@ -1474,8 +1518,9 @@ fn vunit_binding(
     })
 }
 
-/// Adds a reference for each unit that the inherit specifications at `start`, the start of the
-/// items of a verification unit, name.
+/// Adds a reference for each unit that the inherit specifications of a verification unit name.
+///
+/// `start` is the offset at which the items of the unit start.
 fn inherited_units(code: &[u8], source: &[u8], start: usize, references: &mut Vec<VhdlReference>) {
     let mut position = start;
     loop {
@@ -1500,8 +1545,10 @@ fn inherited_units(code: &[u8], source: &[u8], start: usize, references: &mut Ve
     }
 }
 
-/// Adds a reference for each name of the comma-separated list of unit names, `v` or `lib.v`, at
-/// `start`, and returns the offset after the list, or `None` if a name is missing.
+/// Adds a reference for each name of a comma-separated list of verification units.
+///
+/// A name has the form `v` or `lib.v`, and the list starts at `start`.
+/// Returns the offset after the list, or `None` if a name is missing or has another form.
 fn unit_names(
     code: &[u8],
     source: &[u8],

@@ -2,32 +2,34 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The finders of design elements and references in preprocessed tokens.
+//! The finders, which look for design elements and references in the preprocessed tokens.
 //!
-//! A port of `VerilogDesignFile`, `VerilogModule`, and `VerilogPackage` of
+//! This is a port of `VerilogDesignFile`, `VerilogModule`, and `VerilogPackage` of
 //! `vunit/parsing/verilog/parser.py`.
-//! Like upstream, the finders don't parse SystemVerilog; they look for short token patterns after
-//! white space, comments, and newlines are removed.
+//! Like upstream, the finders look only for short token patterns.
+//! White space, comments, and newlines are removed from the tokens first.
 //!
-//! Deviations from upstream:
+//! The finders deviate from upstream in the following points:
 //!
-//! - Interfaces, programs, primitives, and `macromodule` are definitions too, and their end
-//!   keywords close any of them.
-//!   `interface class`, `virtual interface`, `extern module`, and the generic interface ports
-//!   `interface name` and `interface.modport name` don't start a definition.
-//!   The lifetime in `module automatic name` isn't the name.
-//! - The finders reclassify identifiers and keywords with the keyword set of the file, so that a
-//!   macro defined by an option reads the same in a Verilog and in a SystemVerilog file.
-//! - `import a::x, b::y;` imports `b` too.
-//! - A package reference `p::x` right after an identifier is found; upstream skips it.
-//! - `name.modport port`, an interface port with a modport, is an instance of `name`; upstream
-//!   takes the modport for the instance.
-//! - The name of a parameter is the last identifier of its declaration before its default, not
-//!   the first or second token after `parameter`, which may be the type; a parameter records
-//!   whether it is declared `parameter string NAME`.
-//! - At the end of the tokens, the finders stop instead of failing.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! - **Definitions:** Upstream finds only modules.
+//!   Here, macromodules, interfaces, programs, and primitives are definitions too.
+//!   The end keyword of any kind closes a definition.
+//!   Some uses of the keywords don't start a definition: `interface class`, `virtual interface`,
+//!   `extern module`, and the generic interface ports `interface name` and
+//!   `interface.modport name`.
+//!   In `module automatic name`, the lifetime isn't mistaken for the name.
+//! - **Keywords:** The finders classify all identifiers and keywords again with the keyword set of
+//!   the file.
+//!   The macros of the options are always tokenized as SystemVerilog, but may be used in a Verilog
+//!   file.
+//! - **Imports:** `import a::x, b::y;` also imports `b`.
+//! - **Package references:** `p::x` is also found directly after an identifier.
+//! - **Interface ports:** `name.modport port` is an instance of `name`.
+//!   Upstream takes the modport for the definition.
+//! - **Parameters:** The name of a parameter is the last identifier before its default.
+//!   Upstream takes the first or second token after `parameter`, which can be the type.
+//!   In addition, a parameter records whether it is declared as `parameter string NAME`.
+//! - **End of the tokens:** The finders stop there without an error.
 
 use std::sync::Arc;
 
@@ -42,8 +44,10 @@ use super::tokenizer::Kind;
 use super::tokenizer::Source;
 use super::tokenizer::Token;
 
-/// Returns the tokens that the finders look at: without white space, comments, and newlines,
-/// and with identifiers and keywords classified by `keywords`.
+/// Returns the tokens that the finders need.
+///
+/// White space, comments, and newlines are removed, and `keywords` classifies the identifiers and
+/// keywords again.
 pub(crate) fn significant_tokens(tokens: Vec<Token>, keywords: KeywordSet) -> Vec<Token> {
     tokens
         .into_iter()
@@ -62,7 +66,7 @@ pub(crate) fn significant_tokens(tokens: Vec<Token>, keywords: KeywordSet) -> Ve
         .collect()
 }
 
-/// Returns the name of `token` and its range if it is spelled in `top` itself.
+/// Returns the name of `token`, with its range if the name is written in `top` itself.
 fn name_of(token: &Token, top: &Arc<Source>) -> SvName {
     SvName {
         name: token.value().into_owned(),
@@ -74,7 +78,7 @@ fn name_of(token: &Token, top: &Arc<Source>) -> SvName {
     }
 }
 
-/// Returns the kind of definition that the keyword at `index` starts, if it starts one.
+/// Returns the kind of the definition that starts at `index`, or `None` if none starts there.
 fn definition_start(tokens: &[Token], index: usize) -> Option<SvDefinitionKind> {
     let Kind::Keyword(keyword) = tokens[index].kind else {
         return None;
@@ -101,7 +105,7 @@ fn definition_start(tokens: &[Token], index: usize) -> Option<SvDefinitionKind> 
     }
 }
 
-/// Returns `true` if the token ends a definition.
+/// Returns `true` if the token is the end keyword of a definition.
 const fn is_definition_end(token: &Token) -> bool {
     matches!(
         token.kind,
@@ -114,8 +118,9 @@ const fn is_definition_end(token: &Token) -> bool {
     )
 }
 
-/// Returns the index of the name of the design element whose keyword is at `index`, skipping a
-/// lifetime.
+/// Returns the index of the name of the design element whose keyword is at `index`.
+///
+/// A lifetime between the keyword and the name is skipped.
 fn name_index(tokens: &[Token], index: usize) -> Option<usize> {
     let next = tokens.get(index + 1)?;
     let is_lifetime = matches!(
@@ -128,7 +133,7 @@ fn name_index(tokens: &[Token], index: usize) -> Option<usize> {
     tokens[name].kind.is_name().then_some(name)
 }
 
-/// Finds the definitions; nested ones are ignored (upstream's `VerilogModule.find`).
+/// Finds the definitions that aren't nested in other ones (upstream's `VerilogModule.find`).
 pub(crate) fn find_definitions(tokens: &[Token], top: &Arc<Source>) -> Vec<SvDefinition> {
     let mut results = Vec::new();
     let mut current: Option<SvDefinition> = None;
@@ -169,19 +174,20 @@ pub(crate) fn find_definitions(tokens: &[Token], top: &Arc<Source>) -> Vec<SvDef
     results
 }
 
-/// How many tokens after `parameter` [`parse_parameter`] looks at.
+/// The number of tokens after `parameter` that [`parse_parameter`] examines.
 const MAX_PARAMETER_TOKENS: usize = 64;
 
-/// Returns the parameter declared at `index`
-/// (upstream's `VerilogModule.parse_parameter`).
+/// Returns the parameter that is declared at `index` (upstream's `VerilogModule.parse_parameter`).
 ///
-/// The name is the last identifier before the first `=`, `,`, `;`, or `)` outside parentheses
-/// and brackets, within [`MAX_PARAMETER_TOKENS`] tokens.
-/// Upstream takes the second token after `parameter` if that is an identifier, else the first,
-/// which gives the type in `parameter int unsigned N`, `parameter logic [7:0] N`, and
-/// `parameter p::t N`.
-/// The parameter is a string parameter if the only token between `parameter` and the name is
-/// the keyword `string`, and the name has no unpacked dimensions, which make it an array.
+/// The declaration ends at the first `=`, `,`, `;`, or `)` outside parentheses and brackets, or
+/// after [`MAX_PARAMETER_TOKENS`] tokens.
+/// The name is the last identifier before that.
+/// Upstream takes the second token after `parameter` if it is an identifier, and otherwise the
+/// first.
+/// In `parameter int unsigned N`, `parameter logic [7:0] N`, and `parameter p::t N`, this would be
+/// the type.
+///
+/// The condition for a string parameter is described at [`SvParameter::string`].
 fn parse_parameter(tokens: &[Token], index: usize) -> Option<SvParameter> {
     if tokens[index].kind != Kind::Keyword(Keyword::Parameter) {
         return None;
@@ -221,7 +227,7 @@ pub(crate) fn find_packages(tokens: &[Token], top: &Arc<Source>) -> Vec<SvName> 
         .collect()
 }
 
-/// Finds the imported packages, in order (upstream's `VerilogDesignFile.find_imports`).
+/// Finds the imported packages in order (upstream's `VerilogDesignFile.find_imports`).
 pub(crate) fn find_imports(tokens: &[Token], problems: &mut Vec<Problem>) -> Vec<String> {
     let mut results = Vec::new();
     let mut index = 0;
@@ -243,7 +249,7 @@ pub(crate) fn find_imports(tokens: &[Token], problems: &mut Vec<Problem>) -> Vec
             continue;
         }
         results.push(package.value().into_owned());
-        // The further packages of `import a::x, b::y;`.
+        // Find the other packages in `import a::x, b::y;`.
         while let Some(item) = tokens.get(index)
             && !matches!(item.kind, Kind::SemiColon | Kind::Keyword(Keyword::Import))
         {
@@ -260,15 +266,17 @@ pub(crate) fn find_imports(tokens: &[Token], problems: &mut Vec<Problem>) -> Vec
     results
 }
 
-/// Finds the package references `p::x`, in order
-/// (upstream's `VerilogDesignFile.find_package_references`).
+/// Finds the package references `p::x` in order (upstream's
+/// `VerilogDesignFile.find_package_references`).
+///
+/// Import declarations are left to [`find_imports`].
 pub(crate) fn find_package_references(tokens: &[Token]) -> Vec<String> {
     let mut results = Vec::new();
     let mut index = 0;
     while let Some(token) = tokens.get(index) {
         index += 1;
         if token.kind == Kind::Keyword(Keyword::Import) {
-            // Past the `;`.
+            // Skip the import declaration, including its `;`.
             index += tokens[index..]
                 .iter()
                 .position(|item| item.kind == Kind::SemiColon)
@@ -288,15 +296,17 @@ pub(crate) fn find_package_references(tokens: &[Token]) -> Vec<String> {
     results
 }
 
-/// Finds the instances and interface ports, `name name`, `name #`, and `name.modport name`, in
-/// order (upstream's `VerilogDesignFile.find_instances`).
+/// Finds the instances and interface ports in order (upstream's
+/// `VerilogDesignFile.find_instances`).
+///
+/// They are recognized by the patterns `name name`, `name #`, and `name.modport name`.
 pub(crate) fn find_instances(tokens: &[Token]) -> Vec<String> {
     let mut results = Vec::new();
     let mut index = 0;
     while let Some(token) = tokens.get(index) {
         index += 1;
         if matches!(token.kind, Kind::Keyword(Keyword::Begin | Keyword::End)) {
-            // A block label: `begin : name`.
+            // Skip a block label, such as `: name` in `begin : name`.
             if tokens
                 .get(index)
                 .is_some_and(|colon| colon.kind == Kind::Colon)

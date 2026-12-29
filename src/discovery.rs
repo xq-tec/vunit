@@ -2,34 +2,40 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Discovery of testbenches and their tests, and the testcases to run.
+//! Discovery of testbenches and their tests, and of the testcases to run.
 //!
-//! A port of `test/bench.py`, `test/bench_list.py` and the naming in `test/suites.py`.
+//! A *testbench* is an entity with a generic `runner_cfg`, or a module (or macromodule) with a
+//! parameter `runner_cfg`, which the macro `` `TEST_SUITE `` of `vunit_defines.svh` declares.
+//! Each of its tests is run in one or more [configurations](crate::configuration), and each
+//! combination of a test and a configuration is a [`Testcase`].
+//! A testbench without explicit tests has one *implicit test*.
 //!
-//! The VHDL parser and the SystemVerilog scanner record the test markers of every file in a
-//! [`TestScan`], so discovery works on parse results and doesn't read files. Discovery then:
+//! Discovery has two steps:
 //!
-//! - finds testbenches: entities with a `runner_cfg` generic, and modules and macromodules with
-//!   a `runner_cfg` parameter (`tb_filter`), which `` `TEST_SUITE `` of `vunit_defines.svh`
-//!   declares;
-//! - checks that each entity testbench has exactly one architecture, and takes the tests and
-//!   attributes of that architecture's file, or of the module's file;
-//! - creates the configurations of every test from the project's
-//!   [`TestConfigSpec`]s and names the resulting testcases.
+//! - When a source file is parsed, the VHDL parser and the SystemVerilog scanner record its test
+//!   markers in a [`TestScan`].
+//! - [`discover`] works on these parse results, and doesn't read files. It finds the testbenches of
+//!   a [`Project`], takes the tests and attributes from the file of the architecture or module, and
+//!   applies the [`TestConfigSpec`]s of the project to them.
 //!
-//! Differences from VUnit:
+//! This is a port of `test/bench.py`, `test/bench_list.py`, and the naming in `test/suites.py`.
+//! Names in parentheses in the comments below, such as `_find_tests`, are those of the ported
+//! Python code.
 //!
-//! - Problems are reported as diagnostics. A testbench with errors (duplicate tests, invalid
-//!   attributes, no or several architectures) is skipped instead of aborting the run.
-//! - Every test runs in its own simulation; `run_all_in_same_sim` is accepted and ignored.
-//! - Testcase names keep the case of the entity declaration (VUnit lowercases them).
-//! - Test names that differ only in case produce a warning, since patterns can't tell them apart.
-//! - An interface or program with a `runner_cfg` parameter gets a warning that only modules are
-//!   testbenches; a module with the name of an entity testbench of its library, which testcase
-//!   names couldn't tell apart, is an error, and isn't run.
-//! - A VHDL configuration set on a module testbench is a warning, and is ignored.
+//! # Differences from VUnit
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! - Problems are reported as diagnostics. A testbench with errors, such as duplicate tests,
+//!   invalid attributes, or several architectures, is skipped, and the others still run.
+//! - Every test runs in a simulation of its own. `run_all_in_same_sim` is accepted and ignored.
+//! - Testcase names keep the case of the entity declaration, whereas VUnit converts them to
+//!   lowercase.
+//! - Test names that differ only in case cause a warning, because testcase patterns can't tell them
+//!   apart.
+//! - For the same reason, a module that has the name of an entity testbench in its library is an
+//!   error, and isn't run.
+//! - An interface or program with a parameter `runner_cfg` causes a warning, because only modules
+//!   can be testbenches.
+//! - A VHDL configuration for a module testbench causes a warning, and is ignored.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -72,18 +78,24 @@ use crate::vhdl_standard::VhdlStandard;
 #[cfg(test)]
 mod tests;
 
-/// A test that can be run, as shown to clients.
+/// A test in a configuration, as clients see it.
+///
+/// It is the unit that clients select and run.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Testcase {
-    /// The full name: `lib.tb[.config].test`, or `lib.tb[.config]` / `lib.tb.all` for a
-    /// testbench without explicit tests.
+    /// The full name, `library.testbench[.configuration].test`.
+    ///
+    /// For a testbench without explicit tests, it is `library.testbench.configuration`, or
+    /// `library.testbench.all` in the default configuration.
     pub name: String,
-    /// The absolute path of the file with the test.
+    /// The absolute path of the file that contains the test.
     pub file: Utf8PathBuf,
-    /// The location of the test name in `run("…")` or `` `TEST_CASE("…") ``, or of
-    /// `test_runner_setup` or `` `TEST_SUITE `` for a testbench without explicit tests.
+    /// The location of the test name in `run("…")` or `` `TEST_CASE("…") ``.
+    ///
+    /// For a testbench without explicit tests, it is the location of the marker of the test suite,
+    /// `test_runner_setup` or `` `TEST_SUITE ``.
     pub range: Range,
-    /// User attribute names of the test and its configuration, sorted.
+    /// The names of the user attributes of the test and its configuration, sorted.
     pub attributes: Vec<String>,
 }
 
@@ -91,22 +103,23 @@ pub struct Testcase {
 // Scanning
 // -------------------------------------------------------------------------------------------------
 
-/// The test markers found in a VHDL file, or in a SystemVerilog or Verilog file.
+/// The test markers of a VHDL, SystemVerilog, or Verilog file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestScan {
-    /// Explicit tests (`run("…")`, `` `TEST_CASE("…") ``), in file order.
+    /// The explicit tests, `run("…")` or `` `TEST_CASE("…") ``, in file order.
     pub tests: Vec<ScannedTest>,
-    /// The first `test_runner_setup(` call or `` `TEST_SUITE ``, the location of an implicit
-    /// test.
+    /// The first call of `test_runner_setup`, or the first `` `TEST_SUITE ``.
+    ///
+    /// An implicit test has the location of this marker.
     pub suite: Option<ScannedTest>,
-    /// Attributes: first all legacy `vunit_pragma`s, then all `vunit:` attributes.
+    /// The attributes: first every legacy `vunit_pragma`, and then every `vunit:` attribute.
     pub attributes: Vec<ScannedAttribute>,
 }
 
-/// A test name, or the `test_runner_setup` call or `` `TEST_SUITE ``.
+/// A test, or the marker of a test suite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScannedTest {
-    /// The test name, or `test_runner_setup` as written, or `` `TEST_SUITE ``.
+    /// The name of the test, or the marker of the test suite as written.
     pub name: String,
     /// The byte offset of the name.
     pub offset: usize,
@@ -117,7 +130,7 @@ pub struct ScannedTest {
 /// An attribute in a comment: `-- vunit: name` or the legacy `vunit_pragma name`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScannedAttribute {
-    /// The attribute name; user attributes start with `.`.
+    /// The attribute name, which starts with `.` for a user attribute.
     pub name: String,
     /// Whether this is a legacy `vunit_pragma`, which always applies to the whole file.
     pub legacy: bool,
@@ -145,18 +158,22 @@ static ATTRIBUTE_RE: LazyLock<Regex> =
 static PRAGMA_LEGACY_RE: LazyLock<Regex> =
     LazyLock::new(|| python_regex(r"vunit_pragma\s+(?P<name>[a-zA-Z0-9_\-]+)", NO_FLAGS));
 
-/// `_RE_VERILOG_TEST_CASE`, case-sensitive like upstream's.
+/// Matches a test in SystemVerilog (`_RE_VERILOG_TEST_CASE`); it is case-sensitive, as in VUnit.
 static SV_TEST_CASE_RE: LazyLock<Regex> =
     LazyLock::new(|| sv_regex(r#"`TEST_CASE\s*\(\s*"(?P<name>.*?)"\s*\)"#, false));
 
-/// `_RE_VERILOG_TEST_SUITE`, with the whole match as the name.
+/// Matches the marker of a test suite in SystemVerilog (`_RE_VERILOG_TEST_SUITE`).
+///
+/// The group `name`, from which [`scan_markers`] takes the location, contains the whole marker.
 static SV_TEST_SUITE_RE: LazyLock<Regex> =
     LazyLock::new(|| sv_regex(r"(?P<name>`TEST_SUITE)\b", false));
 
-/// `VERILOG_REMOVE_COMMENT_RE`: line and block comments, not aware of string literals.
+/// Matches line and block comments (`VERILOG_REMOVE_COMMENT_RE`), even those in string literals.
 static SV_COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| sv_regex(r"(//[^\n]*)|(/\*.*?\*/)", true));
 
-/// Compiles a case-sensitive regular expression over bytes, `.` matching newlines if `dot_all`.
+/// Compiles a case-sensitive regular expression for bytes.
+///
+/// `dot_all` says whether `.` also matches line breaks.
 #[expect(
     clippy::unwrap_used,
     reason = "the patterns are constants; a broken one fails every test"
@@ -171,18 +188,16 @@ fn sv_regex(pattern: &str, dot_all: bool) -> Regex {
 
 /// Scans a VHDL file for tests (`_find_tests`) and attributes (`_find_attributes`).
 ///
-/// `code` is `source` with comments blanked out. Tests are searched in `code`, attributes in
-/// `source`, since they are written in comments.
+/// `code` is `source` with its comments replaced by spaces.
+/// Tests are searched in `code`, but attributes in `source`, because they are written in comments.
 pub(crate) fn scan_tests(source: &[u8], code: &[u8], lines: &LineIndex<'_>) -> TestScan {
     scan_markers(source, code, lines, (&TEST_CASE_RE, &TEST_SUITE_RE), latin1)
 }
 
-/// Scans a SystemVerilog or Verilog file for the tests and attributes of VUnit's SystemVerilog
-/// testbenches, as `_find_tests` and `_find_attributes` do for them.
+/// Scans a SystemVerilog or Verilog file for tests and attributes.
 ///
-/// Tests are `` `TEST_CASE("name") `` and `` `TEST_SUITE `` in `source` with its comments
-/// blanked out (`_remove_verilog_comments`), attributes are searched in `source`.
-/// Test names are UTF-8, like the string literals that `vunit_pkg` compares them with.
+/// Tests are searched in `source` without its comments, and attributes in the whole of `source`.
+/// Test names are decoded as UTF-8, like the string literals that `vunit_pkg` compares them with.
 pub(crate) fn scan_sv_tests(source: &[u8], lines: &LineIndex<'_>) -> TestScan {
     let mut code = source.to_vec();
     for found in SV_COMMENT_RE.find_iter(source) {
@@ -201,8 +216,9 @@ pub(crate) fn scan_sv_tests(source: &[u8], lines: &LineIndex<'_>) -> TestScan {
     )
 }
 
-/// Scans `code` for tests with `test_case` and the first suite with `test_suite`, and
-/// `source` for attributes; `decode` decodes the names.
+/// Scans `code` for tests and the first test suite, and `source` for attributes.
+///
+/// `decode` converts the bytes of a name to text.
 fn scan_markers(
     source: &[u8],
     code: &[u8],
@@ -246,13 +262,13 @@ fn scan_markers(
 // Tests of a testbench
 // -------------------------------------------------------------------------------------------------
 
-/// A test of a testbench after attributes have been associated with it.
+/// A test of a testbench, with the attributes that belong to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BenchTest {
-    /// `None` for the implicit test.
+    /// The name; `None` for the implicit test.
     name: Option<String>,
     range: Range,
-    /// User attribute names.
+    /// The names of its user attributes.
     attributes: Vec<String>,
 }
 
@@ -263,11 +279,12 @@ struct BenchTests {
     fail_on_warning: bool,
 }
 
-/// Associates attributes with tests and checks them (`_find_tests_and_attributes` and
-/// `TestBench.scan_tests_from_file`).
+/// Finds out to which test each attribute belongs, and checks tests and attributes.
 ///
-/// `suite` names the marker of the test suite in the warning about a file without tests.
-/// Returns `None` if there are errors; they are added to `diagnostics`.
+/// Returns `None` if there are errors, which are added to `diagnostics`.
+/// `suite` is the marker of a test suite in the language of the file, for the warning about a file
+/// without tests.
+/// This is `_find_tests_and_attributes` and `TestBench.scan_tests_from_file` of VUnit.
 fn bench_tests(
     scan: &TestScan,
     file: &Utf8Path,
@@ -291,7 +308,7 @@ fn bench_tests(
 
     check_duplicate_tests(&scan.tests, file, diagnostics);
 
-    // In file order.
+    // These are in file order.
     let mut tests: Vec<LocatedTest<'_>> = if scan.tests.is_empty() {
         let (offset, range) = scan.suite.as_ref().map_or_else(
             || {
@@ -328,7 +345,8 @@ fn bench_tests(
             .collect()
     };
 
-    // An attribute belongs to the closest preceding test; legacy pragmas are always global.
+    // An attribute belongs to the closest test before it, or is global if there is none.
+    // Legacy pragmas are always global.
     let mut global = Vec::new();
     for attribute in &scan.attributes {
         let index = tests.partition_point(|test| test.offset <= attribute.offset);
@@ -385,7 +403,7 @@ fn bench_tests(
     })
 }
 
-/// A test of a testbench file, with its position and the attributes that belong to it.
+/// A test in a file, with its position and the attributes that belong to it.
 struct LocatedTest<'scan> {
     /// The byte offset of the test in the file.
     offset: usize,
@@ -411,7 +429,8 @@ fn describe_test(test: &BenchTest) -> String {
     )
 }
 
-/// `_check_duplicate_tests`, plus a warning for names that differ only in case.
+/// Reports tests with the same name (`_check_duplicate_tests`), and warns about test names that
+/// differ only in case.
 fn check_duplicate_tests(
     tests: &[ScannedTest],
     file: &Utf8Path,
@@ -449,7 +468,8 @@ fn check_duplicate_tests(
     }
 }
 
-/// `_check_duplicates`.
+/// Reports attributes that `test`, or the file if it is `None`, has more than once
+/// (`_check_duplicates`).
 fn check_duplicate_attributes(
     attributes: &[&ScannedAttribute],
     test: Option<&BenchTest>,
@@ -478,19 +498,19 @@ fn check_duplicate_attributes(
 // Testbenches and testcases
 // -------------------------------------------------------------------------------------------------
 
-/// A testbench: an entity with a `runner_cfg` generic and exactly one architecture, or a module
-/// with a `runner_cfg` parameter.
+/// A testbench: an entity with exactly one architecture and a generic `runner_cfg`, or a module
+/// with a parameter `runner_cfg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Testbench {
     /// The library of the testbench.
     pub library: LibraryId,
-    /// The library name, in the case it was defined with.
+    /// The library name, in the case in which it was defined.
     pub library_name: String,
     /// The entity or module name, as declared.
     pub name: String,
     /// The design unit.
     pub unit: TestbenchUnit,
-    /// The lowercase generic or parameter names.
+    /// The names of the generics or parameters, in lowercase.
     pub generic_names: Vec<String>,
 }
 
@@ -501,25 +521,27 @@ pub enum TestbenchUnit {
     Entity {
         /// The file with the entity declaration.
         entity_file: FileId,
-        /// The lowercase architecture name.
+        /// The architecture name, in lowercase.
         architecture: String,
         /// The file with the architecture, which contains the tests.
         architecture_file: FileId,
-        /// The VHDL standard of the entity's file.
+        /// The VHDL standard of the file with the entity.
         vhdl_standard: VhdlStandard,
     },
     /// A SystemVerilog or Verilog module or macromodule.
     Module {
         /// The file with the module, which contains the tests.
         file: FileId,
-        /// The parameters declared `parameter string NAME`, as declared, whose values are passed
-        /// as string literals.
+        /// The names of the parameters that are declared as `parameter string NAME`.
+        ///
+        /// Their values are passed as string literals.
         string_parameters: Vec<String>,
     },
 }
 
 impl Testbench {
-    /// The files of the testbench: the entity and architecture files, or the module's file.
+    /// Returns the files of the testbench: those of the entity and architecture, or that of the
+    /// module.
     pub fn files(&self) -> Vec<FileId> {
         match self.unit {
             TestbenchUnit::Entity {
@@ -531,7 +553,7 @@ impl Testbench {
         }
     }
 
-    /// Whether the testbench is a module.
+    /// Returns whether the testbench is a module.
     pub const fn is_module(&self) -> bool {
         matches!(self.unit, TestbenchUnit::Module { .. })
     }
@@ -540,7 +562,7 @@ impl Testbench {
 /// One simulation run: a test of a testbench in one configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestRun {
-    /// The testcase as shown to clients.
+    /// The testcase, as clients see it.
     pub testcase: Testcase,
     /// The index of the testbench in [`Discovery::testbenches`].
     pub testbench: usize,
@@ -555,21 +577,21 @@ pub struct TestRun {
 pub struct Discovery {
     /// The testbenches, grouped by library in project order.
     pub testbenches: Vec<Testbench>,
-    /// All runs; per testbench, test-major and then by configuration.
+    /// All runs, ordered by testbench, then by test, and then by configuration.
     pub runs: Vec<TestRun>,
-    /// Problems with testbenches, tests and attributes.
+    /// Problems with testbenches, tests, and attributes.
     pub project_diagnostics: Vec<Diagnostic>,
     /// Problems with test configurations.
     pub config_diagnostics: Vec<Diagnostic>,
 }
 
 impl Discovery {
-    /// The testcases, in run order.
+    /// Returns the testcases in run order.
     pub fn testcases(&self) -> Vec<Testcase> {
         self.runs.iter().map(|run| run.testcase.clone()).collect()
     }
 
-    /// The run with the testcase name `name`.
+    /// Returns the run of the testcase `name`.
     pub fn run(&self, name: &str) -> Option<&TestRun> {
         self.runs.iter().find(|run| run.testcase.name == name)
     }
@@ -577,13 +599,13 @@ impl Discovery {
 
 const TB_PATTERN: &str = "^(tb_.*)|(.*_tb)$";
 
-/// Whether `name` matches [`TB_PATTERN`].
+/// Returns whether `name` matches [`TB_PATTERN`], ignoring case.
 fn has_tb_name(name: &str) -> bool {
     let lowercase = name.to_ascii_lowercase();
     lowercase.starts_with("tb_") || lowercase.ends_with("_tb")
 }
 
-/// What a design unit that may be a testbench is called in messages.
+/// The kind of a design unit that may be a testbench, which determines the words in messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnitWords {
     /// A VHDL entity, with generics.
@@ -593,7 +615,7 @@ enum UnitWords {
 }
 
 impl UnitWords {
-    /// The word for the unit: `entity` or `module`.
+    /// Returns the word for the unit: `entity` or `module`.
     const fn kind(self) -> &'static str {
         match self {
             Self::Entity => "entity",
@@ -601,7 +623,7 @@ impl UnitWords {
         }
     }
 
-    /// The word for its generics: `generic` or `parameter`.
+    /// Returns the word for its generics: `generic` or `parameter`.
     const fn generic(self) -> &'static str {
         match self {
             Self::Entity => "generic",
@@ -610,8 +632,10 @@ impl UnitWords {
     }
 }
 
-/// `tb_filter`: whether the entity or module `name` is a testbench, which it is if it has a
-/// `runner_cfg` generic or parameter, with warnings for suspicious names at `range`.
+/// Returns whether an entity or module is a testbench, which is the case if it has `runner_cfg`
+/// (`tb_filter`).
+///
+/// If `name` suggests the opposite, a warning at `range` is added to `diagnostics`.
 fn tb_filter(
     words: UnitWords,
     name: &str,
@@ -638,7 +662,7 @@ fn tb_filter(
     has_runner_cfg
 }
 
-/// The [`TestbenchInfo`] of `testbench`, declared in the file at `declaration_path`.
+/// Returns the [`TestbenchInfo`] of `testbench`, which is declared in the file `declaration_path`.
 fn testbench_info<'a>(
     testbench: &'a Testbench,
     declaration_path: &'a Utf8Path,
@@ -658,12 +682,12 @@ fn testbench_info<'a>(
     }
 }
 
-/// A testbench while its configurations are built.
+/// A testbench whose configurations are still being built.
 struct BenchState {
     testbench: Testbench,
     /// The file of the entity or module declaration.
     declaration_path: Utf8PathBuf,
-    /// The file with the tests: the architecture's or the module's.
+    /// The file with the tests, which is that of the architecture or module.
     tests_path: Utf8PathBuf,
     tests: Vec<BenchTest>,
     /// One set per test.
@@ -680,14 +704,14 @@ impl BenchState {
     }
 }
 
-/// Finds the testbenches and testcases of `project` and applies `test_configs` in order.
+/// Finds the testbenches and testcases of `project`, and applies `test_configs` in order.
 pub fn discover(project: &Project, test_configs: &[TestConfigSpec]) -> Discovery {
     let mut discovery = Discovery::default();
     let candidates = find_testbench_units(project, &mut discovery.project_diagnostics);
 
     let mut benches: Vec<BenchState> = Vec::new();
-    // Testbenches skipped because of errors, by their lowercase names; configurations
-    // targeting them are ignored.
+    // The lowercase names of testbenches that were skipped because of errors.
+    // Their errors are already reported, so configurations for them are ignored without a warning.
     let mut skipped: FxHashSet<(LibraryId, String)> = FxHashSet::default();
     for candidate in candidates {
         let diagnostics = &mut discovery.project_diagnostics;
@@ -762,7 +786,7 @@ pub fn discover(project: &Project, test_configs: &[TestConfigSpec]) -> Discovery
     discovery
 }
 
-/// A design unit that is a testbench if its checks pass.
+/// A design unit with `runner_cfg`, which becomes a testbench if it passes the checks.
 #[derive(Debug, Clone, Copy)]
 enum Candidate<'project> {
     /// An entity with a `runner_cfg` generic.
@@ -771,15 +795,15 @@ enum Candidate<'project> {
     Module(FileId, &'project SvDefinition),
 }
 
-/// The entities with a `runner_cfg` generic and the modules with a `runner_cfg` parameter,
-/// grouped by library in project order and in file order within a library (`TestBenchList`).
+/// Finds the entities and modules of `project` with `runner_cfg` (`TestBenchList`).
 ///
-/// An entity or module defined again in its library replaces the earlier one at its position.
-/// An interface or program with a `runner_cfg` parameter gets a warning, since only modules are
-/// testbenches.
-/// A module whose name equals that of an entity testbench of its library case-insensitively is
-/// an error at the module, which is left out, since testcase names and patterns couldn't tell
-/// them apart.
+/// They are grouped by library in project order, and are in file order within a library.
+/// If an entity or module is defined again in its library, the new definition takes the place of
+/// the earlier one.
+///
+/// A module whose name equals that of an entity testbench in its library, ignoring case, is left
+/// out with an error, because testcase names and patterns couldn't tell the two apart.
+/// Interfaces and programs with `runner_cfg` are left out with a warning.
 fn find_testbench_units<'project>(
     project: &'project Project,
     diagnostics: &mut Vec<Diagnostic>,
@@ -881,9 +905,11 @@ fn find_testbench_units<'project>(
     candidates
 }
 
-/// Removes the modules from `candidates[start..]`, the candidates of the library `library`,
-/// whose names equal one of `entity_names`, the lowercase names of its entity testbenches,
-/// case-insensitively, with an error for each.
+/// Removes each module with the name of an entity testbench, ignoring case, and reports an error
+/// for it.
+///
+/// `candidates[start..]` are the candidates of `library`, and `entity_names` are the lowercase
+/// names of its entity testbenches.
 fn drop_colliding_modules(
     project: &Project,
     library: LibraryId,
@@ -914,8 +940,8 @@ fn drop_colliding_modules(
     }
 }
 
-/// Adds `candidate` to `candidates`, or replaces the earlier candidate named `name` at its
-/// position.
+/// Adds `candidate` to `candidates`, or replaces the earlier candidate with the same name in its
+/// place.
 fn place<'project>(
     candidates: &mut Vec<Candidate<'project>>,
     positions: &mut FxHashMap<&'project str, usize>,
@@ -930,7 +956,9 @@ fn place<'project>(
     }
 }
 
-/// The default configuration of every test of `bench`, with `fail_on_warning` applied.
+/// Gives every test of `bench` the default configuration.
+///
+/// `fail_on_warning` says whether warnings stop the simulation.
 fn default_configurations(bench: &mut BenchState, fail_on_warning: bool) {
     let mut default = Configuration::default_for(&bench.info());
     if fail_on_warning {
@@ -942,7 +970,9 @@ fn default_configurations(bench: &mut BenchState, fail_on_warning: bool) {
     bench.configurations = vec![ConfigurationSet::new(default); bench.tests.len()];
 }
 
-/// Checks the architecture of a testbench and finds its tests.
+/// Checks the architecture of an entity testbench, and finds its tests.
+///
+/// Returns `None` if there are errors, which are added to `diagnostics`.
 fn bench_state(
     project: &Project,
     entity_file: FileId,
@@ -1021,6 +1051,8 @@ fn bench_state(
 }
 
 /// Finds the tests of a module testbench in its file.
+///
+/// Returns `None` if there are errors, which are added to `diagnostics`.
 fn module_bench_state(
     project: &Project,
     file_id: FileId,
@@ -1059,13 +1091,13 @@ fn module_bench_state(
     Some(bench)
 }
 
-/// Splits the configuration target `target`, `library.testbench[.test]`, into its parts.
+/// Splits the configuration target `library.testbench[.test]` into its parts.
 ///
-/// The library is a basic or an extended identifier, so a `.` inside `\a.b\` belongs to it; the
-/// test name, which is any text, takes the rest after the testbench.
+/// The library can be an extended identifier such as `\a.b\`, in which a `.` doesn't end the name.
+/// The name of a test can also contain `.`, so it is everything after the testbench.
 fn split_target(target: &str) -> Option<(&str, &str, Option<&str>)> {
     let library_end = if target.starts_with('\\') {
-        // up to the first undoubled backslash after the opening one
+        // The library name ends at the first single backslash after the opening one.
         let bytes = target.as_bytes();
         let mut index = 1;
         loop {
@@ -1085,7 +1117,9 @@ fn split_target(target: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((library, entity, parts.next()))
 }
 
-/// Returns `spec` without its VHDL configurations if `is_module`, with a warning for each.
+/// Removes the VHDL configurations from `spec` if the target is a module.
+///
+/// Returns the resulting spec, and a warning for each VHDL configuration that was removed.
 fn without_vhdl_configurations(
     spec: &TestConfigSpec,
     is_module: bool,
@@ -1122,13 +1156,16 @@ fn without_vhdl_configurations(
     (Cow::Owned(spec), warnings)
 }
 
-/// Applies one [`TestConfigSpec`]: first its generics, simulation options and VHDL configuration
-/// to all configurations of the target, then its configurations, each starting as a copy of the
-/// target's default configuration.
+/// Applies `spec` to its target, which is a testbench or a test.
 ///
-/// For a testbench target, every test gets the configurations. A configuration that can't be
-/// added to one of them (for example because a test already has one with that name) is added
-/// to none.
+/// The generics, simulation options, and VHDL configuration of `spec` apply to all configurations
+/// that the target already has.
+/// After that, the configurations in `spec` are added, each as a copy of the target's default
+/// configuration.
+///
+/// If the target is a testbench, all of its tests get the configurations.
+/// If a configuration can't be added to one of them, for example because the test already has a
+/// configuration with this name, it is added to none.
 fn apply_test_config(
     project: &Project,
     benches: &mut [BenchState],
@@ -1180,7 +1217,7 @@ fn apply_test_config(
 
     // A module has no VHDL configuration.
     let (spec, mut warnings) = without_vhdl_configurations(spec, bench.testbench.is_module());
-    // Not `bench.info()`: the configurations are borrowed mutably below.
+    // This can't be `bench.info()`, because the configurations are borrowed mutably below.
     let info = testbench_info(&bench.testbench, &bench.declaration_path);
     for (name, value) in &spec.generics {
         for &index in &indices {
@@ -1198,7 +1235,7 @@ fn apply_test_config(
         }
     }
     for configuration in &spec.configurations {
-        // A configuration is added to all tests of the target or, if it fails for one, to none.
+        // The changed sets are applied only once the configuration was added to all tests.
         let mut updated = Vec::with_capacity(indices.len());
         let mut added_warnings = Vec::new();
         let result = indices.iter().try_for_each(|&index| {
@@ -1220,7 +1257,7 @@ fn apply_test_config(
             ))),
         }
     }
-    // Every test of a testbench produces the same warning about a generic.
+    // The same warning can come from every test of the testbench, so repeated ones are dropped.
     let mut seen = FxHashSet::default();
     diagnostics.extend(
         warnings

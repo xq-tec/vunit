@@ -27,8 +27,6 @@
 //! the extended identifier as written, with every character other than an ASCII lowercase letter,
 //! a digit, or `_` written as `%XX`, such as `%E4lib` for `ÄLib`, and `%5C%4Dy%20%4Cib%5C` for
 //! `\My Lib\`.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

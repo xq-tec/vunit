@@ -2,10 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! `tests/acceptance/artificial/vhdl` and `tests/acceptance/artificial/verilog`, ported from
-//! `test_artificial.py`, with their `run.py`s as project specs.
+//! The projects in `tests/acceptance/artificial/vhdl` and `tests/acceptance/artificial/verilog`.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! The tests are ported from VUnit's `test_artificial.py`, and the `run.py` scripts of the projects
+//! are translated into project specs.
 
 use risim_vunit_frontend::TestOutcome;
 use risim_vunit_frontend::digest::ReportKind;
@@ -24,7 +24,7 @@ use crate::harness::config;
 use crate::harness::generics;
 use crate::harness::target;
 
-/// Compiles and runs all testcases and compares the outcomes with `test_artificial.py`.
+/// Compiles and runs all testcases, and compares the outcomes with those in `test_artificial.py`.
 pub async fn artificial() {
     let runtime = harness::runtime().await;
     let root = harness::Root::new();
@@ -36,7 +36,8 @@ pub async fn artificial() {
         RisimDeviations::None,
     );
 
-    // The digests of failed tests: VUnit's stops carry their log entry, an assertion doesn't.
+    // The digest of a failed testcase has a log entry if VUnit stopped the test, but not if an
+    // assertion stopped it.
     let digest = |name: &str| {
         outcome
             .digests
@@ -71,8 +72,9 @@ pub async fn artificial() {
     assert!(!outcome.digests.contains_key("lib.tb_pass.all"));
 }
 
-/// Compiles and runs `tests/acceptance/artificial/verilog` as its `run.py` adds and configures
-/// it, and compares the outcomes with `test_artificial_verilog` of `test_artificial.py`.
+/// Compiles and runs all testcases of the SystemVerilog project.
+///
+/// The expected outcomes are those of `test_artificial_verilog` in `test_artificial.py`.
 pub async fn artificial_verilog() {
     let runtime = harness::runtime().await;
     let root = harness::Root::new();
@@ -84,7 +86,7 @@ pub async fn artificial_verilog() {
         RisimDeviations::None,
     );
 
-    // The digests: the stop of an `$error` at the stop level, and the failure of `$fatal`.
+    // The digests contain the stop by an `$error` at the stop level, and the failure by `$fatal`.
     let digest = |name: &str| {
         outcome
             .digests
@@ -104,8 +106,9 @@ pub async fn artificial_verilog() {
     assert!(!outcome.digests.contains_key("lib.tb_with_runner.pass"));
 }
 
-/// `tests/acceptance/artificial/verilog/run.py` as a project spec, without `post_check` and
-/// `scan_tests_from_file`.
+/// Adds the project of `artificial/verilog/run.py` to `spec`.
+///
+/// It leaves out `post_check` and `scan_tests_from_file`, which aren't supported.
 fn artificial_verilog_spec(spec: &mut ProjectSpec) {
     let dir = harness::fixtures_dir().join("artificial/verilog");
     let parameter_config = dir.join("tb_with_parameter_config.sv");
@@ -119,8 +122,8 @@ fn artificial_verilog_spec(spec: &mut ProjectSpec) {
         .add_library("lib2", [parameter_config.to_string()]);
 
     let configs = &mut spec.test_configs;
-    // configure_tb_with_parameter_config: the parameters of the library (`lib2` and
-    // `get_libraries("lib2")`) and of the testbench.
+    // configure_tb_with_parameter_config: `run.py` sets the first two parameters through the
+    // library (`lib2` and `get_libraries("lib2")`), and the third one on the testbench.
     configs.push(TestConfigSpec {
         generics: generics(&[
             ("lib_parameter", "set-for-lib"),
@@ -172,8 +175,8 @@ fn artificial_verilog_spec(spec: &mut ProjectSpec) {
         }],
         ..target("lib.tb_same_sim_from_python_all_pass")
     });
-    // `set_attribute("run_all_in_same_sim", True)` is ignored, and
-    // `set_attribute("fail_on_warning", True)` sets the stop level.
+    // `run.py` sets two attributes. `run_all_in_same_sim` is ignored, and `fail_on_warning` becomes
+    // the stop level.
     configs.push(TestConfigSpec {
         sim_options: SimOptions {
             vhdl_assert_stop_level: Some(AssertLevel::Warning),
@@ -183,14 +186,16 @@ fn artificial_verilog_spec(spec: &mut ProjectSpec) {
     });
 }
 
-/// The report of `test_artificial_verilog`, adapted to the intentional deviations.
+/// The outcomes that `test_artificial_verilog` expects, adapted to our intentional deviations.
 const ARTIFICIAL_VERILOG_EXPECTED: &[(&str, TestOutcome)] = {
     use TestOutcome::Failed;
     use TestOutcome::Passed;
     &[
-        // `scan_tests_from_file` isn't supported, so the tests of `other_file_tests.sv` aren't
-        // found; the testbench runs as one test without enabled tests, which `vunit_pkg` fails
-        // at its missing test case "" (upstream: `.pass` passes and `.fail` fails).
+        // `scan_tests_from_file` isn't supported, so the tests in `other_file_tests.sv` aren't
+        // found.
+        // The testbench then runs as one test without enabled tests, and `vunit_pkg` fails because
+        // the test case "" is missing.
+        // Upstream, `.pass` passes and `.fail` fails.
         ("lib.tb_other_file_tests.all", Failed),
         ("lib.tb_magic_paths.Test magic paths are correct", Passed),
         ("lib.tb_with_define.test 1", Passed),
@@ -211,7 +216,7 @@ const ARTIFICIAL_VERILOG_EXPECTED: &[(&str, TestOutcome)] = {
         ("lib.tb_same_sim_all_pass.cfg.Test 3", Failed),
         ("lib.tb_same_sim_some_fail.Test 1", Passed),
         ("lib.tb_same_sim_some_fail.Test 2", Failed),
-        // Runs in its own simulation, so the failure of Test 2 doesn't skip it.
+        // This test runs in its own simulation, so the failure of Test 2 doesn't skip it.
         ("lib.tb_same_sim_some_fail.Test 3", Passed),
         ("lib.tb_same_sim_from_python_all_pass.cfg.Test 1", Passed),
         // Tests 2 and 3 rely on Test 1 running before them in the same simulation.
@@ -219,15 +224,17 @@ const ARTIFICIAL_VERILOG_EXPECTED: &[(&str, TestOutcome)] = {
         ("lib.tb_same_sim_from_python_all_pass.cfg.Test 3", Failed),
         ("lib.tb_same_sim_from_python_some_fail.Test 1", Passed),
         ("lib.tb_same_sim_from_python_some_fail.Test 2", Failed),
-        // Runs in its own simulation, so the failure of Test 2 doesn't skip it.
+        // This test runs in its own simulation, so the failure of Test 2 doesn't skip it.
         ("lib.tb_same_sim_from_python_some_fail.Test 3", Passed),
         ("lib.tb_with_runner.pass", Passed),
         ("lib.tb_with_runner.fail", Failed),
     ]
 };
 
-/// `tests/acceptance/artificial/vhdl/run.py` as a project spec, without hooks, test history,
-/// `scan_tests_from_file` and `add_package`.
+/// Adds the project of `artificial/vhdl/run.py` to `spec`.
+///
+/// It leaves out hooks, the test history, `scan_tests_from_file`, and `add_package`, which aren't
+/// supported.
 fn artificial_spec(spec: &mut ProjectSpec) {
     let root = harness::fixtures_dir().join("artificial/vhdl");
     // `tb_vunit_pkg` needs `add_package`, which isn't supported.
@@ -286,8 +293,8 @@ fn artificial_spec(spec: &mut ProjectSpec) {
         }],
         ..target("lib.tb_same_sim_from_python_all_pass")
     });
-    // configure_tb_set_generic; the fixture's `is_ghdl` skips the real and time generics, which
-    // the port does not set.
+    // configure_tb_set_generic: `is_ghdl` makes the testbench skip the real and time generics,
+    // which this port doesn't set.
     let long_value = "0123456789abcdef".repeat(512);
     configs.push(TestConfigSpec {
         generics: generics(&[
@@ -352,7 +359,7 @@ fn artificial_spec(spec: &mut ProjectSpec) {
         ],
         ..target("lib.tb_no_fail_on_warning")
     });
-    // configure_tb_test_prio, without the `pre_config` hooks
+    // configure_tb_test_prio, without the `pre_config` hooks, which aren't supported
     configs.push(TestConfigSpec {
         configurations: (1..=4)
             .map(|index| config(&format!("test_{index}")))
@@ -376,7 +383,7 @@ fn artificial_spec(spec: &mut ProjectSpec) {
         },
         ..target("lib.tb_ieee_warning.pass")
     });
-    // `set_attribute("fail_on_warning", True)` on the testbench.
+    // `run.py` sets the attribute `fail_on_warning` on the testbench.
     configs.push(TestConfigSpec {
         sim_options: SimOptions {
             vhdl_assert_stop_level: Some(AssertLevel::Warning),
@@ -386,13 +393,15 @@ fn artificial_spec(spec: &mut ProjectSpec) {
     });
 }
 
-/// `EXPECTED_REPORT` of `test_artificial.py`, adapted to the intentional deviations.
+/// The outcomes in `EXPECTED_REPORT` of `test_artificial.py`, adapted to our intentional
+/// deviations.
 const ARTIFICIAL_EXPECTED: &[(&str, TestOutcome)] = {
     use TestOutcome::Failed;
     use TestOutcome::Passed;
     &[
-        // `scan_tests_from_file` isn't supported, so the tests of `other_file_tests.vhd` aren't
-        // found; the testbench runs as one test without enabled tests, which passes.
+        // `scan_tests_from_file` isn't supported, so the tests in `other_file_tests.vhd` aren't
+        // found.
+        // The testbench then runs as one test without enabled tests, which passes.
         ("lib.tb_other_file_tests.all", Passed),
         ("lib.tb_pass.all", Passed),
         ("lib.tb_fail.all", Failed),
@@ -415,7 +424,7 @@ const ARTIFICIAL_EXPECTED: &[(&str, TestOutcome)] = {
         ("lib.tb_same_sim_all_pass.cfg.Test 3", Failed),
         ("lib.tb_same_sim_some_fail.Test 1", Passed),
         ("lib.tb_same_sim_some_fail.Test 2", Failed),
-        // Runs in its own simulation, so the failure of Test 2 doesn't skip it.
+        // This test runs in its own simulation, so the failure of Test 2 doesn't skip it.
         ("lib.tb_same_sim_some_fail.Test 3", Passed),
         ("lib.tb_same_sim_from_python_all_pass.cfg.Test 1", Passed),
         // Tests 2 and 3 rely on Test 1 running before them in the same simulation.
@@ -475,7 +484,8 @@ const ARTIFICIAL_EXPECTED: &[(&str, TestOutcome)] = {
         ("lib.tb_with_vhdl_configuration.test 1", Passed),
         ("lib.tb_with_vhdl_configuration.cfg2.test 2", Passed),
         ("lib.tb_with_vhdl_configuration.cfg3.test 3", Passed),
-        // Without the `pre_config` hooks, the tests that VUnit fails there pass.
+        // Upstream, `pre_config` hooks make some of these tests fail; without hooks, all of them
+        // pass.
         ("lib.tb_test_prio_1.test_1", Passed),
         ("lib.tb_test_prio_1.test_2", Passed),
         ("lib.tb_test_prio_1.test_3", Passed),

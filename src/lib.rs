@@ -28,8 +28,6 @@
 //!
 //! Entry points: a [`Runtime`] shared by all workspaces of a process,
 //! and [`Workspace`]s that load and watch their project.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 pub mod builtins;
 pub mod compile;

@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Diagnostics reported to the client, conversion of byte offsets to positions, and parsing of
-//! the JSON report lines of `risim analyze --message-format=json`.
+//! Diagnostics that are reported to clients.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! [`LineIndex`] converts byte offsets into the positions of diagnostics.
+//! [`ReportLine`] parses the output of `risim analyze --message-format=json`, and
+//! [`AnalysisReport::to_diagnostics`] converts the reports in it to diagnostics.
 
 use std::error::Error;
 use std::fmt;
@@ -19,7 +20,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
-    /// Something is broken; the affected item is skipped or fails.
+    /// Something is broken, and the affected item is skipped or fails.
     Error,
     /// Something is suspicious, but processing continues.
     Warning,
@@ -39,13 +40,13 @@ impl fmt::Display for Severity {
 
 /// The producer of a set of diagnostics.
 ///
-/// Each source replaces only its own set.
+/// A new set replaces only the previous set of the same producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSource {
     /// The configuration file or the project specification.
     Config,
-    /// Source collection, parsing, dependency analysis and test discovery.
+    /// Source collection, parsing, dependency analysis, and test discovery.
     Project,
     /// Compilation of source files.
     Compile,
@@ -58,30 +59,30 @@ impl DiagnosticSource {
     pub const ALL: [Self; 4] = [Self::Config, Self::Project, Self::Compile, Self::Simulation];
 }
 
-/// A 1-based line and column.
+/// A line and column in a file, both counted from 1.
 ///
-/// Columns count UTF-16 code units if the line is valid UTF-8, and bytes otherwise.
+/// If the line is valid UTF-8, columns count UTF-16 code units, otherwise bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Position {
-    /// 1-based line number.
+    /// The line number, from 1.
     pub line: u32,
-    /// 1-based column number.
+    /// The column number, from 1.
     pub column: u32,
 }
 
 impl Position {
-    /// The position at 1-based `line` and `column`.
+    /// Creates the position at `line` and `column`, both counted from 1.
     pub const fn new(line: u32, column: u32) -> Self {
         Self { line, column }
     }
 }
 
-/// A range in a file; `end` is the position of the last character, not after it.
+/// A range in a file, which includes its last character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Range {
-    /// Position of the first character.
+    /// The position of the first character.
     pub start: Position,
-    /// Position of the last character.
+    /// The position of the last character, not the position after it.
     pub end: Position,
 }
 
@@ -98,22 +99,25 @@ pub struct Diagnostic {
     /// The range in `file` the message refers to, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
-    /// The analyzer's code, such as `type-mismatch`; `None` for riSim's own checks.
+    /// The analyzer's code, such as `type-mismatch`; `None` for checks of this crate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    /// Whether relaxed mode turns the error into a warning, or made this warning of one.
+    /// Whether the diagnostic is *relaxable*, which means that relaxed mode reports it as a warning
+    /// instead of an error.
     ///
-    /// `None` where the producer doesn't know.
+    /// This is also `true` for a warning that relaxed mode made of an error.
+    /// It is `None` if the producer doesn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaxable: Option<bool>,
     /// The notes of the report that have a location on disk.
     ///
-    /// They also follow the diagnostic as separate [`Severity::Note`] diagnostics.
+    /// Each of them also follows this diagnostic as a separate [`Severity::Note`] diagnostic, for
+    /// clients that don't read this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<DiagnosticNote>,
 }
 
-/// A located note of a [`Diagnostic`], such as the previous declaration of a duplicate one.
+/// A note of a [`Diagnostic`] with a location, such as the previous declaration of a duplicate one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiagnosticNote {
     /// The human-readable message.
@@ -170,14 +174,14 @@ impl Diagnostic {
         self
     }
 
-    /// Sets whether relaxed mode turns the error into a warning.
+    /// Sets whether the diagnostic is [relaxable](Self::relaxable).
     #[must_use]
     pub const fn with_relaxable(mut self, relaxable: bool) -> Self {
         self.relaxable = Some(relaxable);
         self
     }
 
-    /// Sets the located notes.
+    /// Sets the notes that have a location.
     #[must_use]
     pub fn with_related(mut self, related: Vec<DiagnosticNote>) -> Self {
         self.related = related;
@@ -202,7 +206,7 @@ impl fmt::Display for Diagnostic {
 #[derive(Debug, Clone)]
 pub struct LineIndex<'text> {
     text: &'text [u8],
-    /// Byte offset of the start of every line.
+    /// The byte offset of the start of every line.
     line_starts: Vec<usize>,
 }
 
@@ -222,7 +226,7 @@ impl<'text> LineIndex<'text> {
 
     /// Returns the position of the byte at `offset`.
     ///
-    /// Offsets past the end of the text are clamped to the end.
+    /// An offset past the end of the text counts as its end.
     pub fn position(&self, offset: usize) -> Position {
         let offset = offset.min(self.text.len());
         let line_index = self
@@ -237,7 +241,7 @@ impl<'text> LineIndex<'text> {
             .unwrap_or(self.text.len());
         let line = self.text.get(line_start..line_end).unwrap_or_default();
         let prefix_len = offset - line_start;
-        // An offset inside a character is the position of that character.
+        // An offset inside a character gives the position of that character.
         let column = match std::str::from_utf8(line) {
             Ok(line) => line
                 .char_indices()
@@ -252,7 +256,9 @@ impl<'text> LineIndex<'text> {
         }
     }
 
-    /// Returns the range covering the bytes in `span`; an empty span covers one character.
+    /// Returns the range of the bytes in `span`.
+    ///
+    /// An empty span gives the one character at its start, because a [`Range`] can't be empty.
     pub fn range(&self, span: std::ops::Range<usize>) -> Range {
         Range {
             start: self.position(span.start),
@@ -265,10 +271,10 @@ fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// `error` and its chain of sources on one line, separated by `: `.
+/// Returns the message of `error` and those of all its causes on one line, separated by `: `.
 ///
-/// The error types of this crate keep the cause out of their message, so this is the way to
-/// turn one into a complete message.
+/// The error types of this crate don't repeat the cause in their message, so this function is
+/// needed for a complete message.
 pub fn error_chain(error: &dyn Error) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
@@ -285,9 +291,9 @@ pub fn error_chain(error: &dyn Error) -> String {
 pub enum ReportLine {
     /// A diagnostic record.
     Diagnostic(AnalysisReport),
-    /// A JSON record of another type, which a later risim-runner may print.
+    /// A JSON record of a type that this version doesn't know, or a malformed diagnostic record.
     Other,
-    /// Not a JSON record, such as a crash message.
+    /// A line that isn't a JSON object, such as a crash message.
     Text,
 }
 
@@ -307,7 +313,9 @@ impl ReportLine {
     }
 }
 
-/// A diagnostic record of hydrolyze's JSON report format (see `hydrolyze/doc/diagnostics.md`).
+/// A diagnostic record of `risim analyze`.
+///
+/// The format is described in riSim's `crates/hydrolyze/doc/diagnostics.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AnalysisReport {
     /// The severity.
@@ -317,14 +325,14 @@ pub struct AnalysisReport {
     pub code: Option<String>,
     /// The message.
     pub message: String,
-    /// Where the problem is; absent for problems of a library or an archive.
+    /// Where the problem is; `None` for problems of a library or an archive.
     #[serde(default)]
     pub location: Option<ReportLocation>,
     /// Further information, each with an optional location.
     #[serde(default)]
     pub notes: Vec<ReportNote>,
-    /// Whether relaxed mode turns the error into a warning, or made this warning of one;
-    /// hydrolyze always writes it.
+    /// Whether the diagnostic is [relaxable](Diagnostic::relaxable); the analyzer always writes
+    /// this field.
     #[serde(default)]
     pub relaxable: bool,
 }
@@ -332,10 +340,11 @@ pub struct AnalysisReport {
 /// A location of a JSON report.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReportLocation {
-    /// The file as given to `risim analyze`, or `<builtin:name>` or `<memory:name>` for a file
-    /// that isn't on disk.
+    /// The file as given to `risim analyze`.
+    ///
+    /// A file that isn't on disk has a name in angle brackets, `<builtin:name>` or `<memory:name>`.
     pub file: String,
-    /// The first character.
+    /// The position of the first character.
     #[serde(default)]
     pub start: Option<ReportPosition>,
     /// The position after the last character.
@@ -346,9 +355,9 @@ pub struct ReportLocation {
 /// A position of a JSON report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct ReportPosition {
-    /// The 1-based line.
+    /// The line, from 1.
     pub line: u32,
-    /// The 1-based column, in characters.
+    /// The column in characters, from 1.
     pub column: u32,
     /// The byte offset in the file.
     pub offset: usize,
@@ -365,21 +374,24 @@ pub struct ReportNote {
 }
 
 impl ReportLocation {
-    /// The file on disk, resolved against `cwd`; `None` for a file that isn't on disk.
+    /// Returns the path of the file, resolved against `cwd`, or `None` if the file isn't on disk.
     pub fn path(&self, cwd: &Utf8Path) -> Option<Utf8PathBuf> {
         let is_virtual = self.file.starts_with('<') && self.file.ends_with('>');
         (!is_virtual && !self.file.is_empty()).then(|| cwd.join(&self.file))
     }
 
-    /// The range in the file with the contents `source`, from the byte offsets; without the
-    /// contents, from the lines and columns. `None` if the location has no positions.
+    /// Returns the range in the file, or `None` if the location has no positions.
+    ///
+    /// `source` is the contents of the file, with which the byte offsets are converted.
+    /// Without it, the range uses the lines and columns of the report, whose columns count
+    /// characters instead of UTF-16 code units.
     pub fn range(&self, source: Option<&[u8]>) -> Option<Range> {
         let (start, end) = (self.start?, self.end?);
         if let Some(source) = source {
             return Some(LineIndex::new(source).range(start.offset..end.offset));
         }
         let start_position = Position::new(start.line, start.column);
-        // `end` is exclusive.
+        // The end of the report is exclusive.
         let end_position = if (end.line, end.column) > (start.line, start.column + 1) {
             Position::new(end.line, end.column.saturating_sub(1).max(1))
         } else {
@@ -393,11 +405,12 @@ impl ReportLocation {
 }
 
 impl AnalysisReport {
-    /// The files on disk of the notes' locations, in the order of the notes, resolved against
-    /// `cwd`.
+    /// Returns the files on disk that the notes point to, in the order of the notes.
     ///
-    /// For a report in an include file, they start with the files of its `included from here`
-    /// notes, innermost first.
+    /// Relative paths are resolved against `cwd`.
+    /// A report in an include file has a note `included from here` for each include directive that
+    /// led to it.
+    /// These notes come first, starting with the innermost directive.
     pub fn note_files<'report>(
         &'report self,
         cwd: &'report Utf8Path,
@@ -407,16 +420,17 @@ impl AnalysisReport {
             .filter_map(move |note| note.location.as_ref()?.path(cwd))
     }
 
-    /// Converts the report into diagnostics: the report itself, then one note per note with a
-    /// location on disk.
+    /// Converts the report into a diagnostic, which is followed by its notes as separate
+    /// diagnostics.
     ///
-    /// The report's diagnostic carries the code, whether it is relaxable, and the located notes
-    /// as `related`; the located notes also follow it as separate notes, for clients that don't
-    /// read `related`. Notes without a location on disk are appended to the message.
+    /// Only notes with a location on disk become separate diagnostics.
+    /// They are also in the field [`related`](Diagnostic::related) of the first diagnostic.
+    /// The other notes are appended to its message.
     ///
-    /// Relative paths are resolved against `cwd`; `source` returns the contents of a file, for
-    /// converting byte offsets. A report without a location on disk is attached to `file`, the
-    /// file that was analysed, without a range.
+    /// Relative paths are resolved against `cwd`.
+    /// `source` returns the contents of a file, which are needed to convert byte offsets.
+    /// A report without a location on disk is attached to `file`, the file that was analyzed,
+    /// without a range.
     pub fn to_diagnostics<'source>(
         &self,
         cwd: &Utf8Path,
@@ -497,7 +511,7 @@ mod tests {
 
     #[test]
     fn utf8_lines_count_utf16_code_units() {
-        // "ä" is two bytes and one UTF-16 code unit; "𝄞" is four bytes and two code units.
+        // "ä" has two bytes and one UTF-16 code unit, and "𝄞" has four bytes and two code units.
         let text = "äx𝄞y\n".as_bytes();
         let index = LineIndex::new(text);
         assert_eq!(index.position(2), Position::new(1, 2));

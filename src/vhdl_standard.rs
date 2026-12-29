@@ -2,11 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! VHDL standard revisions, and the standard tags in builtin file names.
+//! The revisions of the VHDL standard, and the tags for them in the names of built-in files.
 //!
-//! Ported from `vhdl_standard.py` and the file-name filtering in `builtins.py`.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! This is a port of `vhdl_standard.py` and of the filter for file names in `builtins.py`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -55,9 +53,9 @@ impl VhdlStandard {
         }
     }
 
-    /// The name VUnit uses: `93` for VHDL-93 (for legacy reasons), the year otherwise.
+    /// The name that VUnit uses: `93` for VHDL-93, and otherwise the year.
     ///
-    /// This is also the tag that builtin file names carry.
+    /// The tags in the names of built-in files, such as `2008p`, start with it.
     pub const fn vunit_name(self) -> &'static str {
         match self {
             Self::Vhdl1993 => "93",
@@ -82,11 +80,11 @@ impl VhdlStandard {
         self >= Self::Vhdl2008
     }
 
-    /// Whether a builtin file named `file_name` can be compiled with this standard.
+    /// Whether a built-in file named `file_name` can be compiled with this standard.
     ///
-    /// A name containing `<tag>p` supports that standard and later ones, `<tag>m` that
-    /// standard and earlier ones, and a plain `<tag>` only that standard. Names without
-    /// tags support every standard.
+    /// A tag in the name restricts the file to some standards: `2008p` to VHDL-2008 and later ones,
+    /// `2008m` to VHDL-2008 and earlier ones, and `2008` to VHDL-2008 alone.
+    /// A file without a tag supports every standard.
     pub fn is_allowed_by_file_name(self, file_name: &str) -> bool {
         let mut any_tag = false;
         let mut allowed = false;
@@ -194,7 +192,7 @@ mod tests {
 
     #[test]
     fn file_name_tags() {
-        // `and_later` and `and_earlier` in `vhdl_standard.py`.
+        // The tags `p` and `m` correspond to `and_later` and `and_earlier` in `vhdl_standard.py`.
         let allowed = |file_name: &str| -> Vec<VhdlStandard> {
             VhdlStandard::ALL
                 .into_iter()

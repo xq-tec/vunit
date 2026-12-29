@@ -2,12 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Tests ported from `tests/unit/test_test_bench.py` and `tests/unit/test_test_bench_list.py`.
+//! Tests of discovery, most of them ported from VUnit's `tests/unit/test_test_bench.py` and
+//! `tests/unit/test_test_bench_list.py`.
 //!
-//! VUnit raises exceptions where discovery reports diagnostics and skips the testbench, and
-//! has no `run_all_in_same_sim` suites; those tests are adapted accordingly.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! The ported tests are adapted to the differences between the two implementations.
+//! Where VUnit raises an exception, discovery reports a diagnostic and skips the testbench.
+//! There are also no suites that run all tests in the same simulation.
 
 use std::collections::BTreeMap;
 
@@ -43,7 +43,8 @@ impl TestProject {
     }
 }
 
-/// A testbench entity `name` with the given generics after `runner_cfg`.
+/// Returns the code of an entity `name` with a generic `runner_cfg`, which is followed by
+/// `generics`.
 fn entity(name: &str, generics: &[&str]) -> String {
     let mut declarations = vec!["runner_cfg : string".to_owned()];
     declarations.extend(
@@ -57,7 +58,7 @@ fn entity(name: &str, generics: &[&str]) -> String {
     )
 }
 
-/// An architecture of `name` with `body` in its main process.
+/// Returns the code of an architecture of `name`, with `body` in its main process.
 fn architecture(name: &str, body: &str) -> String {
     format!(
         "architecture arch of {name} is\nbegin\n  main : process\n  begin\n    \
@@ -105,7 +106,7 @@ fn single_implicit_test_is_created() {
     assert_eq!(discovery.project_diagnostics, []);
     let testcase = &discovery.runs[0].testcase;
     assert_eq!(testcase.file, "/src/file.vhd");
-    // `test_runner_setup` on line 8.
+    // The location is `test_runner_setup` on line 8.
     assert_eq!(testcase.range.start, Position::new(8, 5));
     assert_eq!(testcase.range.end, Position::new(8, 21));
     assert_eq!(discovery.runs[0].test, None);
@@ -461,7 +462,7 @@ fn failing_configurations_are_added_to_no_test() {
     };
     let configs = [
         config("lib.tb_entity.Test 2", &["cfg"]),
-        // `cfg` fails for `Test 2`, so `Test 1` doesn't get it either.
+        // `Test 2` already has `cfg`, so `Test 1` doesn't get it either.
         config("lib.tb_entity", &["cfg", "other"]),
     ];
     let discovery = discover(&test.project, &configs);
@@ -500,7 +501,7 @@ fn invalid_configuration_targets() {
         target("lib.tb_implicit.test"),
         target("lib.tb_explicit.Test 2"),
         target("lib.tb_explicit.test 1"),
-        // Skipped because of errors, which are reported already.
+        // This testbench is skipped because of errors, which are already reported.
         target("lib.tb_broken"),
         target("lib.tb_explicit"),
     ];
@@ -521,8 +522,7 @@ fn invalid_configuration_targets() {
     );
 }
 
-/// The library of a target is an identifier, so the `.` of an extended library name doesn't
-/// end it.
+/// Checks that a `.` in an extended library name doesn't end the library of a target.
 #[test]
 fn configuration_targets_of_extended_libraries() {
     assert_eq!(split_target("lib.tb"), Some(("lib", "tb", None)));
@@ -903,7 +903,7 @@ fn tb_filter_warns_about_runner_cfg_without_testbench_name() {
          match the testbench name pattern ^(tb_.*)|(.*_tb)$"
         ]
     );
-    // Suffix match, case-insensitive.
+    // The suffix also matches, regardless of case.
     let suffix = single_project(&testbench("Entity_TB", ""));
     assert_eq!(suffix.project_diagnostics, []);
 }
@@ -955,8 +955,9 @@ fn testcases_and_lookup() {
 // Module testbenches
 // -------------------------------------------------------------------------------------------------
 
-/// A SystemVerilog file with VUnit's two macros, a module `name`, and `body` in its test suite,
-/// which starts on line 4.
+/// Returns a SystemVerilog file with VUnit's two macros and a module `name`.
+///
+/// `body` is in the test suite of the module, which starts on line 4.
 fn sv_testbench(name: &str, body: &str) -> String {
     format!(
         "`define TEST_SUITE parameter string runner_cfg = \"\"; initial\n`define TEST_CASE(n) if \
@@ -1009,14 +1010,14 @@ fn module_testbench_with_only_a_test_suite() {
     assert_eq!(discovery.project_diagnostics, []);
     assert_eq!(names(&discovery), ["lib.tb_mod.all"]);
     assert_eq!(discovery.runs[0].test, None);
-    // At `` `TEST_SUITE ``.
+    // The location is that of `` `TEST_SUITE ``.
     let range = discovery.runs[0].testcase.range;
     assert_eq!(range.start, Position::new(4, 3));
     assert_eq!(range.end, Position::new(4, 13));
 }
 
-/// A module with a `runner_cfg` parameter of its own and no test markers runs once, with a
-/// warning.
+/// Checks that a module which declares `runner_cfg` itself but has no test markers runs once, with
+/// a warning.
 #[test]
 fn module_testbench_without_tests_or_suite() {
     let mut test = TestProject::new();
@@ -1107,8 +1108,9 @@ fn duplicate_module_tests_are_an_error() {
     );
 }
 
-/// Test names in comments don't count, also when the comment is in a string literal, as
-/// upstream's scan isn't aware of strings.
+/// Checks that tests in comments are ignored, even if the comment is in a string literal.
+///
+/// As in VUnit, the scan doesn't recognize string literals.
 #[test]
 fn module_tests_in_comments_are_ignored() {
     let mut test = TestProject::new();
@@ -1126,8 +1128,10 @@ fn module_tests_in_comments_are_ignored() {
     assert_eq!(names(&discovery), ["lib.tb_mod.kept"]);
 }
 
-/// A module with a `nested_runner_cfg` parameter, as `` `NESTED_TEST_SUITE `` declares, isn't a
-/// testbench; an interface or program with a `runner_cfg` parameter isn't either.
+/// Checks that nested test suites, interfaces, and programs aren't testbenches.
+///
+/// The macro `` `NESTED_TEST_SUITE `` declares the parameter `nested_runner_cfg` instead of
+/// `runner_cfg`.
 #[test]
 fn only_modules_with_runner_cfg_are_testbenches() {
     let mut test = TestProject::new();
@@ -1186,8 +1190,8 @@ fn module_name_warnings() {
     );
 }
 
-/// A module with the name of an entity testbench of its library, which testcase names couldn't
-/// tell apart, is an error and isn't run.
+/// Checks that a module with the name of an entity testbench in its library is an error, and isn't
+/// run.
 #[test]
 fn module_beside_an_entity_of_the_same_name() {
     let mut test = TestProject::new();
@@ -1240,8 +1244,9 @@ fn redefined_module_keeps_its_position() {
     assert_eq!(discovery.runs[0].testcase.file, "/src/a2.sv");
 }
 
-/// A VHDL configuration on a module is a warning and ignored; generics are its parameters, by
-/// the module's words.
+/// Checks that a VHDL configuration for a module is ignored with a warning.
+///
+/// Generics set the parameters of the module, and messages about them say "parameter".
 #[test]
 fn configurations_of_modules() {
     let mut test = TestProject::new();

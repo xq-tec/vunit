@@ -2,42 +2,65 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The simulation threads: the budget shared by all workspaces of a process, the limits of an
-//! operation, and the leases that the owner of the [`Runtime`](crate::Runtime) grants to each
-//! simulation.
+//! The threads of simulations: how many each simulation gets, and the permission to use them.
 //!
-//! - **Budget:** [`ThreadBudget`] is a resizable semaphore of threads.
-//!   A simulation takes one thread, waiting for it if needed, and then up to its share without
-//!   waiting: the free threads divided by the tests of its operation that haven't started yet,
-//!   but at least one, and at most the threads that a simulation can use
-//!   ([`RuntimeOptions::max_threads_per_test`](crate::RuntimeOptions::max_threads_per_test)).
-//!   So 5 tests on 10 threads get 2 each, and 100 tests get 1 each, if they can use them.
-//!   A GUI simulation takes one thread, since it starts paused.
-//! - **Resizing:** growing the budget frees the new threads at once; shrinking it takes the free
-//!   threads at once and the others as their simulations end, so that the threads in use drain
-//!   to the new size.
-//! - **Operation:** [`SimulationLimit`] adds the limits of an operation: its number of processes
-//!   (`max_parallel`) and its thread cap, a [`ThreadBudget`] of its own.
-//! - **Leases:** before spawning the simulator, a test asks the [`LeaseProvider`] of the runtime
-//!   for a [`Lease`] of its threads: run options of the simulator, and a guard that is kept until the
-//!   simulator exits.
-//!   The provider may wait, and reports what the test waits for through [`LeaseEvents`].
-//!   [`NoLeases`] grants empty leases at once.
-//! - **Held runners:** a lease may ask to hold its simulator at the end of the simulation
-//!   ([`Lease::with_ended`]), for a waveform viewer.
-//!   When the simulation ends held, the test finishes with the reported status, and the provider
-//!   adopts the running simulator ([`LeaseProvider::adopt`]) with the lease's guard and one
-//!   thread of the budget; the operation's process permit and thread cap are released.
-//!   Before a test of the same testcase prepares its output directory, the provider ends the
-//!   held simulator ([`LeaseProvider::release_held`]).
-//!   [`ThreadBudget::waiters`] tells the provider when tests wait for the budget, so that it can
-//!   end held simulators to free their threads.
+//! A *test* in this module is one testcase of a simulate operation, which runs in a simulation of
+//! its own.
+//! Before a test starts its simulator, it needs two things:
 //!
-//! Waits are reported as [`SimulationEvent::TestThreads`]: a test that doesn't get a thread of
-//! the budget at once reports [`WaitReason::Budget`], for itself and the tests of its simulation
-//! queued behind it, once per test; the provider reports the other states.
+//! - a permit of the operation's [`SimulationLimit`], which determines the number of threads
+//! - a [`Lease`] for these threads from the [`LeaseProvider`] of the [`Runtime`](crate::Runtime)
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! # Thread budget
+//!
+//! The *thread budget* ([`ThreadBudget`]) is the number of threads that the simulations of all
+//! workspaces of a process share.
+//! A test waits until one thread is free.
+//! It then takes more free threads without waiting, up to its *share*: the free threads divided by
+//! the tests of its operation that haven't started yet.
+//! For example, 5 tests on 10 threads get 2 threads each, and 100 tests get 1 thread each.
+//! A share is at least one thread, and at most
+//! [`RuntimeOptions::max_threads_per_test`](crate::RuntimeOptions::max_threads_per_test).
+//! A test in GUI mode takes only one thread, because its simulation starts paused.
+//!
+//! The budget can be resized while simulations run.
+//! A running simulation keeps its threads, so a smaller size may take effect only when simulations
+//! end.
+//!
+//! An operation can have two limits of its own: the number of its processes (`max_parallel`), and
+//! its *thread cap*, which limits the threads of its simulations.
+//! The thread cap is a [`ThreadBudget`] too.
+//!
+//! # Leases
+//!
+//! The owner of the runtime provides a [`LeaseProvider`], which gives each simulation the
+//! permission to use its threads.
+//! A lease consists of run options for the simulator, and of a guard, which the test keeps until
+//! the simulator exits.
+//! The provider can let a test wait, and reports the reason through [`LeaseEvents`].
+//! [`NoLeases`] is a provider that grants an empty lease immediately.
+//!
+//! # Held runners
+//!
+//! A *held runner* is a simulator that keeps running after the end of its simulation, so that a
+//! waveform viewer can still use it.
+//! A lease asks for this with [`Lease::with_ended`]:
+//!
+//! 1. When the simulation ends, the test finishes with the exit status that the simulator reported.
+//! 2. The provider takes over the running simulator with [`LeaseProvider::adopt`].
+//!    It also gets the guard of the lease and one thread of the budget.
+//!    The other threads and the limits of the operation are released.
+//! 3. The provider ends the simulator when it is no longer needed.
+//!    It must do so at the latest in [`LeaseProvider::release_held`], which the next run of the
+//!    same testcase calls before it prepares its output directory.
+//!
+//! A held runner occupies a thread for which other tests may be waiting.
+//! The provider can watch [`ThreadBudget::waiters`] and end held runners in this case.
+//!
+//! # Reported waits
+//!
+//! The event [`SimulationEvent::TestThreads`] tells what a test waits for.
+//! The test itself reports [`WaitReason::Budget`], and the provider reports all other states.
 
 use std::any::Any;
 use std::fmt;
@@ -65,8 +88,7 @@ use crate::sync::lock_unpoisoned;
 // States
 // -------------------------------------------------------------------------------------------------
 
-/// What the simulation of a test does with its threads, as [`SimulationEvent::TestThreads`]
-/// reports it.
+/// What a test does with its threads, as reported by [`SimulationEvent::TestThreads`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadState {
     /// The test waits for threads.
@@ -78,22 +100,24 @@ pub enum ThreadState {
     },
 }
 
-/// Why a test waits for threads.
+/// The reason why a test waits for threads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitReason {
-    /// All threads of the [`ThreadBudget`] of the runtime are in use.
+    /// All threads of the runtime's [`ThreadBudget`] are in use.
     Budget {
         /// The size of the budget.
         threads: u32,
     },
-    /// All threads of the machine are in use, by the simulations of all processes; reported by
-    /// the [`LeaseProvider`].
+    /// The simulations of all processes together use all threads of the machine.
+    ///
+    /// The [`LeaseProvider`] reports this.
     MachineSlots {
-        /// The threads of the machine.
+        /// The number of threads of the machine.
         threads: u32,
     },
-    /// All threads of a pool shared by several machines are in use; reported by the
-    /// [`LeaseProvider`].
+    /// All threads of a pool that several machines share are in use.
+    ///
+    /// The [`LeaseProvider`] reports this.
     FloatingPool {
         /// The size of the pool.
         pool: u32,
@@ -104,7 +128,9 @@ pub enum WaitReason {
 // Budget
 // -------------------------------------------------------------------------------------------------
 
-/// A resizable number of simulation threads; cheap to clone, and clones share the threads.
+/// A resizable number of simulation threads.
+///
+/// Clones are cheap and share the threads.
 #[derive(Debug, Clone)]
 pub struct ThreadBudget {
     inner: Arc<BudgetInner>,
@@ -114,7 +140,7 @@ pub struct ThreadBudget {
 struct BudgetInner {
     semaphore: Arc<Semaphore>,
     state: Mutex<BudgetState>,
-    /// The number of acquisitions waiting for a thread.
+    /// The number of acquisitions that wait for a thread.
     waiters: watch::Sender<u32>,
 }
 
@@ -122,13 +148,15 @@ struct BudgetInner {
 struct BudgetState {
     /// The size of the budget.
     threads: NonZeroU32,
-    /// The threads that a shrink couldn't take yet because they were in use; returned threads
-    /// pay it off before they are freed.
+    /// The number of threads that still have to be removed after the budget was made smaller.
+    ///
+    /// These threads were in use at that time.
+    /// Threads that are returned pay off this debt before they become free again.
     debt: usize,
 }
 
 impl ThreadBudget {
-    /// A budget of `threads` threads.
+    /// Creates a budget of `threads` threads.
     pub fn new(threads: NonZeroU32) -> Self {
         Self {
             inner: Arc::new(BudgetInner {
@@ -139,28 +167,29 @@ impl ThreadBudget {
         }
     }
 
-    /// The size of the budget.
+    /// Returns the size of the budget.
     pub fn threads(&self) -> NonZeroU32 {
         lock_unpoisoned(&self.inner.state).threads
     }
 
-    /// The number of threads that are free now.
+    /// Returns the number of threads that are free now.
     pub fn available(&self) -> usize {
         self.inner.semaphore.available_permits()
     }
 
-    /// The number of acquisitions that wait for a thread of this budget, as it changes.
+    /// Returns a receiver for the number of acquisitions that wait for a thread of this budget.
     ///
-    /// Only waits for this budget count, not those for the processes or the thread cap of an
-    /// operation.
+    /// A test that waits for the process limit or the thread cap of its operation doesn't count.
     pub fn waiters(&self) -> watch::Receiver<u32> {
         self.inner.waiters.subscribe()
     }
 
     /// Changes the size of the budget to `threads`.
     ///
-    /// Growing frees the new threads at once. Shrinking takes the free threads at once, and the
-    /// threads in use as they are returned, so that a running simulation keeps its threads.
+    /// If the budget grows, the new threads are free immediately.
+    /// If it shrinks, free threads are removed immediately, and threads in use when they are
+    /// returned.
+    /// Running simulations therefore keep their threads.
     pub fn resize(&self, threads: NonZeroU32) {
         let mut state = lock_unpoisoned(&self.inner.state);
         let old = to_usize(state.threads.get());
@@ -178,18 +207,18 @@ impl ThreadBudget {
         state.threads = threads;
     }
 
-    /// Waits for one thread, and then takes up to `share` threads without waiting.
+    /// Waits for one thread, and then takes free threads without waiting, up to `share` in total.
     ///
     /// # Errors
     ///
-    /// Fails if the budget is closed, which it never is.
+    /// Fails if the budget is closed, which never happens.
     pub async fn acquire(&self, share: NonZeroU32) -> Result<ThreadPermit, AcquireError> {
         let mut permit = self.acquire_one().await?;
         self.extend(&mut permit, share.get());
         Ok(permit)
     }
 
-    /// Waits for one thread, counting as a waiter while no thread is free.
+    /// Waits for one thread, and counts as a waiter during this time.
     async fn acquire_one(&self) -> Result<ThreadPermit, AcquireError> {
         if let Some(permit) = self.try_acquire_one() {
             return Ok(permit);
@@ -199,13 +228,13 @@ impl ThreadBudget {
         Ok(self.permit(permit))
     }
 
-    /// Takes one thread if one is free.
+    /// Takes one thread without waiting, if one is free.
     fn try_acquire_one(&self) -> Option<ThreadPermit> {
         let permit = Arc::clone(&self.inner.semaphore).try_acquire_owned().ok()?;
         Some(self.permit(permit))
     }
 
-    /// Adds free threads to `permit` without waiting, until it has `threads` threads.
+    /// Adds free threads to `permit` without waiting, up to `threads` in total.
     fn extend(&self, permit: &mut ThreadPermit, threads: u32) {
         let wanted = threads.saturating_sub(permit.threads());
         let free = u32::try_from(self.available()).unwrap_or(u32::MAX);
@@ -213,7 +242,7 @@ impl ThreadBudget {
         if extra == 0 {
             return;
         }
-        // Another acquisition may take the free threads first; one thread is enough then.
+        // If another acquisition takes some of the free threads first, the permit stays as it is.
         if let Ok(more) = Arc::clone(&self.inner.semaphore).try_acquire_many_owned(extra)
             && let Some(held) = &mut permit.permit
         {
@@ -229,8 +258,9 @@ impl ThreadBudget {
     }
 }
 
-/// Counts an acquisition as a waiter of a [`ThreadBudget`] until dropped, also when the
-/// acquisition is cancelled.
+/// Counts an acquisition as a waiter of a [`ThreadBudget`] until it is dropped.
+///
+/// Because it is a guard, a canceled acquisition stops counting too.
 struct Waiter<'a>(&'a watch::Sender<u32>);
 
 impl<'a> Waiter<'a> {
@@ -246,23 +276,23 @@ impl Drop for Waiter<'_> {
     }
 }
 
-/// Threads of a [`ThreadBudget`]; returned when dropped.
+/// Threads that were taken from a [`ThreadBudget`], and are returned when the permit is dropped.
 #[derive(Debug)]
 pub struct ThreadPermit {
     budget: Arc<BudgetInner>,
-    /// `None` only while dropping.
+    /// The permit of the semaphore; it is `None` only during the drop.
     permit: Option<OwnedSemaphorePermit>,
 }
 
 impl ThreadPermit {
-    /// The number of threads.
+    /// Returns the number of threads.
     pub fn threads(&self) -> u32 {
         self.permit.as_ref().map_or(0, |permit| {
             u32::try_from(permit.num_permits()).unwrap_or(u32::MAX)
         })
     }
 
-    /// Returns the threads above `threads`.
+    /// Gives threads back to the budget, so that at most `threads` remain.
     fn shrink_to(&mut self, threads: u32) {
         let Some(permit) = &mut self.permit else {
             return;
@@ -285,7 +315,9 @@ impl Drop for ThreadPermit {
 }
 
 impl BudgetInner {
-    /// Returns the threads of `permit`, paying off the debt of a shrink first.
+    /// Takes back the threads of `permit`.
+    ///
+    /// They pay off the debt of a shrink first, and only the rest becomes free.
     fn release(&self, mut permit: OwnedSemaphorePermit) {
         let mut state = lock_unpoisoned(&self.state);
         let paid = state.debt.min(permit.num_permits());
@@ -299,7 +331,8 @@ impl BudgetInner {
     }
 }
 
-/// The share of a test: `free` threads divided by the `waiting` tests, but at least one.
+/// Returns the share of a test: `free` divided by the number of `waiting` tests, but at least one
+/// thread.
 pub fn share(free: usize, waiting: usize) -> NonZeroU32 {
     let share = free.checked_div(waiting).unwrap_or(free);
     u32::try_from(share)
@@ -308,7 +341,7 @@ pub fn share(free: usize, waiting: usize) -> NonZeroU32 {
         .unwrap_or(NonZeroU32::MIN)
 }
 
-/// Converts a thread count, which always fits.
+/// Converts a thread count; this never fails on the supported platforms.
 fn to_usize(threads: u32) -> usize {
     usize::try_from(threads).unwrap_or(usize::MAX)
 }
@@ -317,8 +350,11 @@ fn to_usize(threads: u32) -> usize {
 // Limit of an operation
 // -------------------------------------------------------------------------------------------------
 
-/// Limits the simulations of an operation: by the [`ThreadBudget`] of the runtime and,
-/// optionally, by the operation's number of processes and its thread cap; cheap to clone.
+/// The limits for the simulations of an operation.
+///
+/// The [`ThreadBudget`] of the runtime always applies.
+/// The operation can also have a maximum number of processes, and a thread cap.
+/// Clones are cheap and share the limits.
 #[derive(Debug, Clone)]
 pub struct SimulationLimit {
     budget: ThreadBudget,
@@ -326,8 +362,9 @@ pub struct SimulationLimit {
     threads: Option<ThreadBudget>,
 }
 
-/// Permission to run a simulation with [`threads`](Self::threads) threads; released when
-/// dropped.
+/// The permission to run a simulation with [`threads`](Self::threads) threads.
+///
+/// Dropping it releases the threads and the limits of the operation.
 #[derive(Debug)]
 pub struct SimulationPermit {
     _process: Option<OwnedSemaphorePermit>,
@@ -336,15 +373,15 @@ pub struct SimulationPermit {
 }
 
 impl SimulationPermit {
-    /// The number of threads.
+    /// Returns the number of threads.
     pub fn threads(&self) -> u32 {
         self.threads.threads()
     }
 
-    /// Releases the operation's process permit and thread cap, and all threads of the budget
-    /// but one, which it returns.
+    /// Releases everything except one thread of the budget, and returns this thread.
     ///
-    /// A held simulator keeps one thread, but mustn't hold up the other tests of its operation.
+    /// A held runner uses this: it keeps one thread, but the limits of its operation are free for
+    /// the other tests.
     pub fn into_budget_permit(self) -> ThreadPermit {
         let mut threads = self.threads;
         threads.shrink_to(1);
@@ -353,8 +390,10 @@ impl SimulationPermit {
 }
 
 impl SimulationLimit {
-    /// A limit by `budget` and, if given, by the semaphore of the operation's processes and the
-    /// operation's thread cap.
+    /// Creates the limits of an operation.
+    ///
+    /// `processes` is a semaphore with one permit for each process that the operation may run at
+    /// the same time, and `threads` is its thread cap.
     pub const fn new(
         budget: ThreadBudget,
         processes: Option<Arc<Semaphore>>,
@@ -367,12 +406,15 @@ impl SimulationLimit {
         }
     }
 
-    /// Waits for a process permit and threads, for one of `waiting` tests that haven't started,
-    /// with at most `max_threads` threads.
+    /// Waits for the permission to run one of `waiting` tests that haven't started yet.
     ///
-    /// The limits of the operation come first, so that a test waiting for them doesn't hold
-    /// threads of the budget that other operations could use.
-    /// `on_budget_wait` is called with the size of the budget if no thread of it is free.
+    /// The test gets its share of the free threads, but at most `max_threads`.
+    /// If no thread of the budget is free, `on_budget_wait` is called with the size of the budget
+    /// before the wait starts.
+    ///
+    /// The function waits for the limits of the operation first.
+    /// Otherwise, the test would hold threads of the budget during this wait, although other
+    /// operations could use them.
     ///
     /// # Errors
     ///
@@ -420,7 +462,7 @@ impl SimulationLimit {
 }
 
 impl From<ThreadBudget> for SimulationLimit {
-    /// A limit by `budget` alone.
+    /// Creates a limit that consists only of `budget`.
     fn from(budget: ThreadBudget) -> Self {
         Self::new(budget, None, None)
     }
@@ -436,29 +478,36 @@ pub type LeaseFuture<'a> = Pin<Box<dyn Future<Output = Result<Lease, String>> + 
 /// The future of [`LeaseProvider::release_held`].
 pub type ReleaseFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-/// Grants the simulations of a runtime the right to use their threads.
+/// Gives the simulations of a runtime the permission to use their threads.
 pub trait LeaseProvider: Send + Sync + fmt::Debug {
-    /// Grants the simulation of `test`, which holds `threads` threads of the budget, its lease.
+    /// Grants the lease for the simulation of `test`, which has `threads` threads of the budget.
     ///
-    /// It may wait, and reports what the test waits for through `events`; a cancel drops the
-    /// future.
-    /// The lease's guard may keep a clone of `events`, to report the states of the running
-    /// simulator until it is dropped, which is before the test's
-    /// [`SimulationEvent::TestFinished`], or until it is adopted with a held simulator
-    /// ([`adopt`](Self::adopt)), after which the test no longer listens.
-    /// An error fails the test with its message.
+    /// The provider can let the test wait, and reports the reason through `events`.
+    /// If the test is canceled during this time, the future is dropped.
+    /// If the provider returns an error, the test fails, and its output contains the message.
+    ///
+    /// The guard of the lease can keep a clone of `events` to report states while the simulator
+    /// runs.
+    /// The test drops the guard before it sends [`SimulationEvent::TestFinished`].
+    /// If the simulator is held, the guard is passed to [`adopt`](Self::adopt) instead.
+    /// From the held end on, the provider must not report states of the test anymore, because the
+    /// test has finished.
     fn lease<'a>(&'a self, test: &'a str, threads: u32, events: &'a LeaseEvents)
     -> LeaseFuture<'a>;
 
-    /// Takes over the simulator of a test whose simulation ended while its lease held it
-    /// ([`Lease::with_ended`]).
+    /// Takes over the simulator of a test whose simulation has ended, but whose process is held.
     ///
-    /// It is called after the test's [`SimulationEvent::TestFinished`] and before its testcase
-    /// lock is released, from within the runtime.
-    /// The provider keeps the guard and the thread until the process exits, and ends the
-    /// process when a test of the same testcase is about to start
-    /// ([`release_held`](Self::release_held)).
-    /// The default terminates the process, and then drops the guard and the thread.
+    /// This happens only if the lease asked for it with [`Lease::with_ended`].
+    /// The provider must keep the guard and the thread until the process exits.
+    /// It must also end the process when [`release_held`](Self::release_held) is called for the
+    /// same testcase.
+    ///
+    /// The method is called on the tokio runtime, after the test's
+    /// [`SimulationEvent::TestFinished`].
+    /// The test still holds its testcase lock at this point, so no other run of the testcase can
+    /// start.
+    ///
+    /// The default implementation terminates the process.
     fn adopt(&self, mut held: HeldRunner) {
         tokio::spawn(async move {
             if let Err(error) = held.process.terminate().await {
@@ -467,12 +516,15 @@ pub trait LeaseProvider: Send + Sync + fmt::Debug {
         });
     }
 
-    /// Ends the held simulator of the testcase `test` of the workspace `workspace_root`, if any,
-    /// and waits for its exit.
+    /// Ends the held runner of the testcase `test`, if there is one, and waits for its exit.
     ///
-    /// A test calls it after taking its testcase lock and before preparing its output
-    /// directory, which the held simulator still writes to; a cancel drops the future.
-    /// The default returns at once.
+    /// `workspace_root` is the workspace of the testcase.
+    /// A test calls this method before it prepares its output directory, because the held runner
+    /// still writes to this directory.
+    /// The test already holds its testcase lock at this point.
+    /// If the test is canceled, the future is dropped.
+    ///
+    /// The default implementation returns immediately.
     #[expect(unused_variables, reason = "the default holds no simulators")]
     fn release_held<'a>(
         &'a self,
@@ -483,18 +535,17 @@ pub trait LeaseProvider: Send + Sync + fmt::Debug {
     }
 }
 
-/// The simulator of a test whose simulation ended while its lease held it, which the
-/// [`LeaseProvider`] adopts.
+/// A held runner that a test passes to [`LeaseProvider::adopt`].
 pub struct HeldRunner {
-    /// The testcase name.
+    /// The full name of the testcase.
     pub test: String,
-    /// The root of the test's workspace; `None` for a simulation outside of a workspace.
+    /// The root of the test's workspace, or `None` for a simulation outside of a workspace.
     pub workspace_root: Option<Utf8PathBuf>,
     /// The running simulator.
     pub process: Process,
     /// The guard of the test's lease ([`Lease::guard`]).
     pub guard: Box<dyn Any + Send>,
-    /// The thread of the budget that the simulator keeps.
+    /// The thread of the budget that the held runner occupies.
     pub threads: ThreadPermit,
 }
 
@@ -509,19 +560,22 @@ impl fmt::Debug for HeldRunner {
     }
 }
 
-/// The lease of a simulation.
+/// The permission of a simulation to use its threads.
 pub struct Lease {
-    /// Run options of the simulator, such as `lease-dir`, which go over the simulation's others
-    /// ([`SimulateArgs::lease_options`](crate::simulator::SimulateArgs::lease_options)).
+    /// Run options for the simulator, such as `lease-dir`.
+    ///
+    /// They override the other run options of the simulation; see
+    /// [`SimulateArgs::lease_options`](crate::simulator::SimulateArgs::lease_options).
     pub options: RunOptions,
-    /// Kept until the simulator has exited, or, if the test ends without waiting for that (an
-    /// error while waiting, or a dropped task), until it is killed; passed on with a held
-    /// simulator ([`HeldRunner::guard`]).
+    /// A value that is dropped when the simulation no longer uses its threads.
+    ///
+    /// The test keeps it until the simulator has exited or was killed.
+    /// If the simulator is held, the test passes the guard on in [`HeldRunner::guard`].
     pub guard: Box<dyn Any + Send>,
 }
 
 impl Lease {
-    /// A lease without run options and without a guard.
+    /// Creates a lease without run options and without a guard.
     pub fn empty() -> Self {
         Self {
             options: RunOptions::new(),
@@ -529,12 +583,12 @@ impl Lease {
         }
     }
 
-    /// Asks to hold the simulator when its simulation ends: `ended` yields the exit status that
-    /// the simulation reported, while the simulator lives on.
+    /// Asks to hold the simulator when its simulation ends.
     ///
-    /// The test then finishes with that status, and the provider adopts the simulator
-    /// ([`LeaseProvider::adopt`]).
-    /// A dropped sender lets the test wait for the simulator's exit as usual.
+    /// When the simulator reports that its simulation has ended and that it keeps running, the
+    /// provider sends the exit status of the simulation to `ended`.
+    /// The test then finishes with this status, and calls [`LeaseProvider::adopt`].
+    /// If the sender is dropped instead, the test waits for the simulator's exit as usual.
     #[must_use]
     pub fn with_ended(self, ended: oneshot::Receiver<i32>) -> Self {
         Self {
@@ -546,8 +600,9 @@ impl Lease {
         }
     }
 
-    /// Takes the receiver of [`with_ended`](Self::with_ended), if any, and restores the guard
-    /// that the lease was granted with.
+    /// Takes the receiver that was passed to [`with_ended`](Self::with_ended), if any.
+    ///
+    /// This also restores the original guard of the lease.
     pub(crate) fn take_ended(&mut self) -> Option<oneshot::Receiver<i32>> {
         let guard = std::mem::replace(&mut self.guard, Box::new(()));
         match guard.downcast::<HoldingGuard>() {
@@ -563,10 +618,10 @@ impl Lease {
     }
 }
 
-/// The guard of a lease that holds its simulator at the end ([`Lease::with_ended`]).
+/// The guard of a lease that asks to hold its simulator; see [`Lease::with_ended`].
 ///
-/// The receiver travels in the guard, so that providers can still build a [`Lease`] from its
-/// two fields.
+/// It contains the receiver, so that [`Lease`] doesn't need a third field.
+/// Providers can therefore still build a lease from its two public fields.
 struct HoldingGuard {
     ended: oneshot::Receiver<i32>,
     guard: Box<dyn Any + Send>,
@@ -580,7 +635,7 @@ impl fmt::Debug for Lease {
     }
 }
 
-/// A [`LeaseProvider`] that grants empty leases at once.
+/// A [`LeaseProvider`] that grants empty leases immediately.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoLeases;
 
@@ -595,7 +650,7 @@ impl LeaseProvider for NoLeases {
     }
 }
 
-/// Reports the thread states of one test, for a [`LeaseProvider`].
+/// Reports the thread states of one test on behalf of a [`LeaseProvider`].
 #[derive(Debug, Clone)]
 pub struct LeaseEvents {
     name: String,
@@ -604,7 +659,7 @@ pub struct LeaseEvents {
 }
 
 impl LeaseEvents {
-    /// The reporter of the test `name`, which sends to `events`.
+    /// Creates a reporter for the test `name`, which sends to `events`.
     pub const fn new(name: String, events: SimulationEvents) -> Self {
         Self {
             name,
@@ -622,7 +677,7 @@ impl LeaseEvents {
         }
     }
 
-    /// The root of the test's workspace; `None` for a simulation outside of a workspace.
+    /// Returns the root of the test's workspace, or `None` for a simulation outside of a workspace.
     pub fn workspace_root(&self) -> Option<&Utf8Path> {
         self.workspace_root.as_deref()
     }
@@ -675,12 +730,12 @@ mod tests {
         let held = budget.acquire(threads(3)).await.unwrap();
         budget.resize(threads(2));
         assert_eq!(budget.threads(), threads(2));
-        // The free thread is taken at once, one of the held ones when they return.
+        // The free thread is removed immediately, and one of the held ones when they are returned.
         assert_eq!(budget.available(), 0);
         drop(held);
         assert_eq!(budget.available(), 2);
 
-        // A grow pays off a debt first.
+        // Growing the budget pays off a debt first.
         let again = budget.acquire(threads(2)).await.unwrap();
         budget.resize(threads(1));
         budget.resize(threads(3));
@@ -708,7 +763,7 @@ mod tests {
         assert_eq!(budget.available(), 7);
     }
 
-    /// Waits until `waiters` counts `count`.
+    /// Waits until the number of waiters is `count`.
     async fn wait_for_waiters(waiters: &mut watch::Receiver<u32>, count: u32) {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -738,7 +793,7 @@ mod tests {
         });
         wait_for_waiters(&mut waiters, 1).await;
 
-        // Waits for the processes or the thread cap of an operation don't count.
+        // Tests that wait for the processes or the thread cap of an operation don't count.
         let processes = Arc::new(Semaphore::new(1));
         let process = Arc::clone(&processes).acquire_owned().await.unwrap();
         let cap = ThreadBudget::new(threads(1));
@@ -759,7 +814,7 @@ mod tests {
         wait_for_waiters(&mut cap_waiters, 0).await;
         drop((process, capped));
 
-        // A cancelled wait stops counting.
+        // A canceled acquisition stops counting.
         let cancelled = tokio::spawn({
             let budget = budget.clone();
             async move {
@@ -821,7 +876,7 @@ mod tests {
             tokio::task::yield_now().await;
         };
         assert_eq!(size, threads(1));
-        // A grow wakes the waiting test.
+        // Growing the budget wakes the waiting test.
         budget.resize(threads(2));
         assert_eq!(waiting.await.unwrap().unwrap(), 1);
         drop(held);
