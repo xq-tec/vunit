@@ -722,20 +722,22 @@ mod tests {
             standards.push(Some(VhdlStandard::Vhdl2019));
         }
         for standard in standards {
-            let plain = command(standard, IntegerWidth::Bits32).unwrap();
+            let default = IntegerWidth::default_of(standard.unwrap_or_default());
+            let plain = command(standard, default).unwrap();
             assert!(
                 !plain
                     .iter()
                     .any(|argument| argument.starts_with("--integer-bits")),
                 "{plain:?}"
             );
-            let wide = command(standard, IntegerWidth::Bits64);
+            let (other, option) = match default {
+                IntegerWidth::Bits32 => (IntegerWidth::Bits64, "--integer-bits=64"),
+                IntegerWidth::Bits64 => (IntegerWidth::Bits32, "--integer-bits=32"),
+            };
+            let wide = command(standard, other);
             if vhdl_2019_available() {
                 let wide = wide.unwrap();
-                assert_eq!(
-                    wide[wide.len() - 3..],
-                    ["--integer-bits=64", "--relaxed", "/src/a.vhd"]
-                );
+                assert_eq!(wide[wide.len() - 3..], [option, "--relaxed", "/src/a.vhd"]);
             } else {
                 let width = IntegerWidth::Bits64;
                 let error = CommandError::UnsupportedIntegerWidth { width };

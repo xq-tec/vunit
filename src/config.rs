@@ -103,8 +103,8 @@
 //!   [`simulator::check_standard`] rejects is an error, so VHDL-2019 is only available in builds
 //!   with debug assertions, until riSim's support is complete;
 //! - `integer-bits`, 32 or 64, is the number of bits of the type `INTEGER` in all libraries
-//!   ([`ProjectSpec::integer_width`]), project level only; 64 is only available where VHDL-2019 is
-//!   ([`simulator::check_integer_width`]);
+//!   ([`ProjectSpec::integer_width`]), project level only, by default that of the project's
+//!   `vhdl-standard`; 64 is only available where VHDL-2019 is ([`simulator::check_integer_width`]);
 //! - `vhdl-defines` is a table of the identifiers that the conditional analysis of the VHDL files
 //!   compares, whose values are strings ([`Options::vhdl_defines`], [`crate::vhdl_conditional`]);
 //!   `false` in a library removes the project's identifier, and is an error in `[options]`; names
@@ -2591,6 +2591,11 @@ vhdl-standard = "NEW"
         };
         let (narrow, wide) = (IntegerWidth::Bits32, IntegerWidth::Bits64);
         assert_eq!(width(""), (None, narrow, Vec::new()));
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            width("options = { vhdl-standard = \"2019\" }"),
+            (None, wide, Vec::new())
+        );
         assert_eq!(
             width("options = { vhdl-standard = \"2008\", integer-bits = 32 }"),
             (Some(narrow), narrow, Vec::new())

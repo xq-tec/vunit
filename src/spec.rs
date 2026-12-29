@@ -232,14 +232,12 @@ pub enum IntegerWidth {
 
 impl IntegerWidth {
     /// Returns the default of `standard`, the same as that of `risim analyze`.
-    // TODO: VHDL-2019 gets 64 bits once riSim simulates them, together with risim-analyze's
-    // `default_integer_width`.
     pub const fn default_of(standard: VhdlStandard) -> Self {
         match standard {
-            VhdlStandard::Vhdl1993
-            | VhdlStandard::Vhdl2002
-            | VhdlStandard::Vhdl2008
-            | VhdlStandard::Vhdl2019 => Self::Bits32,
+            VhdlStandard::Vhdl1993 | VhdlStandard::Vhdl2002 | VhdlStandard::Vhdl2008 => {
+                Self::Bits32
+            },
+            VhdlStandard::Vhdl2019 => Self::Bits64,
         }
     }
 

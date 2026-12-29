@@ -81,7 +81,7 @@ version = "1.4"
 
 - `relaxed = true` is `--relaxed` for analysis (`Options::analyze_args`) and the run option `relaxed` for elaboration; `relaxed = false` is the same as no key.
 - `max-nesting-depth` is `--max-nesting-depth` for analysis, an integer from 64 to 10000, and no run option.
-- `integer-bits` is the width of the type `INTEGER` in all libraries, VUnit's included, 32 (the default) or 64: `--integer-bits` for analysis, if it differs from the default of the call's `--std`, and no run option, since the simulator reads it from the libraries (`ProjectSpec::integer_width`).
+- `integer-bits` is the width of the type `INTEGER` in all libraries, VUnit's included, 32 or 64, by default 64 with the project's `vhdl-standard` `"2019"` and 32 otherwise: `--integer-bits` for analysis, if it differs from the default of the call's `--std`, and no run option, since the simulator reads it from the libraries (`ProjectSpec::integer_width`).
   Libraries of different widths can't be combined, so changing it discards all compiled libraries (`CompileState::use_simulator`).
   Until riSim's support of VHDL-2019 is complete, only builds with debug assertions take 64 (`simulator::check_integer_width`).
 - `ieee-asserts` is `"enable"`, `"warnings-off"`, or `"disable"`: which failed assertions of library `ieee` every simulation reports, all, errors and failures only, or none.
