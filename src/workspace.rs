@@ -40,8 +40,6 @@
 //!   A workspace closed without its directory saves nothing.
 //!
 //! [`OUTPUT_QUIET`]: crate::watch::OUTPUT_QUIET
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 mod actor;
 mod loader;
@@ -78,12 +76,13 @@ use crate::sources;
 use crate::sources::SourceCache;
 use crate::spec::ProjectSpec;
 use crate::store;
+use crate::store::AssertionResults;
 use crate::store::CompileState;
 use crate::store::LockError;
 use crate::store::OutputLayout;
 use crate::store::OutputLock;
-use crate::store::PslResults;
 use crate::store::ResultStore;
+use crate::store::SkippedResults;
 use crate::store::TestCounts;
 use crate::store::TestOutcome;
 use crate::store::TestResult;
@@ -285,8 +284,10 @@ pub enum WorkspaceEventKind {
         digest: Option<TestDigest>,
         /// The wave file of a passed or failed run that wrote one (the run option `wave`).
         wave_path: Option<Utf8PathBuf>,
-        /// The PSL counts of a passed or failed run of a design with directives.
-        psl: Option<Box<PslResults>>,
+        /// The assertion counts of a passed or failed run of a design with assertions.
+        assertions: Option<Box<AssertionResults>>,
+        /// The counts of the constructs that a passed or failed run skipped.
+        skipped: Option<Box<SkippedResults>>,
     },
     /// All testcases of a simulate operation are done.
     SimulationFinished {

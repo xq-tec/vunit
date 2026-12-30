@@ -58,8 +58,6 @@
 //! - **Refusals:** a dependency cycle between the files to compile, a VHDL standard that riSim
 //!   doesn't support, and a cycle between the SystemVerilog dependencies of libraries, which
 //!   `risim analyze` can't load, prevent compiling anything.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

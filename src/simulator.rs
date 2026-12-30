@@ -17,8 +17,6 @@
 //! The runner takes the options of a simulation as one JSON object ([`RunOptions`]), whose
 //! format the runner names in `--version` (`run options format N`); [`Simulator::detect`] rejects
 //! a runner that reads another format than [`RUN_OPTIONS_FORMAT`].
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

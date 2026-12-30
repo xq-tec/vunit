@@ -3,8 +3,6 @@
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
 //! Helpers shared by the unit tests.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::fs;
 use std::sync::Arc;
@@ -46,8 +44,9 @@ impl TempRoot {
     }
 }
 
-/// The identity of a fake risim-runner at `/bin/risim-runner` that prints `version_output` for
-/// `--version`, with the analyzer `/bin/risim`.
+/// Returns the identity of a fake risim-runner, whose `--version` prints `version_output`.
+///
+/// Its path is `/bin/risim-runner`, and that of its analyzer `/bin/risim`.
 pub(crate) fn simulator_identity(version_output: &str) -> SimulatorIdentity {
     SimulatorIdentity {
         path: "/bin/risim-runner".into(),
@@ -56,7 +55,7 @@ pub(crate) fn simulator_identity(version_output: &str) -> SimulatorIdentity {
     }
 }
 
-/// A fake risim-runner 0.1.
+/// Returns a fake risim-runner 0.1.
 pub(crate) fn simulator() -> Simulator {
     Simulator::from_identity(simulator_identity(
         "risim-runner 0.1.0\nhydrolyze archive format 1\n",
@@ -64,8 +63,9 @@ pub(crate) fn simulator() -> Simulator {
     .unwrap()
 }
 
-/// Parses `code` and adds it to `library` as the file `path`; unparsable code is added
-/// without design units.
+/// Parses `code`, and adds it to `library` as the VHDL file `path`.
+///
+/// If `code` can't be parsed, the file is added without design units.
 pub(crate) fn add_vhdl(
     project: &mut Project,
     library: &str,
@@ -83,14 +83,16 @@ pub(crate) fn add_vhdl(
     )
 }
 
-/// Scans `code` and adds it to `library` as the SystemVerilog file `path`; includes are read
-/// from disk, from the directory of `path` only.
+/// Scans `code`, and adds it to `library` as the SystemVerilog file `path`.
+///
+/// Include files are read from disk, but only from the directory of `path`.
 pub(crate) fn add_sv(project: &mut Project, library: &str, path: &Utf8Path, code: &str) -> FileId {
     add_sv_including(project, library, path, code, &[])
 }
 
-/// Scans `code` and adds it to `library` as the SystemVerilog file `path`; includes are read
-/// from disk, from the directory of `path` and then from `include_dirs`.
+/// Scans `code`, and adds it to `library` as the SystemVerilog file `path`.
+///
+/// Include files are read from disk, from the directory of `path` and then from `include_dirs`.
 pub(crate) fn add_sv_including(
     project: &mut Project,
     library: &str,

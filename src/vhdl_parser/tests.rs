@@ -2,9 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Tests ported from `tests/unit/test_vhdl_parser.py`.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! Tests of the VHDL parser, most of them ported from `tests/unit/test_vhdl_parser.py`.
 
 use super::*;
 use crate::diagnostics::Position;
@@ -269,8 +267,8 @@ use lib4.pkg.all;
     );
 }
 
-/// Library names that start with a Latin-1 letter other than ASCII, and extended ones with
-/// doubled backslashes, are found, in lowercase.
+/// Library clauses are also found if a name starts with a Latin-1 letter outside ASCII, or is an
+/// extended identifier with doubled backslashes.
 #[test]
 fn library_clauses_of_latin1_and_extended_names() {
     let design_file =
@@ -469,7 +467,7 @@ fn parsing_generic_package_instance() {
         assert_eq!(parse_single_package(code).identifier, "instance_pkg");
     }
 
-    // Nested packages are skipped, using the heuristic that they're indented.
+    // An indented package instantiation is taken for a nested one and skipped.
     let design_file = parse(" package instance_pkg is new work.generic_pkg\n");
     assert!(design_file.packages.is_empty());
 }
@@ -734,13 +732,14 @@ end package \a.package\;
 
 #[test]
 fn unbalanced_port_clause_is_a_parse_error() {
-    // `test_recovers_from_parse_error` in `test_project.py`.
+    // Ported from `test_recovers_from_parse_error` in `test_project.py`.
     VhdlDesignFile::parse(b"entity foo is\n port (foo : in bit;\nend entity;\n").unwrap_err();
 }
 
 #[test]
 fn latin1_identifiers_and_offsets() {
-    // 0xC4 is 'Ä', which lowercases to 0xE4 'ä'. Comments with Latin-1 bytes keep offsets.
+    // 0xC4 is 'Ä', and its lowercase form is 0xE4, 'ä'. Latin-1 bytes in comments don't change
+    // offsets.
     let design_file =
         VhdlDesignFile::parse(b"-- \xFC\xFC\nentity a\xC4bc is\nend entity;\n").unwrap();
     assert_eq!(design_file.entities.len(), 1);
@@ -768,8 +767,10 @@ fn translates_python_classes() {
     );
 }
 
-/// References keep the spelling of their unit's name, which finds a SystemVerilog module or
-/// package by its case, and an extended identifier keeps its backslashes.
+/// References keep the spelling of the unit's name, including the backslashes of an extended
+/// identifier.
+///
+/// A SystemVerilog module or package is found by the case of its name.
 #[test]
 fn references_keep_the_spelling_of_the_unit() {
     let design_file = parse(
@@ -824,8 +825,9 @@ end context;
     assert_eq!(design_file.contexts[0].declared_name, r"\My Ctx\");
 }
 
-/// Component declarations are found with their spelling, but not the `component` keyword of
-/// an instantiation or of `end component`.
+/// Component declarations are found with their spelling.
+///
+/// The `component` keyword of an instantiation or of `end component` doesn't start a declaration.
 #[test]
 fn component_declarations_are_found_with_their_spelling() {
     let design_file = parse(
@@ -867,9 +869,11 @@ end;
     assert_eq!(component_names(&design_file), ["counter", "leaf"]);
 }
 
-/// A selected name `lib.pkg.x` outside a use clause is a reference if `lib` is a library of a
-/// library clause or `work`, once per unit, unless a use clause names the unit; a name whose
-/// prefix continues another name, or of another library, isn't one.
+/// A selected name `lib.pkg.x` outside a use clause is a reference if `lib` is `work` or a library
+/// of a library clause.
+///
+/// Each unit gets one such reference, and none if a use clause names it.
+/// A name that continues another name isn't a reference.
 #[test]
 fn selected_names_of_libraries_are_references() {
     let design_file = parse(
@@ -926,8 +930,9 @@ fn vunit_references(design_file: &VhdlDesignFile) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Verification units of each type are found with their names and the design units that their
-/// bindings name, without the labels of an instance path.
+/// Verification units of each type are found with their names and bindings.
+///
+/// The labels of an instance path aren't part of a binding.
 #[test]
 fn verification_units_and_their_bindings() {
     let design_file = parse(
@@ -1014,8 +1019,9 @@ vunit \\Odd Name\\ (fifo) { }
     );
 }
 
-/// The inherit specifications at the start of a unit's items, also `nontransitive` ones and
-/// lists, are references to units, by simple names in `work`.
+/// The inherit specifications at the start of a unit's items are references to units.
+///
+/// They may be `nontransitive` and may name several units, and a simple name refers to `work`.
 #[test]
 fn inherit_specifications_are_references() {
     let design_file = parse(
@@ -1048,8 +1054,8 @@ vunit other {
     assert_eq!(extra.spelling, "Extra");
 }
 
-/// The verification unit binding indications of a configuration are references to units, and a
-/// `use vunit_lib.x` clause isn't one.
+/// Each `use vunit` of a configuration is a reference to a unit, but a clause `use vunit_lib.x`
+/// isn't.
 #[test]
 fn use_vunit_in_configurations_is_a_reference() {
     let design_file = parse(
@@ -1078,15 +1084,16 @@ end configuration;
     assert!(design_file.verification_units.is_empty());
 }
 
-/// Verification units in comments, which the parser blanks out, aren't found.
+/// Verification units in comments aren't found, because the parser blanks out comments.
 #[test]
 fn verification_units_in_comments_are_not_found() {
     let design_file = parse("-- vunit checks (fifo) {\n-- }\n");
     assert!(design_file.verification_units.is_empty());
 }
 
-/// The interface declarations of VHDL-2019 don't fail the file: mode view indications, unspecified
-/// types, and a `;` after the last one.
+/// The parser accepts the interface declarations of VHDL-2019.
+///
+/// These are mode view indications, unspecified types, and a `;` after the last declaration.
 #[test]
 fn ports_of_vhdl_2019() {
     let entity = parse_single_entity(
@@ -1128,7 +1135,7 @@ end;
             ("d", Some("view"), "rec", "rec"),
             ("f", None, "type is <>", "type"),
             ("g", Some("in"), "type is (<>)", "type"),
-            // `view` is a type of VHDL-2008
+            // In VHDL-2008, `view` can be the name of a type.
             ("h", None, "view (3 downto 0)", "view"),
             ("i", None, "view", "view"),
             ("j", Some("out"), "std_logic", "std_logic"),
@@ -1136,7 +1143,7 @@ end;
     );
 }
 
-/// In VHDL-2019, `end` closes a component declaration also without `component`.
+/// In VHDL-2019, `end` closes a component declaration even without `component`.
 #[test]
 fn component_declarations_that_end_without_component() {
     let design_file = parse(

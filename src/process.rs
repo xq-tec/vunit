@@ -2,24 +2,33 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Spawning and supervising simulator processes.
+//! Spawning and supervising the processes of the simulator and the analyzer.
 //!
-//! Every process runs in its own process tree, which cancelling terminates as a whole:
+//! Every process runs in a process tree of its own, so that canceling also ends its children:
 //!
-//! - On Unix, the process gets its own process group. Cancelling sends `SIGTERM` to the group,
-//!   and `SIGKILL` after [`KILL_GRACE_PERIOD`]. On Linux, the process also gets `SIGKILL` when
-//!   the thread that spawned it ends, so that it doesn't outlive a crashed or killed parent.
-//!   Only the spawned process gets it, not its children; risim-runner doesn't spawn any.
-//! - On Windows, the process is assigned to a job object that kills its processes when it is
-//!   closed. Cancelling terminates the job. A grandchild spawned before the assignment escapes,
-//!   which is acceptable because risim-runner doesn't spawn children.
+//! - On Unix, the process gets its own process group.
+//!   Canceling sends `SIGTERM` to the group, and `SIGKILL` after [`KILL_GRACE_PERIOD`].
+//! - On Windows, the process is assigned to a job object, and canceling terminates the job.
 //!
-//! A simulator may end its simulation without exiting, held for a waveform viewer: it reports
-//! the end to whoever holds it (riSim's hub), and [`run_to_file_held`] then hands the running
-//! [`Process`] over to the caller instead of waiting for its exit ([`HeldOutcome::Held`]).
-//! A cancel no longer reaches a process that was handed over; its new owner ends it.
+//! A process also shouldn't outlive a parent that crashes or is killed.
+//! On Linux, the process gets `SIGKILL` when the thread that spawned it ends.
+//! On Windows, the job object kills its processes when it is closed, which also happens when the
+//! parent ends.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! Children of the process can escape in two cases: on Linux, only the process itself gets the
+//! `SIGKILL` when its parent ends, and on Windows, a child that is spawned before the assignment
+//! isn't part of the job.
+//! This is acceptable because risim-runner doesn't spawn children.
+//!
+//! # Held processes
+//!
+//! A simulator can *hold at its end*: the simulation has ended, but the process keeps running, so
+//! that a waveform viewer can still use it.
+//! The simulator reports the end to riSim's hub, which passes it on to [`run_to_file_held`] through
+//! a channel.
+//! The function then hands the running [`Process`] over to its caller ([`HeldOutcome::Held`])
+//! instead of waiting for the exit.
+//! A cancel no longer reaches this process, so its new owner must end it.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -45,7 +54,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-/// How long a cancelled process may take to exit after `SIGTERM` before it is killed.
+/// The time that a canceled process has to exit after `SIGTERM` before it is killed.
 pub const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// How a supervised process ended.
@@ -53,17 +62,18 @@ pub const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 pub enum Outcome {
     /// The process exited by itself.
     Exited(ExitStatus),
-    /// The process was cancelled and terminated.
+    /// The process was canceled and terminated.
     Cancelled,
 }
 
-/// How a process that may be held ended, or that it was held.
+/// How the supervision of a process that may hold at its end finished.
 #[derive(Debug)]
 pub enum HeldOutcome {
-    /// The process exited, or was cancelled, before it was held.
+    /// The process exited, or was canceled, before it was held.
     Ended(Outcome),
-    /// The simulation ended with `status` while the process was held; the process lives on, and
-    /// the caller owns it.
+    /// The simulation ended, but the process holds and keeps running.
+    ///
+    /// The caller owns the process now.
     Held {
         /// The exit status that the simulation reported.
         status: i32,
@@ -110,8 +120,9 @@ fn create_output_file(path: &Utf8Path) -> io::Result<File> {
     File::create(path)
 }
 
-/// Runs `command_line` in `cwd` with stdout and stderr redirected to `output_file`, which
-/// starts with `header`.
+/// Runs `command_line` in `cwd`, and redirects stdout and stderr to `output_file`.
+///
+/// The output file starts with `header`.
 ///
 /// # Errors
 ///
@@ -127,11 +138,12 @@ pub async fn run_to_file(
     process.wait_or_cancel(cancel).await
 }
 
-/// Runs `command_line` as [`run_to_file`] does, but hands the process over once `ended` yields
-/// the exit status of a simulation that ended while it was held.
+/// Runs `command_line` like [`run_to_file`], but hands the process over if it holds at its end.
 ///
-/// The process exiting comes first, then a cancel, then `ended`; a dropped sender of `ended`
-/// leaves the process to exit or be cancelled.
+/// `ended` yields the exit status of the simulation when the process holds at its end.
+/// If its sender is dropped instead, the function waits for the exit or a cancel as usual.
+/// If several of these events have happened, an exit takes precedence over a cancel, and a cancel
+/// over a held end.
 ///
 /// # Errors
 ///
@@ -165,8 +177,9 @@ pub async fn run_to_file_held(
     }
 }
 
-/// Spawns `command_line` in `cwd` with stdout and stderr redirected to `output_file`, which
-/// starts with `header`.
+/// Spawns `command_line` in `cwd`, and redirects stdout and stderr to `output_file`.
+///
+/// The output file starts with `header`.
 fn spawn_to_file(
     command_line: &[String],
     cwd: &Utf8Path,
@@ -183,15 +196,16 @@ fn spawn_to_file(
     Process::spawn(command)
 }
 
-/// Runs `command_line` in `cwd`, copies stdout and stderr to `output_file`, and calls
-/// `on_line` for every line, without the line terminator and decoded lossily as UTF-8.
+/// Runs `command_line` in `cwd`, copies stdout and stderr to `output_file`, and calls `on_line` for
+/// every line.
 ///
-/// Lines of stdout and stderr are interleaved in the order they are read.
+/// The lines of stdout and stderr are interleaved in the order in which they are read.
+/// `on_line` gets each line without its terminator, and with invalid UTF-8 replaced.
 ///
 /// # Errors
 ///
-/// Fails if the output file can't be created or written, or the process can't be spawned or
-/// waited for.
+/// Fails if the output file can't be created or written, or the process can't be spawned or waited
+/// for.
 pub async fn run_piped(
     command_line: &[String],
     cwd: &Utf8Path,
@@ -258,8 +272,8 @@ async fn forward_lines(
 
 /// A child process in its own process tree.
 ///
-/// Dropping it kills the process, and on Windows the rest of its tree;
-/// [`terminate`](Self::terminate) ends the whole tree.
+/// Dropping it kills the process, and on Windows also the rest of its tree.
+/// [`terminate`](Self::terminate) ends the whole tree on every system.
 pub struct Process {
     child: Child,
     #[cfg(unix)]
@@ -277,12 +291,12 @@ impl Process {
             {
                 let parent = nix::unistd::getpid();
                 // SAFETY: The closure runs in the child between `fork` and `exec`, where only
-                // async-signal-safe functions may be called. It only makes the `prctl` and
-                // `getppid` system calls and doesn't allocate.
+                // async-signal-safe functions may be called.
+                // It only makes the `prctl` and `getppid` system calls and doesn't allocate.
                 unsafe {
                     command.pre_exec(move || {
-                        // The signal is tied to the spawning thread. That is a tokio worker
-                        // thread, which lives as long as the runtime.
+                        // The kernel already sends the signal when the spawning thread ends.
+                        // This is a tokio worker thread, which lives as long as the runtime.
                         prctl::set_pdeathsig(Signal::SIGKILL)?;
                         // The parent may have ended before the signal was set up.
                         if nix::unistd::getppid() != parent {
@@ -327,7 +341,7 @@ impl Process {
         }
     }
 
-    /// The OS identifier of the process, or `None` once it has been waited for.
+    /// Returns the process ID, or `None` once the process has been waited for.
     pub fn id(&self) -> Option<u32> {
         self.child.id()
     }
@@ -369,8 +383,9 @@ impl Process {
                 tracing::debug!(%error, "failed to send SIGTERM");
             }
             let exited = tokio::time::timeout(KILL_GRACE_PERIOD, self.child.wait()).await;
-            // Kill the rest of the group even if the process itself exited, so that no
-            // grandchild survives. The group is usually gone by now.
+            // Kill the rest of the group even if the process itself exited, so that no grandchild
+            // survives.
+            // Usually, the group no longer exists at this point.
             if let Err(error) = killpg(group, Signal::SIGKILL) {
                 tracing::trace!(%error, "failed to send SIGKILL");
             }
@@ -436,8 +451,8 @@ mod job {
                 reason = "the structure is far smaller than u32::MAX"
             )]
             let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-            // SAFETY: `info` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of `size` bytes
-            // that outlives the call.
+            // SAFETY: `info` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of `size` bytes that
+            // outlives the call.
             unsafe {
                 SetInformationJobObject(
                     job.handle(),
@@ -655,7 +670,7 @@ mod tests {
             .parse()
             .unwrap();
         let pid = Pid::from_raw(pid);
-        // The grandchild may linger briefly as a zombie of the killed shell; wait until it's gone.
+        // The grandchild may remain for a short time as a zombie of the killed shell.
         for _ in 0..100 {
             if kill(pid, None).is_err() {
                 return;

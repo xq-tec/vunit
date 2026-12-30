@@ -14,8 +14,6 @@
 //! The builtin libraries take `relaxed` only ([`Options::for_builtins`]), and a library without
 //! SystemVerilog or Verilog files takes `relaxed`, `max_nesting_depth`, `psl_comments`,
 //! `vhdl_defines`, and `encoding` only ([`Options::without_sv_keys`]).
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

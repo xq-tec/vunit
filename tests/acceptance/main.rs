@@ -2,16 +2,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Acceptance tests: real projects compiled and simulated with risim-runner through the
-//! workspace API, mostly ported from VUnit's `tests/acceptance` and the `run.py` scripts of its
+//! Acceptance tests, which compile and simulate real projects with risim-runner through the
+//! workspace API.
+//!
+//! Most of them are ported from VUnit's `tests/acceptance` and from the `run.py` scripts of its
 //! VHDL libraries.
 //!
-//! The trials use the risim-runner named by `RISIM_RUNNER` and the analyzer named by
-//! `RISIM_ANALYZER`, and are ignored without either.
-//! The runners have a free plan and a slot directory of their own ([`harness::isolate_slots`]).
-//! With `ACCEPTANCE_KEEP` set, the temporary workspaces aren't deleted, for debugging.
+//! The environment variables `RISIM_RUNNER` and `RISIM_ANALYZER` name the risim-runner executable
+//! and the analyzer.
+//! If one of them isn't set, the tests are ignored.
+//! If `ACCEPTANCE_KEEP` is set, the temporary workspaces aren't deleted, which helps with
+//! debugging.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! The runners have a free plan and a slot directory of their own; see [`harness::isolate_slots`].
 
 mod artificial;
 mod component_binding;
@@ -67,7 +70,7 @@ fn main() -> ExitCode {
     libtest_mimic::run(&args, trials.into_iter().collect()).exit_code()
 }
 
-/// The trial `name`, ignored unless risim-runner and the analyzer are available.
+/// Creates the trial `name`, which is ignored unless risim-runner and the analyzer are available.
 fn trials<F: Future<Output = ()> + 'static>(name: &str, test: fn() -> F) -> Trial {
     let missing = [harness::RISIM_RUNNER, harness::RISIM_ANALYZER]
         .iter()

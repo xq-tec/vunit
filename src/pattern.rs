@@ -2,16 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Testcase patterns, as VUnit matches them with Python's `fnmatch`.
+//! Testcase patterns, with the syntax of Python's `fnmatch`, which VUnit uses.
 //!
-//! Syntax: `*` matches any text including dots, `?` matches one character, `[seq]` matches a
-//! character in `seq`, and `[!seq]` matches a character not in `seq`. Ranges like `a-z` are
-//! allowed in sequences. A `[` without a closing `]` is a literal.
+//! - `*` matches any text, including dots.
+//! - `?` matches one character.
+//! - `[seq]` matches one character in `seq`, which may contain ranges such as `a-z`.
+//! - `[!seq]` matches one character that isn't in `seq`.
 //!
-//! Matching is case-insensitive on all platforms: pattern and name are compared after ASCII
-//! lowercasing, as Python's `fnmatch` does on Windows.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
+//! A `[` without a closing `]` stands for itself.
+//! Matching ignores the case of ASCII letters on all platforms.
 
 use std::collections::BTreeMap;
 
@@ -82,10 +81,10 @@ impl Pattern {
         Self { tokens }
     }
 
-    /// Whether `name` matches the whole pattern.
+    /// Returns whether the pattern matches the whole of `name`.
     pub fn matches(&self, name: &str) -> bool {
         let name: Vec<char> = name.to_ascii_lowercase().chars().collect();
-        // Classic wildcard matching: on a mismatch, let the last `*` consume one more character.
+        // On a mismatch, the last `*` consumes one more character, and matching resumes after it.
         let mut token_index = 0;
         let mut name_index = 0;
         let mut backtrack: Option<(usize, usize)> = None;
@@ -115,8 +114,9 @@ impl Pattern {
     }
 }
 
-/// Parses a set starting after its `[`, as `fnmatch.translate` does. Returns `None` if the set
-/// isn't closed, and the token and the index after the `]` otherwise.
+/// Parses the set that starts after the `[` before `start`, as `fnmatch.translate` does.
+///
+/// Returns the token and the index after the closing `]`, or `None` if the set isn't closed.
 fn parse_set(chars: &[char], start: usize) -> Option<(Token, usize)> {
     let mut end = start;
     if chars.get(end) == Some(&'!') {
@@ -164,16 +164,21 @@ pub struct Resolution {
     pub entries: Vec<(String, bool)>,
     /// The patterns that matched no testcase, in request order.
     pub unmatched: Vec<String>,
-    /// The GUI-mode patterns that matched several testcases, with the number of matches, in
-    /// request order. GUI mode needs exactly one testcase, so their matches run without it.
+    /// The GUI mode patterns that matched several testcases, and the number of matches, in request
+    /// order.
+    ///
+    /// Their testcases run without GUI mode; see [`resolve`].
     pub ambiguous_gui: Vec<(String, usize)>,
 }
 
-/// Matches `(pattern, gui)` requests against testcase names.
+/// Matches the requests, which are pairs of a pattern and whether to use GUI mode, against `names`.
 ///
-/// A testcase matched by several requests runs once, in GUI mode if any of them asks for it.
-/// A GUI-mode request that matches several testcases runs them without GUI mode: every paused
-/// simulation holds a simulation permit, so a wildcard would block all other simulations.
+/// A testcase that several requests match runs once, in GUI mode if any of them asks for it.
+///
+/// A request for GUI mode must match exactly one testcase.
+/// If it matches several, they run without GUI mode.
+/// The reason is that every paused simulation holds a permit of the simulation limit, so a wildcard
+/// could block all other simulations.
 pub fn resolve(
     requests: impl IntoIterator<Item = (impl AsRef<str>, bool)>,
     names: &[&str],

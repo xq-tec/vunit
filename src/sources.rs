@@ -15,8 +15,6 @@
 //!   they exclude. Its [`SvScanCache`] scans SystemVerilog and Verilog files with the
 //!   `verilog_parser`, with their libraries' options.
 //! - [`build_project`] combines both into a [`Project`].
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::fmt;

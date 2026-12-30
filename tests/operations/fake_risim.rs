@@ -2,51 +2,64 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! A fake risim-runner and analyzer, which the tests use for both. The test binary runs this
-//! instead of the tests when `RISIM_FAKE` is set.
+//! A fake risim-runner and analyzer, which stands in for both executables.
 //!
-//! - `--version` prints a risim-runner version line, the archive format and the format of the run
-//!   options.
+//! The test binary runs this code instead of the tests when `RISIM_FAKE` is set.
+//! It understands these arguments:
+//!
+//! - `--version` prints a version line of risim-runner, the archive format, and the format of the
+//!   run options.
 //! - `--sleep <ms>` sleeps.
-//! - `analyze … <file>…` "analyses" the files one after the other: it appends
-//!   `start <work> <file name>` and `end <work> <file name>` to `fake-risim.log` in the working
-//!   directory, and follows the directives in the file's comments, in order:
-//!   - `-- fake: error <message>`, `warning`, `note`: print a JSON report for that line (as
-//!     `--message-format=json` does); an error makes the exit code 1;
-//!   - `-- fake: obsolete <file>`: print the warning `obsolete-design-unit` at the start of
-//!     `file`;
-//!   - `-- fake: include-error <header> <message>`: print an error at line 1 of `header`, with a
-//!     note `included from here` at the directive's line, as for an error in an include file;
-//!   - `-- fake: output <text>`: print `text` to stderr;
-//!   - `-- fake: exit <code>`: set the exit code;
-//!   - `-- fake: sleep <ms>`: sleep;
-//!   - `-- fake: hang`: append `hang` to the log, then sleep for an hour;
-//!   - `-- fake: spawn-sleeper <file>`: start a sleeping grandchild and write its PID to `file`.
+//! - `analyze … <file>…` pretends to analyze the files.
+//! - `run <options>` pretends to simulate a testcase.
 //!
-//!   The directives may follow `//` too, as in a SystemVerilog file.
-//!   Each call also appends `<work> <file name>…` to `fake-calls.log` and its arguments, as a JSON
-//!   array, to `fake-args.log`, and at its end writes the archive `<workdir>/<work>.hlib`.
-//! - `run <options>` "simulates" the testcase that the key `name` of the JSON object `options`
-//!   names: it appends `simstart <testcase>` and `simend <testcase>` to the log, writes the
-//!   options to `options.json` in the output path from `runner_cfg` (of the key `generics`), and
-//!   follows the directives for the testcase in `fake-sim.txt` in the working directory (lines
-//!   `<testcase>\t<directive>`), in order:
-//!   - `fail`: the test starts but the suite doesn't complete, exit code 1;
-//!   - `no-results`: don't write `vunit_results`;
-//!   - `exit <code>`: set the exit code;
-//!   - `print <text>`: print `text` to stdout;
-//!   - `sleep <ms>`, `hang`: as for `analyze`;
-//!   - `hold`: after writing the results, append `held <testcase> <exit code>` to the log
-//!     instead of `simend <testcase>`, and sleep for an hour, as a simulator held at the end;
-//!   - `no-wave`: don't write the wave file;
-//!   - `summary <json>`: write `json` into the file of the key `summary-path`, as the run
-//!     summary.
+//! # `analyze`
 //!
-//!   With the key `wave-path`, it writes `fake wave` into that file.
-//!   Without `fail` or `no-results`, the enabled test passes: `vunit_results` records its start
-//!   and the end of the suite.
+//! For each file, `analyze` appends `start <work> <file name>` and `end <work> <file name>` to
+//! `fake-risim.log` in the working directory.
+//! In between, it follows the directives in the comments of the file, in order:
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! - `-- fake: error <message>`, and the same with `warning` or `note`: print a JSON report for
+//!   this line, like `--message-format=json` does.
+//!   An error makes the exit code 1.
+//! - `-- fake: obsolete <file>`: print the warning `obsolete-design-unit` at the start of `file`.
+//! - `-- fake: include-error <header> <message>`: print an error as for an include file.
+//!   It is at line 1 of `header` and has a note `included from here` at the line of the directive.
+//! - `-- fake: output <text>`: print `text` to stderr.
+//! - `-- fake: exit <code>`: set the exit code.
+//! - `-- fake: sleep <ms>`: sleep.
+//! - `-- fake: hang`: append `hang` to the log, and then sleep for an hour.
+//! - `-- fake: spawn-sleeper <file>`: start a sleeping grandchild, and write its PID to `file`.
+//!
+//! In a SystemVerilog file, a directive is written as `// -- fake: …`.
+//!
+//! Each call also appends `<work> <file name>…` to `fake-calls.log`, and its arguments as a JSON
+//! array to `fake-args.log`.
+//! At its end, it writes the archive `<workdir>/<work>.hlib`.
+//!
+//! # `run`
+//!
+//! `options` is a JSON object, and its key `name` is the testcase.
+//! `run` appends `simstart <testcase>` and `simend <testcase>` to `fake-risim.log`.
+//! It writes the options to `options.json` in the output path, which it takes from the generic
+//! `runner_cfg`.
+//! If the options have the key `wave-path`, it writes `fake wave` into that file.
+//!
+//! By default, the enabled test passes: `vunit_results` then records its start and the end of the
+//! test suite.
+//! The file `fake-sim.txt` in the working directory can change this with directives, one per line
+//! in the form `<testcase>\t<directive>`:
+//!
+//! - `fail`: the test starts, but the test suite doesn't complete, and the exit code is 1.
+//! - `no-results`: don't write `vunit_results`.
+//! - `exit <code>`: set the exit code.
+//! - `print <text>`: print `text` to stdout.
+//! - `sleep <ms>`, `hang`: as for `analyze`.
+//! - `hold`: act like a runner that holds at its end.
+//!   After writing the results, append `held <testcase> <exit code>` to the log instead of
+//!   `simend <testcase>`, and sleep for an hour.
+//! - `no-wave`: don't write the wave file.
+//! - `summary <json>`: write `json` as the run summary into the file of the key `summary-path`.
 
 #![expect(
     clippy::print_stdout,
@@ -68,17 +81,17 @@ use serde_json::Value;
 /// The environment variable that turns the test binary into the fake simulator.
 pub const ENV: &str = "RISIM_FAKE";
 
-/// The log file in the working directory.
+/// The log of the analyzed files and the simulations, in the working directory.
 pub const LOG: &str = "fake-risim.log";
 
-/// The log of the `analyze` calls in the working directory.
+/// The log of the `analyze` calls, in the working directory.
 pub const CALLS: &str = "fake-calls.log";
 
-/// The log of the arguments of the `analyze` calls in the working directory, one JSON array per
-/// call.
+/// The log of the arguments of the `analyze` calls, in the working directory, with one JSON array
+/// per call.
 pub const ARGS: &str = "fake-args.log";
 
-/// The simulation directives in the working directory.
+/// The file with the simulation directives, in the working directory.
 pub const SIM_DIRECTIVES: &str = "fake-sim.txt";
 
 pub fn main() -> ExitCode {
@@ -116,7 +129,7 @@ fn append(path: &str, line: &str) {
         .append(true)
         .open(path)
         .expect("open the log");
-    // One write per line, so lines of concurrent processes don't interleave.
+    // Each line is written with one call, so that the lines of concurrent processes don't mix.
     file.write_all(format!("{line}\n").as_bytes())
         .expect("write the log");
 }
@@ -126,7 +139,7 @@ fn analyse(args: &[String]) -> ExitCode {
         .iter()
         .find_map(|arg| arg.strip_prefix("--work="))
         .unwrap_or("?");
-    // The files are the arguments that aren't options or the directories of `-L`.
+    // The files are all arguments except the options and the directories that follow `-L`.
     let mut files = Vec::new();
     let mut arguments = args.iter();
     while let Some(arg) = arguments.next() {
@@ -146,7 +159,7 @@ fn analyse(args: &[String]) -> ExitCode {
     for file in files {
         analyse_file(work, file, &mut code);
     }
-    // Analysis always saves the work library.
+    // A real analysis always saves the work library.
     if let Some(workdir) = args.iter().find_map(|arg| arg.strip_prefix("--workdir=")) {
         let archive = format!("{workdir}/{}.hlib", work.to_ascii_lowercase());
         fs::write(&archive, "").expect("write the archive");
@@ -159,7 +172,7 @@ fn file_name(file: &str) -> &str {
     file.rsplit(['/', '\\']).next().unwrap_or(file)
 }
 
-/// "Analyses" `file` into `work`, and sets `code` to the exit code it asks for.
+/// Pretends to analyze `file` into `work`, and changes `code` if a directive sets the exit code.
 fn analyse_file(work: &str, file: &str, code: &mut u8) {
     let name = file_name(file);
     log(&format!("start {work} {name}"));
@@ -250,15 +263,17 @@ fn analyse_file(work: &str, file: &str, code: &mut u8) {
     log(&format!("end {work} {name}"));
 }
 
-/// Runs a directive that `analyse` and `simulate` handle alike: `exit`, `sleep` or `hang`.
+/// Runs a directive that `analyse_file` and `simulate` have in common: `exit`, `sleep`, or `hang`.
+///
 /// Returns `false` for any other directive.
 fn shared_directive(command: &str, argument: &str, code: &mut u8) -> bool {
     match command {
         "exit" => *code = argument.parse().unwrap_or(1),
         "sleep" => thread::sleep(Duration::from_millis(argument.parse().unwrap_or(0))),
         "hang" => {
-            // After the source or directive file has been read, so a later rewrite can't
-            // release a compile or simulation that is already hanging.
+            // By now, the file with the directive has been read.
+            // A test can therefore wait for this line and then rewrite the file, without releasing
+            // the process that hangs.
             log("hang");
             thread::sleep(Duration::from_secs(3600));
         },
@@ -295,7 +310,7 @@ fn decode_dict(encoded: &str) -> Vec<(String, String)> {
     entries
 }
 
-/// Simulates the testcase of the run options `options`, a JSON object.
+/// Pretends to simulate the testcase of the run options `options`, which are a JSON object.
 fn simulate(options: &str) -> ExitCode {
     let Ok(options) = serde_json::from_str::<Value>(options) else {
         eprintln!("fake risim-runner: the run options aren't JSON: {options}");
@@ -348,7 +363,7 @@ fn simulate(options: &str) -> ExitCode {
         }
     }
     if results {
-        // The enabled test is still encoded with `encode_test_case`.
+        // The enabled test is still encoded with `encode_test_case`, which doubles commas.
         let enabled = value("enabled_test_cases").replace(",,", ",");
         let mut contents = String::new();
         if !enabled.is_empty() {

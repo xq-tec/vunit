@@ -4,30 +4,36 @@
 
 //! Watching the configuration file and the source directories of a workspace.
 //!
-//! Directories are watched instead of files, because editors save by renaming:
+//! [`watch_targets`] selects directories instead of files, because many editors save a file by
+//! renaming a new one over it.
+//! It selects these directories:
 //!
-//! - the directory of the configuration file, non-recursively;
-//! - for every source pattern, its base directory (the longest prefix without glob characters),
-//!   recursively if the pattern reaches into subdirectories. A missing base directory is
-//!   replaced by its closest existing ancestor, watched non-recursively; once the directory is
-//!   created, the project is reloaded and the watched directories are updated;
-//! - every include directory of the project's and the libraries' options, recursively, since an
-//!   `` `include `` may name a subdirectory, with a missing one replaced like a base directory;
-//! - the ancestors of these directories up to the workspace root, non-recursively. A watch ends
-//!   when its directory is deleted, so a directory that is deleted and recreated (for example
-//!   by a branch switch) is only reported by a parent that stays in place. Without it, a
-//!   directory recreated while the project is reloaded would never be watched again.
+//! - The directory of the configuration file, non-recursively.
+//! - The *base directory* of every source pattern, which is the longest prefix of the pattern
+//!   without glob characters.
+//!   It is watched recursively if the pattern reaches into subdirectories.
+//! - Every include directory of the project and its libraries, recursively, because the name of an
+//!   include file may contain a subdirectory.
+//! - The ancestors of these directories up to the workspace root, non-recursively.
+//!   A watch ends when its directory is deleted, for example by a branch switch.
+//!   If the directory is created again while the project is reloaded, only the watch of its parent
+//!   notices that.
+//! - `risim-out/` and its parent, non-recursively, so that [`may_remove_output`] notices when the
+//!   output directory, its lock file, or its builtins are deleted.
+//!
+//! If a base or include directory doesn't exist, its closest existing ancestor is watched
+//! non-recursively instead.
+//! Once the directory is created, the project is reloaded, which also updates the watched
+//! directories.
 //!
 //! Directories inside a recursively watched one aren't watched separately.
-//! `.git/` is never watched, and `risim-out/` never recursively: a recursively watched directory
-//! that contains `risim-out/` is replaced by a non-recursive watch of itself and recursive
-//! watches of its other subdirectories.
-//! `risim-out/` and its parent are watched non-recursively, so that [`may_remove_output`] sees
-//! the output directory, its lock file or its builtins go.
-//! Events are debounced by [`Debouncer`] and classified by [`classify`]; changes in
-//! `risim-out/` are never project changes.
+//! `risim-out/` is never watched recursively, and the `.git/` directory next to it isn't watched at
+//! all.
+//! If a directory that contains `risim-out/` had to be watched recursively, it gets a non-recursive
+//! watch, and its other subdirectories get recursive ones.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! [`classify`] decides whether an event changes the project; events in `risim-out/` never do.
+//! [`Debouncer`] then collects the changes.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -56,31 +62,33 @@ pub const DEBOUNCE: Duration = Duration::from_millis(200);
 /// The longest a change is delayed by events that keep arriving.
 pub const MAX_DELAY: Duration = Duration::from_secs(2);
 
-/// How long `risim-out/` must be free of events before an operation of a workspace that lost it
-/// opens it again.
+/// How long `risim-out/` must be free of removals before an operation opens it again after it was
+/// lost.
 ///
-/// A deletion like `rm -rf risim-out` may remove the lock file long before the directory; a
-/// workspace opening it again in between would put new files into a directory that is still
-/// being deleted.
-/// Only removals in `risim-out/` itself count (see [`removes_from_output`]), so a deletion that
-/// spends longer in one subdirectory can still overlap with the next operation.
+/// A deletion such as `rm -rf risim-out` may remove the lock file long before the directory.
+/// If the workspace opened the directory again in between, it would put new files into a directory
+/// that is still being deleted.
+///
+/// Only removals directly in `risim-out/` count; see [`removes_from_output`].
+/// A deletion that spends more time than this in one subdirectory can therefore still overlap with
+/// the next operation.
 pub const OUTPUT_QUIET: Duration = Duration::from_secs(1);
 
 /// What a file system event changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Change {
-    /// A source file or directory was created, deleted or modified.
+    /// A source file or directory was created, deleted, or modified.
     Sources,
-    /// The configuration file was created, deleted or modified.
+    /// The configuration file was created, deleted, or modified.
     Config,
 }
 
-/// The directories to watch, with whether to watch them recursively.
+/// The directories to watch, each with whether to watch it recursively.
 pub type WatchTargets = BTreeMap<Utf8PathBuf, bool>;
 
-/// The directories to watch for a project.
+/// Returns the directories to watch for a project.
 ///
-/// `root` is the workspace root and `excluded` the output directory (`risim-out/`).
+/// `root` is the workspace root, and `excluded` is the output directory (`risim-out/`).
 pub fn watch_targets(
     root: &Utf8Path,
     excluded: &Utf8Path,
@@ -122,8 +130,8 @@ pub fn watch_targets(
             }
         }
     }
-    // A second watch inside a recursive one would only duplicate its events, and notify's
-    // inotify backend would stop watching new subdirectories below it.
+    // A second watch inside a recursive one would only duplicate its events.
+    // It would also make the inotify backend of notify stop watching new subdirectories below it.
     let recursive: Vec<Utf8PathBuf> = targets
         .iter()
         .filter(|&(_, &recursive)| recursive)
@@ -134,8 +142,9 @@ pub fn watch_targets(
             .iter()
             .any(|ancestor| ancestor != dir && dir.starts_with(ancestor))
     });
-    // No recursive watch contains `excluded` (see `add`). Some platforms report the removal of
-    // a watched directory only to a watch of its parent.
+    // `add` never watches a directory recursively if it contains `excluded`, so `excluded` needs a
+    // watch of its own.
+    // Some platforms report the removal of a watched directory only to a watch of its parent.
     for dir in [Some(excluded), excluded.parent()].into_iter().flatten() {
         if dir.is_dir() {
             targets.entry(dir.to_owned()).or_insert(false);
@@ -144,7 +153,10 @@ pub fn watch_targets(
     targets
 }
 
-/// Adds `dir`, or its closest existing ancestor non-recursively, and the ancestors up to `root`.
+/// Adds `dir` and its ancestors up to `root`.
+///
+/// If `dir` doesn't exist, its closest existing ancestor takes its place, with a non-recursive
+/// watch.
 fn add_existing(
     targets: &mut WatchTargets,
     dir: &Utf8Path,
@@ -164,7 +176,7 @@ fn add_existing(
     }
 }
 
-/// Adds `dir`, keeping recursive watches out of `excluded` and `.git` directories.
+/// Adds `dir`, but keeps recursive watches out of `excluded` and `.git` directories.
 fn add(targets: &mut WatchTargets, dir: &Utf8Path, recursive: bool, excluded: &Utf8Path) {
     if dir.starts_with(excluded) || dir.file_name() == Some(".git") {
         return;
@@ -189,13 +201,19 @@ fn add(targets: &mut WatchTargets, dir: &Utf8Path, recursive: bool, excluded: &U
     }
 }
 
-/// Classifies a file system event; `None` if it doesn't concern the project.
+/// Returns what a file system event changed, or `None` if it doesn't concern the project.
 ///
-/// Accesses are ignored, and so are paths in `excluded` or in a `.git` directory below the
-/// workspace root (the parent of `excluded`), and existing files that aren't HDL files (for
-/// example editor swap files); include files and skipped files are HDL files, so a changed
-/// include file is a source change. The paths of a deleted file or directory
-/// can't be checked, so they count as source changes.
+/// These events don't concern the project:
+///
+/// - accesses
+/// - changes in `excluded`, or in a `.git` directory below the workspace root, which is the parent
+///   of `excluded`
+/// - changes of existing files that aren't HDL files, such as the swap files of editors
+///
+/// A change of the configuration file is a [`Change::Config`], and every other change is a
+/// [`Change::Sources`].
+/// Include files and skipped files, such as encrypted ones, count as sources.
+/// Every deleted path counts, too, because it can't be checked anymore whether it was a file.
 pub fn classify(
     event: &notify::Event,
     config_file: Option<&Utf8Path>,
@@ -233,11 +251,11 @@ pub fn classify(
 /// The entries of `risim-out/` whose loss [`may_remove_output`] reports.
 const OUTPUT_ENTRIES: [&str; 2] = [".lock", "builtins"];
 
-/// Whether `event` may have deleted, renamed or replaced `output` (`risim-out/`), its lock file
+/// Whether `event` may have deleted, renamed, or replaced `output` (`risim-out/`), its lock file,
 /// or its builtins.
 ///
-/// A hint only: the caller checks what is actually there.
-/// Kinds that a backend doesn't specify count, and so do lost events.
+/// This is only a hint, and the caller has to check what is still there.
+/// Lost events and events of an unspecified kind count, too.
 pub fn may_remove_output(event: &notify::Event, output: &Utf8Path) -> bool {
     if event.need_rescan() {
         return true;
@@ -265,8 +283,9 @@ pub fn may_remove_output(event: &notify::Event, output: &Utf8Path) -> bool {
 
 /// Whether `event` removes `output` (`risim-out/`) or one of its entries.
 ///
-/// Removals show that a deletion still runs.
-/// The workspace's own saves create and rename files there, and don't count.
+/// Such an event shows that a deletion is still running.
+/// Creations and renames don't count, because the workspace itself causes them when it saves a
+/// file.
 pub fn removes_from_output(event: &notify::Event, output: &Utf8Path) -> bool {
     matches!(event.kind, EventKind::Remove(_))
         && event.paths.iter().any(|path| {
@@ -275,8 +294,7 @@ pub fn removes_from_output(event: &notify::Event, output: &Utf8Path) -> bool {
         })
 }
 
-/// Collects changes until no event has arrived for [`DEBOUNCE`], or for at most
-/// [`MAX_DELAY`].
+/// Collects changes until no event has arrived for [`DEBOUNCE`], but for at most [`MAX_DELAY`].
 #[derive(Debug, Clone, Default)]
 pub struct Debouncer {
     first: Option<Instant>,
@@ -292,15 +310,17 @@ impl Debouncer {
         self.change = self.change.max(Some(change));
     }
 
-    /// When the collected changes are due, if there are any.
+    /// When the collected changes are due, or `None` if there are none.
     pub fn deadline(&self) -> Option<Instant> {
         let first = self.first?;
         let last = self.last?;
         Some((last + DEBOUNCE).min(first + MAX_DELAY))
     }
 
-    /// Returns the collected changes and starts over: [`Change::Config`] if the configuration
-    /// file changed, otherwise [`Change::Sources`] if anything changed.
+    /// Returns the collected changes and starts over.
+    ///
+    /// The result is [`Change::Config`] if the configuration file changed, and otherwise
+    /// [`Change::Sources`] if anything changed.
     pub const fn take(&mut self) -> Option<Change> {
         self.first = None;
         self.last = None;
@@ -344,8 +364,8 @@ impl DirectoryWatcher {
     /// Forgets all watched directories, so that the next [`update`](Self::update) watches them
     /// again.
     ///
-    /// For lost events (an event queue overflow), which may include the removal of a watched
-    /// directory.
+    /// This is necessary when events were lost because the event queue overflowed.
+    /// The removal of a watched directory may have been among them.
     pub fn forget_all(&mut self) {
         for dir in std::mem::take(&mut self.watched).into_keys() {
             if let Err(error) = self.watcher.unwatch(dir.as_std_path()) {
@@ -354,11 +374,12 @@ impl DirectoryWatcher {
         }
     }
 
-    /// Forgets the watched directories that `event` removes or renames, together with those
-    /// below them, so that the next [`update`](Self::update) watches them again if they exist.
+    /// Forgets the directories that `event` removes or renames, and those below them.
     ///
-    /// A watch ends when its directory is deleted, and follows it when it is renamed. Without
-    /// this, a directory deleted and recreated before the next update would stay unwatched.
+    /// The next [`update`](Self::update) watches them again if they exist.
+    /// A watch ends when its directory is deleted, and follows the directory when it is renamed.
+    /// Without this call, a directory that is deleted and created again before the next update
+    /// would stay unwatched.
     pub fn forget_removed(&mut self, event: &notify::Event) {
         if !matches!(
             event.kind,
@@ -373,8 +394,9 @@ impl DirectoryWatcher {
         }
     }
 
-    /// Forgets the watch of `path` and those below it, so that the next
-    /// [`update`](Self::update) watches them again if they exist.
+    /// Forgets the watches of `path` and of the directories below it.
+    ///
+    /// The next [`update`](Self::update) watches them again if they exist.
     pub fn forget(&mut self, path: &Utf8Path) {
         let removed: Vec<Utf8PathBuf> = self
             .watched
@@ -392,9 +414,9 @@ impl DirectoryWatcher {
 
     /// Watches exactly `targets`.
     ///
-    /// The files that were created in a newly watched directory before its watch started are
-    /// never reported, so the caller has to scan the directories again if
-    /// [`WatchUpdate::added`] is set.
+    /// If [`WatchUpdate::added`] is set, the caller has to scan the directories again.
+    /// A file that was created in a newly watched directory before its watch started is never
+    /// reported.
     pub fn update(&mut self, targets: &WatchTargets) -> WatchUpdate {
         let removed: Vec<Utf8PathBuf> = self
             .watched
@@ -566,7 +588,7 @@ mod tests {
         mkdir(&temp, ".git/objects");
         mkdir(&temp, "src/deep");
         mkdir(&temp, "tb");
-        // `risim-out/` itself is watched non-recursively, for its removal.
+        // `risim-out/` itself is watched non-recursively, so that its removal is noticed.
         assert_eq!(
             targets(&temp, &["**/*.vhd"]),
             owned(&[
@@ -672,7 +694,7 @@ mod tests {
         assert!(removes_from(remove, &[&state]));
         assert!(!removes_from(remove, &[&builtins.join("0123")]));
         assert!(!removes_from(remove, &[&source]));
-        // The workspace's own saves.
+        // The workspace itself causes such events when it saves files.
         assert!(!removes_from(EventKind::Create(CreateKind::File), &[&lock]));
         assert!(!removes_from(
             rename,
@@ -702,8 +724,9 @@ mod tests {
         assert_eq!(debouncer.take(), None);
     }
 
-    /// Receives events until one of a kind matching `kind` reports `path`, passing them to
-    /// `forget_removed` like the workspace does; `false` if none arrives within a second.
+    /// Returns whether an event of a kind that `kind` accepts reports `path` within a second.
+    ///
+    /// It passes all events to `forget_removed`, as the workspace does.
     async fn reported(
         watcher: &mut DirectoryWatcher,
         events: &mut mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
@@ -758,8 +781,8 @@ mod tests {
                 reported(&mut watcher, &mut events, removed, &tb).await,
                 "the deletion"
             );
-            // A reload computes its targets while `tb` is missing, and `tb` is recreated
-            // before the reload updates the watches.
+            // A reload computes its targets while `tb` is missing.
+            // `tb` is created again before the reload updates the watches.
             let reload_targets = current_targets();
             mkdir(&temp, "tb");
             assert!(watcher.update(&reload_targets).errors.is_empty());

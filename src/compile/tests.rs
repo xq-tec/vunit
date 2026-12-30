@@ -2,10 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Tests of compile planning and state updates. Running compile processes is tested in
-//! `tests/operations/` with a fake simulator.
+//! Tests of compile planning and of the updates of the compile state.
 //!
-//! AI NOTICE: Generated, minimally reviewed.
+//! The tests in `tests/operations/` cover the compile processes themselves, with a fake simulator.
 
 use serde_json::json;
 
@@ -102,7 +101,8 @@ fn names(plan: &CompilePlan) -> Vec<String> {
         .collect()
 }
 
-/// Records every file of `plan` as compiled.
+/// Returns the state after every file of `plan` was compiled, and creates the archives of its
+/// libraries.
 fn compiled_state(plan: &CompilePlan) -> CompileState {
     let mut state = CompileState::default();
     for file in plan.files() {
@@ -187,7 +187,7 @@ fn compile_keys_change_with_dependencies() {
     let state = compiled_state(&plan);
     assert_eq!(fixture.plan(&targets, &state).compile_count(), 0);
 
-    // Change the package: it and its users need compiling, unrelated files don't.
+    // A changed package is compiled again together with its users, but unrelated files aren't.
     let mut changed = Fixture {
         project: Project::new(),
         ..fixture
@@ -233,8 +233,8 @@ fn compile_keys_depend_on_options_and_simulator() {
     let state = compiled_state(&plan);
     assert_eq!(fixture.plan(&targets, &state).compile_count(), 0);
 
-    // The options of a library change its files' keys and those of their dependents, and only
-    // the commands of its batches have their arguments.
+    // The options of a library change the keys of its files and of their dependents.
+    // Only the calls that compile files of this library get the options as arguments.
     let lib = fixture.project.find_library("lib").unwrap();
     fixture.project.set_library_options(
         lib,
@@ -266,7 +266,8 @@ fn compile_keys_depend_on_options_and_simulator() {
     fixture.project.set_library_options(lib, Options::default());
     assert_eq!(fixture.plan(&targets, &state).compile_count(), 0);
 
-    // The keys of SystemVerilog files don't reach the arguments of VHDL files; `encoding` does.
+    // Options that apply only to SystemVerilog don't change the arguments of VHDL files, but
+    // `encoding` does.
     let sv_options = Options {
         include_dirs: Some(vec![IncludeDir::new("/inc")]),
         defines: BTreeMap::from([("WIDTH".to_owned(), Define::text("8"))]),
@@ -298,8 +299,10 @@ fn compile_keys_depend_on_options_and_simulator() {
     assert_eq!(fixture.plan(&targets, &state).compile_count(), 3);
 }
 
-/// Every SystemVerilog and Verilog file is compiled, also one that no testbench needs, with the
-/// arguments of its library, which its VHDL files share.
+/// Checks that all SystemVerilog and Verilog files are compiled, even if no testbench needs them.
+///
+/// All files of a library, including its VHDL files, are compiled with the arguments of the
+/// library.
 #[test]
 fn sv_files_compile_with_their_library_arguments() {
     let mut fixture = Fixture::new();
@@ -380,7 +383,7 @@ fn sv_files_compile_with_their_library_arguments() {
             _ => assert_eq!(sv_libraries, Vec::<&str>::new()),
         }
     }
-    // A batch of VHDL and SystemVerilog files of one library is one call.
+    // VHDL and SystemVerilog files of the same library can be compiled in one call.
     let command = plan.compile_command(&[3, 4]);
     assert_eq!(
         command[command.len() - 2..],
@@ -388,9 +391,11 @@ fn sv_files_compile_with_their_library_arguments() {
     );
 }
 
-/// A library that `sv-libraries` names is left out of the `--sv-library` arguments while it has
-/// no files in the plan, since it may have no archive: a VHDL library whose files no testbench
-/// needs, and an empty one.
+/// Checks that libraries without files in the plan are left out of the `--sv-library` arguments,
+/// even if `sv-libraries` names them.
+///
+/// Such a library may have no archive.
+/// The test has a VHDL library whose files no testbench needs, and an empty library.
 #[test]
 fn sv_libraries_without_files_to_compile_are_left_out() {
     let mut fixture = Fixture::new();
@@ -429,7 +434,7 @@ fn sv_libraries_without_files_to_compile_are_left_out() {
             .map(str::to_owned)
             .collect()
     };
-    // The language server searches all of them.
+    // The language server uses these arguments, and searches all the libraries.
     assert_eq!(
         sv_libraries(&fixture.project.analyze_args(rtl)),
         ["vhdl_lib", "empty_lib", "vunit_lib"]
@@ -448,12 +453,14 @@ fn sv_libraries_without_files_to_compile_are_left_out() {
         sv_libraries(&with_pkg.compile_command(&[2])),
         ["vhdl_lib", "vunit_lib"]
     );
-    // `rtl` waits for `vhdl_lib`, whose archive it loads.
+    // `rtl` waits for `vhdl_lib`, because it loads the archive of this library.
     assert_eq!(with_pkg.unit_dependencies[2], [0, 1]);
 }
 
-/// A library is scheduled after the libraries that its `--sv-library` arguments name, here
-/// `vunit_lib`, also when none of its files depends on them.
+/// Checks that a library is scheduled after the libraries in its `--sv-library` arguments, even if
+/// none of its files depends on them.
+///
+/// In this test, `vunit_lib` is such a library.
 #[test]
 fn sv_libraries_are_scheduled_first() {
     let mut fixture = Fixture::new();
@@ -479,15 +486,18 @@ fn sv_libraries_are_scheduled_first() {
         &CompileState::default(),
     );
     assert_eq!(names(&plan), ["vunit_pkg.sv", "m.sv"]);
-    // The files don't depend on each other, but `lib`'s unit waits for `vunit_lib`'s.
+    // The files don't depend on each other, but the scheduling unit of `lib` waits for that of
+    // `vunit_lib`.
     assert!(plan.files().iter().all(|file| file.dependencies.is_empty()));
     assert_eq!(plan.units(), [vec![0], vec![1]]);
     assert_eq!(plan.unit_dependencies, [vec![], vec![0]]);
 }
 
-/// A library is scheduled after the libraries that the library clauses of its VHDL files name,
-/// also when none of its files depends on theirs: here a component that a SystemVerilog module
-/// binds to, which is only an implementation dependency.
+/// Checks that a library is scheduled after the libraries in the library clauses of its VHDL files,
+/// even if none of its files depends on theirs.
+///
+/// Here, a component is bound to a SystemVerilog module of the other library.
+/// This is only an implementation dependency, which doesn't affect the compile order.
 #[test]
 fn libraries_of_library_clauses_are_scheduled_first() {
     let mut fixture = Fixture::new();
@@ -513,16 +523,18 @@ fn libraries_of_library_clauses_are_scheduled_first() {
     let targets = targets(&fixture.project, &discovery);
     assert!(targets.contains(&tb));
     let plan = fixture.plan(&targets, &CompileState::default());
-    // The files don't depend on each other, and compile in the order they were added, but
-    // `tb`'s unit waits for `rtl`'s.
+    // The files don't depend on each other, so they are in the order in which they were added.
+    // The scheduling unit of `tb` still waits for that of `rtl`.
     assert_eq!(names(&plan), ["tb_counter.vhd", "counter.sv"]);
     assert!(plan.files().iter().all(|file| file.dependencies.is_empty()));
     assert_eq!(plan.units(), [vec![0], vec![1]]);
     assert_eq!(plan.unit_dependencies, [vec![1], vec![]]);
 }
 
-/// The members of a `library`-mode library's group follow each other in collection order, share
-/// one key and their dependencies, and form one batch.
+/// Checks the group of files that a library with `compilation-unit = "library"` forms.
+///
+/// Its members are in collection order, share one key and their dependencies, and are compiled in
+/// one batch.
 #[test]
 fn group_members_share_a_key_and_their_dependencies() {
     let mut fixture = Fixture::new();
@@ -558,7 +570,7 @@ fn group_members_share_a_key_and_their_dependencies() {
     let targets = targets(&fixture.project, &discovery);
     let plan = fixture.plan(&targets, &CompileState::default());
     assert_eq!(plan.errors, []);
-    // `b.sv` imports a package of `a.sv`, but the group keeps the order of the collection.
+    // `b.sv` imports a package of `a.sv`, but the group keeps the collection order.
     assert_eq!(names(&plan), ["p.sv", "b.sv", "a.sv", "c.sv"]);
     let members = &plan.files()[1..];
     assert!(members.iter().all(|file| file.group == Some(0)));
@@ -570,7 +582,7 @@ fn group_members_share_a_key_and_their_dependencies() {
     );
     assert_eq!(plan.units(), [vec![0], vec![1, 2, 3]]);
 
-    // A change of one member changes the key of all of them.
+    // A change of one member changes the shared key, so all members are compiled again.
     let state = compiled_state(&plan);
     assert_eq!(fixture.plan(&targets, &state).compile_count(), 0);
     let mut changed = Fixture {
@@ -615,8 +627,11 @@ fn group_members_share_a_key_and_their_dependencies() {
     assert_eq!(recompiled, ["b.sv", "a.sv", "c.sv"]);
 }
 
-/// A compile key changes with the contents of an included file, with the creation of the file of
-/// an include that found none, with a define, and with the order of the include directories.
+/// Checks what changes the compile key of a SystemVerilog file.
+///
+/// The key must change with the contents of an included file, the defines, the default timescale,
+/// and the order of the include directories.
+/// It must also change if an include file is created that was missing before.
 #[test]
 fn compile_keys_change_with_includes_and_sv_options() {
     let fixture = Fixture::new();
@@ -676,7 +691,8 @@ fn compile_keys_change_with_includes_and_sv_options() {
     assert_ne!(key(&["inc_a", "inc_b"], &[]), edited);
 }
 
-/// A VHDL-only project gets no SystemVerilog arguments, and no `vunit_pkg.sv`.
+/// Checks that a project with only VHDL files gets neither SystemVerilog arguments nor
+/// `vunit_pkg.sv`.
 #[test]
 fn vhdl_only_projects_have_no_sv_arguments() {
     let workspace = TempRoot::new();
@@ -721,7 +737,7 @@ fn vhdl_only_projects_have_no_sv_arguments() {
     }
 }
 
-/// Libraries whose SystemVerilog dependencies form a cycle can't be compiled.
+/// Checks that nothing is compiled if the SystemVerilog dependencies of libraries form a cycle.
 #[test]
 fn sv_library_cycle_fails_the_plan() {
     let mut fixture = Fixture::new();
@@ -766,11 +782,13 @@ fn deleted_library_archive_forces_compile_of_dependents() {
     let state = compiled_state(&plan);
     assert_eq!(fixture.plan(&[user], &state).compile_count(), 0);
 
-    // The keys are unchanged, but recompiling the package makes its user obsolete.
+    // The keys are unchanged, but the package has to be compiled again, which makes its user
+    // obsolete.
     fs::remove_dir_all(fixture.layout.library_dir("lib")).unwrap();
     assert_eq!(fixture.plan(&[user], &state).compile_count(), 2);
 
-    // So does a missing archive in an existing directory, as a cancelled first compile leaves it.
+    // The same happens if the directory exists without the archive, as after a canceled first
+    // compile.
     fs::create_dir_all(fixture.layout.library_dir("lib")).unwrap();
     assert_eq!(fixture.plan(&[user], &state).compile_count(), 2);
     fs::write(fixture.layout.library_archive("lib"), "").unwrap();
@@ -790,7 +808,7 @@ fn compile_invalidates_dependents_outside_the_compile_set() {
     let all = fixture.plan(&[user], &CompileState::default());
     let mut state = compiled_state(&all);
 
-    // Only the package is compiled, with an unchanged key.
+    // Only the package is compiled, and its key is unchanged.
     let plan = fixture.plan(&[pkg], &state);
     let results = vec![Some(FileResult {
         status: FileStatus::Compiled,
@@ -916,8 +934,10 @@ fn standards_other_than_2008_are_errors() {
     assert!(plan.files().is_empty());
 }
 
-/// VHDL files of both standards in a library compile in one call, which has the library's standard
-/// and that of each other file; a changed standard compiles the file again.
+/// Checks that the VHDL files of a library are compiled in one call even if their standards differ.
+///
+/// The call has the standard of the library, and that of each file with a different one.
+/// If the standard of a file changes, the file is compiled again.
 #[cfg(debug_assertions)]
 #[test]
 fn a_library_mixes_standards() {
@@ -945,7 +965,7 @@ fn a_library_mixes_standards() {
     let state = compiled_state(&plan);
     assert_eq!(fixture.plan(&[old, ent], &state).compile_count(), 0);
 
-    // the same files with the other standard for the package, on which the entity depends
+    // The files are the same, but the package, on which the entity depends, has the other standard.
     fixture.project = Project::new();
     fixture.library_with_standard("lib", VhdlStandard::Vhdl2019);
     let new_pkg = fixture.add("lib", "pkg.vhd", PKG);
@@ -955,7 +975,8 @@ fn a_library_mixes_standards() {
     assert_ne!(changed.files()[0].compile_key, plan.files()[0].compile_key);
 }
 
-/// Files of both standards in a cycle with a SystemVerilog compilation unit compile in one call.
+/// Checks that VHDL files of different standards that are in a dependency cycle with a
+/// SystemVerilog compilation unit are compiled in one call with it.
 #[cfg(debug_assertions)]
 #[test]
 fn a_cycle_of_vhdl_and_sv_across_standards() {
@@ -1025,7 +1046,7 @@ fn failure_invalidates_dependents_outside_the_compile_set() {
     let mut state = compiled_state(&all);
     assert_eq!(state.files.len(), 4);
 
-    // Only `ent.vhd` and the package are in this compile set; the package fails.
+    // This compile set contains only `ent.vhd` and the package, which fails.
     let plan = fixture.plan(&[ent], &state);
     let results = vec![
         Some(FileResult {
@@ -1066,7 +1087,8 @@ fn targets_are_testbench_files() {
         [entity, architecture]
     );
 
-    // VHDL configurations the test runs elaborate are targets too; nothing depends on them.
+    // A VHDL configuration that a test run elaborates is also a target, because no other file
+    // depends on it.
     let configuration = fixture.add(
         "lib",
         "cfg.vhd",
@@ -1114,9 +1136,12 @@ fn failure_output_is_capped() {
     );
 }
 
-/// A VHDL file that names a module through its view depends on the module's file, so that a
-/// change of the module's body, which hydrolyze keeps the user analyzed for, still compiles the
-/// user again here.
+/// Checks that a VHDL file that instantiates a module as an entity is compiled again if the body of
+/// the module changes.
+///
+/// The VHDL file sees the module through its *view*, which doesn't contain the body.
+/// hydrolyze therefore keeps the analysis of the VHDL file, but the compile key follows the whole
+/// module file.
 #[test]
 fn compile_keys_follow_a_module_through_its_view() {
     let build = |fixture: &mut Fixture, body: &str| -> FileId {
@@ -1155,8 +1180,10 @@ fn compile_keys_follow_a_module_through_its_view() {
     assert!(changed_plan.files().iter().all(|file| file.needs_compile));
 }
 
-/// A library whose SystemVerilog files import a VHDL package of another library searches that
-/// library (`--sv-library`) and is scheduled after it.
+/// Checks that a library is scheduled after a VHDL library from which its SystemVerilog files
+/// import a package.
+///
+/// The VHDL library is also in its `--sv-library` arguments.
 #[test]
 fn a_vhdl_library_of_an_import_is_scheduled_first() {
     let mut fixture = Fixture::new();
@@ -1187,9 +1214,13 @@ fn a_vhdl_library_of_an_import_is_scheduled_first() {
     );
 }
 
-/// A VHDL file of a `library`-mode library that uses an SV package of the library and whose
-/// package another SV file of the library imports joins the group, whose files then compile in
-/// one call in collection order; a VHDL file outside the cycle stays apart.
+/// Checks that a VHDL file joins the group of a SystemVerilog compilation unit if it is in a
+/// dependency cycle with it.
+///
+/// Here, the VHDL file uses a package of one SystemVerilog file, and another SystemVerilog file
+/// imports the package of the VHDL file.
+/// The whole group is compiled in one call, in collection order.
+/// A VHDL file that isn't part of the cycle stays outside the group.
 #[test]
 fn a_vhdl_file_in_a_cycle_with_a_group_joins_it() {
     let mut fixture = Fixture::new();
@@ -1243,9 +1274,15 @@ fn a_vhdl_file_in_a_cycle_with_a_group_joins_it() {
     );
 }
 
-/// A project with a testbench of `ent`, a verification unit bound to `ent` and one without a
-/// binding in files of their own, and a `vprop` in another library, with its plan for the
-/// verification units `vunits`: the names of these files in it, sorted.
+/// Plans a project with PSL verification units, and returns the names of the project's files in the
+/// plan, sorted.
+///
+/// `vunits` returns the selection of verification units for the plan.
+/// The project has a testbench of `ent`, and three verification units in files of their own:
+///
+/// - `ent_checks` in `checks.vhd`, which is bound to `ent`
+/// - `named` in `named.vhd`, which isn't bound
+/// - the `vprop` `props` in `props.vhd`, which is in another library
 fn vunit_plan(vunits: impl FnOnce(&Project, &Discovery) -> VunitSelection) -> Vec<String> {
     let workspace = TempRoot::new();
     workspace.write("src/tb.vhd", TB);
@@ -1293,8 +1330,11 @@ fn vunit_plan(vunits: impl FnOnce(&Project, &Discovery) -> VunitSelection) -> Ve
     names
 }
 
-/// A verification unit that its header binds to a design unit of the compile set joins it with
-/// its file, unless no run binds automatically; those that `vunits` names join it either way.
+/// Checks which verification units are compiled together with the testbenches.
+///
+/// A verification unit that is bound to a design unit of the compile set is included, unless
+/// `no-vunits` is set.
+/// A verification unit that the run option `vunits` names is always included.
 #[test]
 fn verification_units_join_the_compile_set() {
     assert_eq!(
@@ -1323,9 +1363,16 @@ fn verification_units_join_the_compile_set() {
     );
 }
 
-/// The selection takes the run options of every layer: the defaults, the project's, also without
-/// runs, and each request's over them; a name without a library is in the testbench's library,
-/// and an unknown name, or one of another kind of unit, is left out.
+/// Checks that the selection of verification units considers the run options of every layer.
+///
+/// The layers are the defaults, the options of the project, and those of each request, and each
+/// overrides the ones before it.
+/// The selection also contains the verification units that a run binds without the options of a
+/// request.
+/// The option `no-vunits` of the first two layers counts even if there are no runs.
+///
+/// A name without a library refers to the library of the testbench.
+/// Names that don't refer to a verification unit are ignored.
 #[test]
 fn the_vunit_selection_takes_every_layer_of_run_options() {
     let workspace = TempRoot::new();

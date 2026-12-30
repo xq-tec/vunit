@@ -61,8 +61,8 @@
 //! anywhere above the tables.
 //! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
 //! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
-//! `skipped-constructs`, `program-finish`, `sv-evaluation-limits` (a table of limits, which a
-//! later layer replaces as a whole), `vunits` (a list of PSL verification units
+//! `skipped-constructs`, `program-finish`, `sv-assertions`, `sv-evaluation-limits` (a table of
+//! limits, which a later layer replaces as a whole), `vunits` (a list of PSL verification units
 //! `[LIBRARY.]NAME`), `no-vunits`, `timeout`, `max-time`, `max-deltas`, `max-stack-size`,
 //! `max-call-depth`, `max-solver-steps`, `wave`, `wave-signals`, `wave-depth`, and `opt.<name>` of
 //! every simulation ([`SimOptions::run_options`]); the run options of a configuration go over them
@@ -132,8 +132,6 @@
 //! Problems become diagnostics with ranges in the file. Only syntax and type errors prevent a
 //! [`ProjectSpec`]; invalid libraries, features, and options are left out of it, also the run
 //! options that the check of [`load`] rejects.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -200,8 +198,8 @@ pub struct ReadError {
 ///
 /// `check_run_options` checks the run options of its `[options]` table (`relaxed`,
 /// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`,
-/// `program-finish`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets, and the wave
-/// keys), one key at a time; a key that it rejects is an error and isn't applied.
+/// `program-finish`, `sv-assertions`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets,
+/// and the wave keys), one key at a time; a key that it rejects is an error and isn't applied.
 ///
 /// # Errors
 ///
@@ -249,7 +247,7 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
 
 /// The keys of `[options]` that are project level only: the run options, `max-nesting-depth`,
 /// and `integer-bits`, which only analysis takes, and `ieee-asserts`, which every simulation sets.
-const PROJECT_KEYS: [&str; 25] = [
+const PROJECT_KEYS: [&str; 26] = [
     "relaxed",
     MAX_NESTING_DEPTH,
     INTEGER_BITS,
@@ -262,6 +260,7 @@ const PROJECT_KEYS: [&str; 25] = [
     "unbuffered-reads",
     SKIPPED_CONSTRUCTS,
     PROGRAM_FINISH,
+    SV_ASSERTIONS,
     SV_EVALUATION_LIMITS,
     VUNITS,
     "no-vunits",
@@ -301,12 +300,17 @@ const WAVE_SIGNALS: &str = "wave-signals";
 const WAVE_PATH: &str = "wave-path";
 
 /// The run option of what riSim does with the SystemVerilog verification constructs that it
-/// skips, `"warn"` or `"error"`.
+/// skips, `"warn"`, `"error"`, or `"strict"`, which also rejects specify blocks,
+/// `$sdf_annotate`, and dump tasks.
 const SKIPPED_CONSTRUCTS: &str = "skipped-constructs";
 
 /// The run option of whether the end of all SystemVerilog programs ends a simulation, `"always"`
 /// or `"sv-tops"`, only one whose tops are all SystemVerilog.
 const PROGRAM_FINISH: &str = "program-finish";
+
+/// The run option of whether every simulation checks concurrent SystemVerilog assertions, `"on"` or
+/// `"off"`.
+const SV_ASSERTIONS: &str = "sv-assertions";
 
 /// The run option of the limits of riSim's constant evaluation of SystemVerilog elaboration, a
 /// table of [`SV_EVALUATION_LIMIT_NAMES`].
@@ -802,11 +806,15 @@ impl Parser<'_> {
                     key_span,
                 ),
                 SKIPPED_CONSTRUCTS => {
-                    let modes = ["warn", "error"];
+                    let modes = &["warn", "error", "strict"];
                     self.mode_option(key, entry, modes, value_span, run_options);
                 },
                 PROGRAM_FINISH => {
-                    let modes = ["always", "sv-tops"];
+                    let modes = &["always", "sv-tops"];
+                    self.mode_option(key, entry, modes, value_span, run_options);
+                },
+                SV_ASSERTIONS => {
+                    let modes = &["on", "off"];
                     self.mode_option(key, entry, modes, value_span, run_options);
                 },
                 SV_EVALUATION_LIMITS => {
@@ -1054,13 +1062,13 @@ impl Parser<'_> {
     }
 
     /// Adds the key `key` of `[options]` with the value `entry` at `span` to `run_options` as the
-    /// run option of the same name, if it is one of the two modes `modes` and the check accepts
+    /// run option of the same name, if it is one of `modes`, two or more, and the check accepts
     /// it.
     fn mode_option(
         &mut self,
         key: String,
         entry: toml::Value,
-        modes: [&str; 2],
+        modes: &[&str],
         span: Option<ops::Range<usize>>,
         run_options: &mut RunOptions,
     ) {
@@ -1070,8 +1078,13 @@ impl Parser<'_> {
                 self.run_option(key, mode.into(), &what, span, run_options);
             },
             other => {
-                let [first, second] = modes;
-                let message = format!("{what} is \"{first}\" or \"{second}\", not {other}");
+                let quoted: Vec<String> = modes.iter().map(|mode| format!("\"{mode}\"")).collect();
+                let choice = match quoted.as_slice() {
+                    [first, second] => format!("{first} or {second}"),
+                    [others @ .., last] => format!("{}, or {last}", others.join(", ")),
+                    [] => String::new(),
+                };
+                let message = format!("{what} is {choice}, not {other}");
                 self.diagnostic(Severity::Error, message, span);
             },
         }
@@ -2046,7 +2059,8 @@ files = []
                         integer_bits_key!(),
                         "opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
+                     program-finish, sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
+                     timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
                      compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
@@ -2063,7 +2077,8 @@ files = []
                         integer_bits_key!(),
                         "opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
+                     program-finish, sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
+                     timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
                      compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
@@ -2169,7 +2184,8 @@ files = []
                     integer_bits_key!(),
                     "opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
                  snapshot-memory, unbuffered-reads, skipped-constructs, program-finish, \
-                 sv-evaluation-limits, vunits, no-vunits, timeout, max-time, max-deltas, \
+                 sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
+                 timeout, max-time, max-deltas, \
                  max-stack-size, max-call-depth, max-solver-steps, wave, wave-signals, wave-depth, \
                  ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
                  default-timescale, encoding, psl-comments, ",
@@ -3897,15 +3913,17 @@ options = { psl-comments = true }
     /// error at the value, and is left out.
     #[test]
     fn options_table_takes_skipped_constructs() {
-        let config = parse_str("[options]\nskipped-constructs = \"error\"\n");
-        assert_eq!(messages(&config), []);
-        assert_eq!(
-            config.spec.unwrap().sim_options.run_options,
-            Some(RunOptions::from_iter([(
-                "skipped-constructs".to_owned(),
-                "error".into()
-            )]))
-        );
+        for mode in ["error", "strict"] {
+            let config = parse_str(&format!("[options]\nskipped-constructs = \"{mode}\"\n"));
+            assert_eq!(messages(&config), []);
+            assert_eq!(
+                config.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::from_iter([(
+                    "skipped-constructs".to_owned(),
+                    mode.into()
+                )]))
+            );
+        }
         let warn = parse_str("options = { skipped-constructs = \"warn\" }\n");
         assert_eq!(messages(&warn), []);
         assert_eq!(
@@ -3922,7 +3940,8 @@ options = { psl-comments = true }
                 [(
                     Severity::Error,
                     format!(
-                        "'skipped-constructs' in [options] is \"warn\" or \"error\", not {shown}"
+                        "'skipped-constructs' in [options] is \"warn\", \"error\", or \
+                         \"strict\", not {shown}"
                     )
                     .as_str(),
                     Some(Position::new(2, 22))
@@ -3991,6 +4010,39 @@ options = { psl-comments = true }
                 Some(Position::new(3, 13))
             )]
         );
+    }
+
+    /// `sv-assertions` becomes the run option of the same name; another value or type is an error
+    /// at the value, and is left out.
+    #[test]
+    fn options_table_takes_sv_assertions() {
+        for mode in ["on", "off"] {
+            let config = parse_str(&format!("[options]\nsv-assertions = \"{mode}\"\n"));
+            assert_eq!(messages(&config), []);
+            assert_eq!(
+                config.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::from_iter([(
+                    "sv-assertions".to_owned(),
+                    mode.into()
+                )]))
+            );
+        }
+        for value in ["\"warn\"", "false"] {
+            let wrong = parse_str(&format!("[options]\nsv-assertions = {value}\n"));
+            assert_eq!(
+                messages(&wrong),
+                [(
+                    Severity::Error,
+                    format!("'sv-assertions' in [options] is \"on\" or \"off\", not {value}")
+                        .as_str(),
+                    Some(Position::new(2, 17))
+                )]
+            );
+            assert_eq!(
+                wrong.spec.unwrap().sim_options.run_options,
+                Some(RunOptions::new())
+            );
+        }
     }
 
     /// `vunits`, a list of names, and `no-vunits`, a flag, become the run options of the same
@@ -4177,7 +4229,8 @@ loops = "on"
                         integer_bits_key!(),
                         "opt-level, opt, snapshots, snapshot-interval, \
                      snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
-                     program-finish, sv-evaluation-limits, vunits, no-vunits, timeout, max-time, \
+                     program-finish, sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
+                     timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
                      compilation-unit, keywords, default-timescale, encoding, psl-comments, ",

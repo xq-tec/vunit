@@ -3,16 +3,14 @@
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
 //! Synchronization helpers.
-//!
-//! AI NOTICE: Generated, minimally reviewed.
 
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
-/// Locks `mutex`, ignoring that a holder panicked.
+/// Locks `mutex`, even if another thread panicked while it held the lock.
 ///
-/// Callers state why the data stays consistent.
+/// The caller must make sure that such a panic can't leave the data inconsistent.
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
