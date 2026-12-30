@@ -24,7 +24,6 @@ use crate::test_support::add_sv_including;
 use crate::test_support::add_vhdl;
 use crate::test_support::simulator;
 use crate::vhdl_conditional::ToolIdentifiers;
-#[cfg(debug_assertions)]
 use crate::vhdl_parser::VhdlDesignFile;
 
 struct Fixture {
@@ -60,7 +59,6 @@ impl Fixture {
         add_vhdl(&mut self.project, library, &path, code)
     }
 
-    #[cfg(debug_assertions)]
     fn add_with_standard(
         &mut self,
         library: &str,
@@ -900,7 +898,7 @@ fn cycle_outside_the_compile_set_is_ignored() {
 }
 
 #[test]
-fn standards_other_than_2008_are_errors() {
+fn standards_before_2008_are_errors() {
     let mut fixture = Fixture::new();
     fixture
         .library("lib")
@@ -919,16 +917,11 @@ fn standards_other_than_2008_are_errors() {
         .iter()
         .map(|error| error.message.as_str())
         .collect();
-    let supported = if cfg!(debug_assertions) {
-        "VHDL-2008 and VHDL-2019"
-    } else {
-        "VHDL-2008"
-    };
     assert_eq!(
         messages,
         [
-            format!("risim supports only {supported}, not VHDL-93"),
-            format!("risim supports only {supported}, not VHDL-2002"),
+            "risim supports only VHDL-2008 and VHDL-2019, not VHDL-93",
+            "risim supports only VHDL-2008 and VHDL-2019, not VHDL-2002",
         ]
     );
     assert!(plan.files().is_empty());
@@ -938,7 +931,6 @@ fn standards_other_than_2008_are_errors() {
 ///
 /// The call has the standard of the library, and that of each file with a different one.
 /// If the standard of a file changes, the file is compiled again.
-#[cfg(debug_assertions)]
 #[test]
 fn a_library_mixes_standards() {
     let mut fixture = Fixture::new();
@@ -977,7 +969,6 @@ fn a_library_mixes_standards() {
 
 /// Checks that VHDL files of different standards that are in a dependency cycle with a
 /// SystemVerilog compilation unit are compiled in one call with it.
-#[cfg(debug_assertions)]
 #[test]
 fn a_cycle_of_vhdl_and_sv_across_standards() {
     let mut fixture = Fixture::new();

@@ -99,12 +99,10 @@
 //!   units in such comments don't add their files to the compile set, since
 //!   [`crate::vhdl_parser`] doesn't read comments;
 //! - `vhdl-standard`, `"2008"` or `"2019"`, is the standard of the VHDL files
-//!   ([`ProjectSpec::vhdl_standard`], [`LibrarySpec::Sources`]); a value that
-//!   [`simulator::check_standard`] rejects is an error, so VHDL-2019 is only available in builds
-//!   with debug assertions, until riSim's support is complete;
+//!   ([`ProjectSpec::vhdl_standard`], [`LibrarySpec::Sources`]); any other value is an error;
 //! - `integer-bits`, 32 or 64, is the number of bits of the type `INTEGER` in all libraries
 //!   ([`ProjectSpec::integer_width`]), project level only, by default that of the project's
-//!   `vhdl-standard`; 64 is only available where VHDL-2019 is ([`simulator::check_integer_width`]);
+//!   `vhdl-standard`;
 //! - `vhdl-defines` is a table of the identifiers that the conditional analysis of the VHDL files
 //!   compares, whose values are strings ([`Options::vhdl_defines`], [`crate::vhdl_conditional`]);
 //!   `false` in a library removes the project's identifier, and is an error in `[options]`; names
@@ -152,7 +150,6 @@ use crate::diagnostics::LineIndex;
 use crate::diagnostics::Severity;
 use crate::library_name;
 use crate::project::LibraryNames;
-use crate::simulator;
 use crate::simulator::CheckRunOptions;
 use crate::simulator::RunOptions;
 use crate::spec::CompilationUnit;
@@ -694,14 +691,10 @@ impl Parser<'_> {
                 }
             },
             other => {
-                // The table form only serves `vhdl-standard`.
-                let table_form = if simulator::vhdl_2019_available() {
-                    format!(", or a table with a '{PATH}'")
-                } else {
-                    String::new()
-                };
-                let message =
-                    format!("{what} is a pattern, such as \"src/*.vhd\"{table_form}, not {other}");
+                let message = format!(
+                    "{what} is a pattern, such as \"src/*.vhd\", or a table with a '{PATH}', not \
+                     {other}"
+                );
                 self.diagnostic(Severity::Error, message, Some(span));
                 return None;
             },
@@ -912,25 +905,15 @@ impl Parser<'_> {
         what: &str,
         span: Option<ops::Range<usize>>,
     ) -> Option<VhdlStandard> {
-        let standard = match entry.as_str() {
+        match entry.as_str() {
             Some("2008") => Some(VhdlStandard::Vhdl2008),
             Some("2019") => Some(VhdlStandard::Vhdl2019),
-            _ => None,
-        };
-        let message = match standard.map(simulator::check_standard) {
-            Some(Ok(())) => return standard,
-            Some(Err(error)) => format!("{what}: {error}"),
-            None => {
-                let expected = if simulator::vhdl_2019_available() {
-                    "\"2008\" or \"2019\""
-                } else {
-                    "\"2008\""
-                };
-                format!("{what} is {expected}, not {entry}")
+            _ => {
+                let message = format!("{what} is \"2008\" or \"2019\", not {entry}");
+                self.diagnostic(Severity::Error, message, span);
+                None
             },
-        };
-        self.diagnostic(Severity::Error, message, span);
-        None
+        }
     }
 
     /// Returns the width that the value `entry` of `integer-bits` in `[options]` at `span` gives,
@@ -943,20 +926,11 @@ impl Parser<'_> {
         let width = [IntegerWidth::Bits32, IntegerWidth::Bits64]
             .into_iter()
             .find(|width| entry.as_integer() == Some(i64::from(width.bits())));
-        let message = match width.map(simulator::check_integer_width) {
-            Some(Ok(())) => return width,
-            Some(Err(error)) => format!("'{INTEGER_BITS}' in [options]: {error}"),
-            None => {
-                let expected = if simulator::vhdl_2019_available() {
-                    "32 or 64"
-                } else {
-                    "32"
-                };
-                format!("'{INTEGER_BITS}' in [options] is {expected}, not {entry}")
-            },
-        };
-        self.diagnostic(Severity::Error, message, span);
-        None
+        if width.is_none() {
+            let message = format!("'{INTEGER_BITS}' in [options] is 32 or 64, not {entry}");
+            self.diagnostic(Severity::Error, message, span);
+        }
+        width
     }
 
     /// Returns the value `entry` of `max-nesting-depth` in `[options]` at `span` if it is an
@@ -1256,7 +1230,8 @@ impl Parser<'_> {
             } else {
                 let message = format!(
                     "unknown option '{key}' in [libraries.{library}.options]; expected one of: {}",
-                    shared_keys()
+                    SHARED_KEYS
+                        .into_iter()
                         .chain([SV_LIBRARIES])
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -1672,26 +1647,13 @@ fn nested_leaves<'value>(
     }
 }
 
-/// Returns the [`SHARED_KEYS`] for messages, without `vhdl-standard` where it has only one value.
-fn shared_keys() -> impl Iterator<Item = &'static str> {
-    SHARED_KEYS
-        .into_iter()
-        .filter(|&key| key != VHDL_STANDARD || simulator::vhdl_2019_available())
-}
-
-/// Returns the [`PROJECT_KEYS`] for messages, without `integer-bits` where it has only one value.
-fn project_keys() -> impl Iterator<Item = &'static str> {
-    PROJECT_KEYS
-        .into_iter()
-        .filter(|&key| key != INTEGER_BITS || simulator::vhdl_2019_available())
-}
-
 /// Returns the message of the unknown key `key` of `[options]`.
 fn unknown_project_option(key: &str) -> String {
     let mut message = format!(
         "unknown option '{key}' in [options]; expected one of: {}",
-        project_keys()
-            .chain(shared_keys())
+        PROJECT_KEYS
+            .into_iter()
+            .chain(SHARED_KEYS)
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -1859,34 +1821,6 @@ mod tests {
 
     const PATH: &str = "/proj/risim-config.toml";
 
-    /// The part of a list of keys that names `vhdl-standard`: nothing in builds without VHDL-2019.
-    #[cfg(debug_assertions)]
-    macro_rules! vhdl_standard_key {
-        () => {
-            "vhdl-standard, "
-        };
-    }
-    #[cfg(not(debug_assertions))]
-    macro_rules! vhdl_standard_key {
-        () => {
-            ""
-        };
-    }
-
-    /// The part of a list of keys that names `integer-bits`: nothing in builds without VHDL-2019.
-    #[cfg(debug_assertions)]
-    macro_rules! integer_bits_key {
-        () => {
-            "integer-bits, "
-        };
-    }
-    #[cfg(not(debug_assertions))]
-    macro_rules! integer_bits_key {
-        () => {
-            ""
-        };
-    }
-
     fn parse_str(content: &str) -> Config {
         parse(Utf8Path::new(PATH), content, None)
     }
@@ -2053,38 +1987,30 @@ files = []
             [
                 (
                     Severity::Error,
-                    concat!(
-                        "unknown option 'colour' in [options]; expected one of: relaxed, \
-                     max-nesting-depth, ",
-                        integer_bits_key!(),
-                        "opt-level, opt, snapshots, snapshot-interval, \
-                     snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
+                    "unknown option 'colour' in [options]; expected one of: relaxed, \
+                     max-nesting-depth, integer-bits, opt-level, opt, snapshots, \
+                     snapshot-interval, snapshot-keep, snapshot-memory, unbuffered-reads, \
+                     skipped-constructs, \
                      program-finish, sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
                      timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
-                        vhdl_standard_key!(),
-                        "vhdl-defines"
-                    ),
+                     compilation-unit, keywords, default-timescale, encoding, psl-comments, \
+                     vhdl-standard, vhdl-defines",
                     Some(Position::new(2, 1))
                 ),
                 (
                     Severity::Error,
-                    concat!(
-                        "unknown option 'top' in [options]; expected one of: relaxed, \
-                     max-nesting-depth, ",
-                        integer_bits_key!(),
-                        "opt-level, opt, snapshots, snapshot-interval, \
-                     snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
+                    "unknown option 'top' in [options]; expected one of: relaxed, \
+                     max-nesting-depth, integer-bits, opt-level, opt, snapshots, \
+                     snapshot-interval, snapshot-keep, snapshot-memory, unbuffered-reads, \
+                     skipped-constructs, \
                      program-finish, sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
                      timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
-                        vhdl_standard_key!(),
-                        "vhdl-defines"
-                    ),
+                     compilation-unit, keywords, default-timescale, encoding, psl-comments, \
+                     vhdl-standard, vhdl-defines",
                     Some(Position::new(3, 1))
                 ),
                 (
@@ -2178,21 +2104,16 @@ files = []
             messages(&after_header),
             [(
                 Severity::Error,
-                concat!(
-                    "unknown option 'libraries' in [options]; expected one of: relaxed, \
-                 max-nesting-depth, ",
-                    integer_bits_key!(),
-                    "opt-level, opt, snapshots, snapshot-interval, snapshot-keep, \
-                 snapshot-memory, unbuffered-reads, skipped-constructs, program-finish, \
-                 sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
+                "unknown option 'libraries' in [options]; expected one of: relaxed, \
+                 max-nesting-depth, integer-bits, opt-level, opt, snapshots, snapshot-interval, \
+                 snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
+                 program-finish, sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
                  timeout, max-time, max-deltas, \
                  max-stack-size, max-call-depth, max-solver-steps, wave, wave-signals, wave-depth, \
                  ieee-asserts, include-dirs, defines, compilation-unit, keywords, \
-                 default-timescale, encoding, psl-comments, ",
-                    vhdl_standard_key!(),
-                    "vhdl-defines; keys after the [options] header belong to it, so put them \
-                     above the header, or write options = { … }"
-                ),
+                 default-timescale, encoding, psl-comments, vhdl-standard, \
+                 vhdl-defines; keys after the [options] header belong to it, so put them \
+                 above the header, or write options = { … }",
                 Some(Position::new(3, 1))
             )]
         );
@@ -2262,13 +2183,10 @@ options = 1
                 ),
                 (
                     Severity::Error,
-                    concat!(
-                        "unknown option 'include' in [libraries.lib.options]; expected one of: \
+                    "unknown option 'include' in [libraries.lib.options]; expected one of: \
                          include-dirs, defines, compilation-unit, keywords, default-timescale, \
-                         encoding, psl-comments, ",
-                        vhdl_standard_key!(),
-                        "vhdl-defines, sv-libraries"
-                    ),
+                         encoding, psl-comments, vhdl-standard, \
+                         vhdl-defines, sv-libraries",
                     Some(Position::new(8, 1))
                 ),
                 (
@@ -2529,32 +2447,21 @@ options = { vhdl-defines = "A=1" }
     /// The standard at each level: the project, a library, and a pattern in both table forms.
     #[test]
     fn vhdl_standard_at_each_level() {
-        let new_name = if cfg!(debug_assertions) {
-            "2019"
-        } else {
-            "2008"
-        };
         let content = r#"
 [options]
-vhdl-standard = "NEW"
+vhdl-standard = "2019"
 [libraries.a]
 files = ["a.vhd", { path = "b.vhd", vhdl-standard = "2008" }, { path = "c.vhd" }]
 [libraries.b]
 options = { vhdl-standard = "2008" }
 [[libraries.b.files]]
 path = "d.vhd"
-vhdl-standard = "NEW"
-"#
-        .replace("NEW", new_name);
-        let config = parse_str(&content);
+vhdl-standard = "2019"
+"#;
+        let config = parse_str(content);
         assert_eq!(messages(&config), []);
         let spec = config.spec.unwrap();
-        let new = if cfg!(debug_assertions) {
-            VhdlStandard::Vhdl2019
-        } else {
-            VhdlStandard::Vhdl2008
-        };
-        let old = VhdlStandard::Vhdl2008;
+        let (new, old) = (VhdlStandard::Vhdl2019, VhdlStandard::Vhdl2008);
         assert_eq!(spec.vhdl_standard, new);
         let libraries: Vec<_> = spec
             .libraries
@@ -2607,7 +2514,6 @@ vhdl-standard = "NEW"
         };
         let (narrow, wide) = (IntegerWidth::Bits32, IntegerWidth::Bits64);
         assert_eq!(width(""), (None, narrow, Vec::new()));
-        #[cfg(debug_assertions)]
         assert_eq!(
             width("options = { vhdl-standard = \"2019\" }"),
             (None, wide, Vec::new())
@@ -2616,29 +2522,10 @@ vhdl-standard = "NEW"
             width("options = { vhdl-standard = \"2008\", integer-bits = 32 }"),
             (Some(narrow), narrow, Vec::new())
         );
-        #[cfg(debug_assertions)]
         assert_eq!(
             width("options = { vhdl-standard = \"2008\", integer-bits = 64 }"),
             (Some(wide), wide, Vec::new())
         );
-        #[cfg(not(debug_assertions))]
-        assert_eq!(
-            width("options = { integer-bits = 64 }"),
-            (
-                None,
-                narrow,
-                vec![
-                    "'integer-bits' in [options]: risim supports only a 32-bit INTEGER, not one \
-                     of 64 bits"
-                        .to_owned()
-                ]
-            )
-        );
-        let expected = if cfg!(debug_assertions) {
-            "32 or 64"
-        } else {
-            "32"
-        };
         for invalid in ["16", "\"64\"", "true"] {
             assert_eq!(
                 width(&format!("options = {{ integer-bits = {invalid} }}")),
@@ -2646,7 +2533,7 @@ vhdl-standard = "NEW"
                     None,
                     narrow,
                     vec![format!(
-                        "'integer-bits' in [options] is {expected}, not {invalid}"
+                        "'integer-bits' in [options] is 32 or 64, not {invalid}"
                     )]
                 )
             );
@@ -2674,11 +2561,7 @@ files = [
 options = { vhdl-standard = "2008a" }
 "#,
         );
-        let (expected, table_form) = if cfg!(debug_assertions) {
-            ("\"2008\" or \"2019\"", ", or a table with a 'path'")
-        } else {
-            ("\"2008\"", "")
-        };
+        let expected = "\"2008\" or \"2019\"";
         let element = "an element of 'files' in [libraries.lib]";
         let actual = messages(&config);
         let texts: Vec<_> = actual
@@ -2710,7 +2593,10 @@ options = { vhdl-standard = "2008a" }
                 ),
                 (
                     Severity::Error,
-                    format!("{element} is a pattern, such as \"src/*.vhd\"{table_form}, not 5"),
+                    format!(
+                        "{element} is a pattern, such as \"src/*.vhd\", or a table with a 'path', \
+                         not 5"
+                    ),
                     9
                 ),
                 (
@@ -4223,20 +4109,16 @@ loops = "on"
             [
                 (
                     Severity::Error,
-                    concat!(
-                        "unknown option 'finish-after' in [options]; expected one of: relaxed, \
-                     max-nesting-depth, ",
-                        integer_bits_key!(),
-                        "opt-level, opt, snapshots, snapshot-interval, \
-                     snapshot-keep, snapshot-memory, unbuffered-reads, skipped-constructs, \
+                    "unknown option 'finish-after' in [options]; expected one of: relaxed, \
+                     max-nesting-depth, integer-bits, opt-level, opt, snapshots, \
+                     snapshot-interval, snapshot-keep, snapshot-memory, unbuffered-reads, \
+                     skipped-constructs, \
                      program-finish, sv-assertions, sv-evaluation-limits, vunits, no-vunits, \
                      timeout, max-time, \
                      max-deltas, max-stack-size, max-call-depth, max-solver-steps, wave, \
                      wave-signals, wave-depth, ieee-asserts, include-dirs, defines, \
-                     compilation-unit, keywords, default-timescale, encoding, psl-comments, ",
-                        vhdl_standard_key!(),
-                        "vhdl-defines"
-                    ),
+                     compilation-unit, keywords, default-timescale, encoding, psl-comments, \
+                     vhdl-standard, vhdl-defines",
                     Some(Position::new(3, 1))
                 ),
                 (

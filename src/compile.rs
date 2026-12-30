@@ -487,7 +487,6 @@ impl CompilePlan {
             standards
                 .into_iter()
                 .filter_map(|standard| simulator::check_standard(standard).err())
-                .chain(simulator::check_integer_width(project.integer_width()).err())
                 .map(|error| Diagnostic::error(error.to_string())),
         );
         if !plan.errors.is_empty() {

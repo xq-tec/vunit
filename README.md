@@ -15,7 +15,7 @@ This is a fork of VUnit. The VHDL libraries under `vunit/vhdl` (the testbench ru
 The scope of this crate is intentionally limited:
 
 - riSim has two executables: the riSim CLI `risim` analyses all libraries with `risim analyze`, and the runner `risim-runner` simulates with `risim-runner run`.
-  `risim-runner` simulates VHDL-2008, SystemVerilog, and Verilog.
+  `risim-runner` simulates VHDL-2008, VHDL-2019, SystemVerilog, and Verilog.
 - VHDL and SystemVerilog testbenches.
   SystemVerilog and Verilog files (`.sv`, `.v`, `.vo`) are scanned for their design elements, imports, includes, and VUnit's test markers, and compiled with VUnit's SystemVerilog package and include directory, which projects with such files get; VHDL testbenches simulate the modules they instantiate, and VUnit's SystemVerilog testbenches, modules with a `runner_cfg` parameter, run like VHDL ones.
   Include files (`.svh`, `.vh`) are read only where a file includes them, and encrypted and Verilog-AMS files are skipped with a warning.
@@ -81,7 +81,6 @@ version = "1.4"
 - `max-nesting-depth` is `--max-nesting-depth` for analysis, an integer from 64 to 10000, and no run option.
 - `integer-bits` is the width of the type `INTEGER` in all libraries, VUnit's included, 32 or 64, by default 64 with the project's `vhdl-standard` `"2019"` and 32 otherwise: `--integer-bits` for analysis, if it differs from the default of the call's `--std`, and no run option, since the simulator reads it from the libraries (`ProjectSpec::integer_width`).
   Libraries of different widths can't be combined, so changing it discards all compiled libraries (`CompileState::use_simulator`).
-  Until riSim's support of VHDL-2019 is complete, only builds with debug assertions take 64 (`simulator::check_integer_width`).
 - `ieee-asserts` is `"enable"`, `"warnings-off"`, or `"disable"`: which failed assertions of library `ieee` every simulation reports, all, errors and failures only, or none.
   It sets `SimOptions::ieee_asserts`, which a configuration's simulation options override, and is no run option of `[options]`, since every simulation sets the run option `ieee-asserts`; upstream's `disable_ieee_warnings = true` is `"warnings-off"`.
 - `opt-level` is the run option `opt-level`, a preset name or its number.
@@ -118,7 +117,7 @@ version = "1.4"
 - `vhdl-standard` is the standard of the library's VHDL files, `"2008"` (the default) or `"2019"`: `--std` for analysis.
   An element of `files` can also be a table, `{ path = "ip/*.vhd", vhdl-standard = "2008" }`, whose standard goes over the library's for the VHDL files that match, also for those that another pattern of the library collects (`--std-file`); two tables that give a file different standards are an error.
   With `"2019"` for the project, VUnit's own files are VHDL-2019 too, and the messages of its logs and checks name the file and line of the call (`location_pkg-body-2019p.vhd`), as those of upstream do; a library's or file's `"2019"` doesn't change VUnit's files.
-  Until riSim's support of VHDL-2019 is complete, only builds with debug assertions take `"2019"` (`simulator::check_standard`).
+  riSim supports only these two standards (`simulator::check_standard`).
 
 The table can also be written inline, `options = { relaxed = true }`, which avoids the TOML pitfall that bare and dotted keys after the `[options]` header belong to it.
 

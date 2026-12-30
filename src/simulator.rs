@@ -8,9 +8,9 @@
 //! `risim analyze`, into the archive `<library dir>/<stem>.hlib`, with the
 //! [file stem](crate::library_name::LibraryName::file_stem) of the library name, and the runner
 //! simulates with `risim-runner run`, which reads the same archives. Of VHDL, they support
-//! VHDL-2008 only; the top of a run is a VHDL entity or configuration, or a SystemVerilog or
-//! Verilog module ([`Top`]), whose generics or parameters are written as the runner's `-g` rule
-//! takes them, `name=value`.
+//! VHDL-2008 and VHDL-2019 only; the top of a run is a VHDL entity or configuration, or a
+//! SystemVerilog or Verilog module ([`Top`]), whose generics or parameters are written as the
+//! runner's `-g` rule takes them, `name=value`.
 //! Both take the library name as configured, a basic or an extended identifier, such as
 //! `--work=\My Lib\` and `"work": "\\My Lib\\"`.
 //!
@@ -186,16 +186,10 @@ pub enum DetectError {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CommandError {
     /// riSim doesn't support the VHDL standard ([`check_standard`]).
-    #[error("risim supports only {}, not VHDL-{standard}", supported_standards())]
+    #[error("risim supports only VHDL-2008 and VHDL-2019, not VHDL-{standard}")]
     UnsupportedStandard {
         /// The standard.
         standard: VhdlStandard,
-    },
-    /// The width of `INTEGER` isn't supported by riSim.
-    #[error("risim supports only a 32-bit INTEGER, not one of {} bits", .width.bits())]
-    UnsupportedIntegerWidth {
-        /// The width.
-        width: IntegerWidth,
     },
     /// The run options of a configuration set a key that every simulation sets
     /// ([`SIMULATION_KEYS`]).
@@ -206,46 +200,17 @@ pub enum CommandError {
     },
 }
 
-/// Whether users can select VHDL-2019: only in builds with debug assertions, until riSim's support
-/// is complete.
-pub(crate) const fn vhdl_2019_available() -> bool {
-    cfg!(debug_assertions)
-}
-
-/// The standards that [`check_standard`] accepts, for messages.
-const fn supported_standards() -> &'static str {
-    if vhdl_2019_available() {
-        "VHDL-2008 and VHDL-2019"
-    } else {
-        "VHDL-2008"
-    }
-}
-
 /// Checks that riSim supports `standard`.
 ///
 /// # Errors
 ///
-/// Fails for every standard but VHDL-2008, and VHDL-2019 where it is available.
+/// Fails for every standard but VHDL-2008 and VHDL-2019.
 pub const fn check_standard(standard: VhdlStandard) -> Result<(), CommandError> {
     match standard {
-        VhdlStandard::Vhdl2008 => Ok(()),
-        VhdlStandard::Vhdl2019 if vhdl_2019_available() => Ok(()),
-        VhdlStandard::Vhdl1993 | VhdlStandard::Vhdl2002 | VhdlStandard::Vhdl2019 => {
+        VhdlStandard::Vhdl2008 | VhdlStandard::Vhdl2019 => Ok(()),
+        VhdlStandard::Vhdl1993 | VhdlStandard::Vhdl2002 => {
             Err(CommandError::UnsupportedStandard { standard })
         },
-    }
-}
-
-/// Checks that riSim supports an `INTEGER` of `width`.
-///
-/// # Errors
-///
-/// Fails for 64 bits where VHDL-2019 isn't available, whose support includes them.
-pub const fn check_integer_width(width: IntegerWidth) -> Result<(), CommandError> {
-    match width {
-        IntegerWidth::Bits32 => Ok(()),
-        IntegerWidth::Bits64 if vhdl_2019_available() => Ok(()),
-        IntegerWidth::Bits64 => Err(CommandError::UnsupportedIntegerWidth { width }),
     }
 }
 
@@ -379,7 +344,7 @@ impl Simulator {
     ///
     /// # Errors
     ///
-    /// Fails if a standard of the VHDL files or the width of `INTEGER` isn't supported.
+    /// Fails if a standard of the VHDL files isn't supported.
     pub fn compile_command(&self, args: &CompileArgs<'_>) -> Result<Vec<String>, CommandError> {
         for &standard in args
             .vhdl_standard
@@ -388,7 +353,6 @@ impl Simulator {
         {
             check_standard(standard)?;
         }
-        check_integer_width(args.integer_width)?;
         let mut command = vec![
             self.analyzer().to_string(),
             "analyze".to_owned(),
@@ -632,22 +596,15 @@ mod tests {
     }
 
     #[test]
-    fn supported_standards_by_build() {
-        let mut unsupported = vec![VhdlStandard::Vhdl1993, VhdlStandard::Vhdl2002];
+    fn supported_standards() {
         assert_eq!(check_standard(VhdlStandard::Vhdl2008), Ok(()));
-        let supported = if cfg!(debug_assertions) {
-            assert_eq!(check_standard(VhdlStandard::Vhdl2019), Ok(()));
-            "VHDL-2008 and VHDL-2019"
-        } else {
-            unsupported.push(VhdlStandard::Vhdl2019);
-            "VHDL-2008"
-        };
-        for standard in unsupported {
+        assert_eq!(check_standard(VhdlStandard::Vhdl2019), Ok(()));
+        for standard in [VhdlStandard::Vhdl1993, VhdlStandard::Vhdl2002] {
             let error = check_standard(standard).unwrap_err();
             assert_eq!(error, CommandError::UnsupportedStandard { standard });
             assert_eq!(
                 error.to_string(),
-                format!("risim supports only {supported}, not VHDL-{standard}")
+                format!("risim supports only VHDL-2008 and VHDL-2019, not VHDL-{standard}")
             );
         }
     }
@@ -715,11 +672,11 @@ mod tests {
                 files: &[Utf8Path::new("/src/a.vhd")],
             })
         };
-        let mut standards = vec![None, Some(VhdlStandard::Vhdl2008)];
-        if vhdl_2019_available() {
-            standards.push(Some(VhdlStandard::Vhdl2019));
-        }
-        for standard in standards {
+        for standard in [
+            None,
+            Some(VhdlStandard::Vhdl2008),
+            Some(VhdlStandard::Vhdl2019),
+        ] {
             let default = IntegerWidth::default_of(standard.unwrap_or_default());
             let plain = command(standard, default).unwrap();
             assert!(
@@ -732,15 +689,11 @@ mod tests {
                 IntegerWidth::Bits32 => (IntegerWidth::Bits64, "--integer-bits=64"),
                 IntegerWidth::Bits64 => (IntegerWidth::Bits32, "--integer-bits=32"),
             };
-            let wide = command(standard, other);
-            if vhdl_2019_available() {
-                let wide = wide.unwrap();
-                assert_eq!(wide[wide.len() - 3..], [option, "--relaxed", "/src/a.vhd"]);
-            } else {
-                let width = IntegerWidth::Bits64;
-                let error = CommandError::UnsupportedIntegerWidth { width };
-                assert_eq!(wide, Err(error));
-            }
+            let command = command(standard, other).unwrap();
+            assert_eq!(
+                command[command.len() - 3..],
+                [option, "--relaxed", "/src/a.vhd"]
+            );
         }
     }
 
