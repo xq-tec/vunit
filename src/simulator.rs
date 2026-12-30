@@ -2,21 +2,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The simulator and its command lines.
+//! The two executables of riSim and their command lines.
 //!
-//! riSim has two executables: the analyzer, the riSim CLI `risim`, analyses every library with
-//! `risim analyze`, into the archive `<library dir>/<stem>.hlib`, with the
-//! [file stem](crate::library_name::LibraryName::file_stem) of the library name, and the runner
-//! simulates with `risim-runner run`, which reads the same archives. Of VHDL, they support
-//! VHDL-2008 and VHDL-2019 only; the top of a run is a VHDL entity or configuration, or a
-//! SystemVerilog or Verilog module ([`Top`]), whose generics or parameters are written as the
-//! runner's `-g` rule takes them, `name=value`.
-//! Both take the library name as configured, a basic or an extended identifier, such as
-//! `--work=\My Lib\` and `"work": "\\My Lib\\"`.
+//! - The *analyzer* is the riSim CLI `risim`. `risim analyze` compiles a library into the archive
+//!   `<library dir>/<stem>.hlib`, where `<stem>` is the [file
+//!   stem](crate::library_name::LibraryName::file_stem) of the library name.
+//! - The *runner* is risim-runner. `risim-runner run` reads the archives and simulates one design.
 //!
-//! The runner takes the options of a simulation as one JSON object ([`RunOptions`]), whose
-//! format the runner names in `--version` (`run options format N`); [`Simulator::detect`] rejects
-//! a runner that reads another format than [`RUN_OPTIONS_FORMAT`].
+//! Both take the library name as it is configured, as a basic or an extended identifier, for
+//! example `--work=\My Lib\` and `"work": "\\My Lib\\"`.
+//! Of the VHDL standards, they support only VHDL-2008 and VHDL-2019.
+//!
+//! The runner takes the options of a simulation as one JSON object ([`RunOptions`]).
+//! The format of this object has a number, [`RUN_OPTIONS_FORMAT`], which the runner prints with
+//! `--version`.
+//! [`Simulator::detect`] rejects a runner that reads another format.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -38,36 +38,44 @@ use crate::spec::IeeeAsserts;
 use crate::spec::IntegerWidth;
 use crate::vhdl_standard::VhdlStandard;
 
-/// The format of the run options that [`Simulator::simulate_command`] writes, their key `format`.
+/// The format of the run options that [`Simulator::simulate_command`] writes, as the key `format`.
 ///
-/// risim-runner names the format that it reads in its `--version` output, on the line
+/// The `--version` output of risim-runner contains the format that it reads, in the line
 /// `run options format N`.
 pub const RUN_OPTIONS_FORMAT: u32 = 3;
 
 /// Options of risim-runner, as keys and values of the JSON object of a run, such as
 /// `{"relaxed": true}`.
 ///
-/// The keys are the long option names of `risim run`, as riSim's `risim-run-options` describes
-/// them.
+/// The keys are the long option names of `risim run`.
+/// riSim's crate `risim-run-options` describes them.
 pub type RunOptions = serde_json::Map<String, Value>;
 
-/// A check of run options that are one layer of a run's options, not all of them, such as riSim's
-/// `risim_run_options::validate_partial`; it returns the message of the first problem.
+/// A function that checks a single layer of a run's options, such as riSim's
+/// `risim_run_options::validate_partial`.
+///
+/// Such a layer doesn't have to be a complete set of options.
+/// The function returns the message of the first problem.
 pub type CheckRunOptions = fn(&RunOptions) -> Result<(), String>;
 
 /// The key of the optimization preset in the run options.
 const OPT_LEVEL_KEY: &str = "opt-level";
 
-/// The prefix of the keys of the run options that set an optimization row or group, such as
+/// The prefix of the run option keys that set an optimization row or group, such as
 /// `opt.wake-guards`.
 const OPT_PREFIX: &str = "opt.";
 
-/// Sets the keys of the run options `layer` in `options`, the keys of an earlier layer.
+/// Puts the run options `layer` over `options`, which come from earlier layers.
 ///
-/// A key of `layer` replaces the same key of `options`; besides, as in riSim's
-/// `risim-run-options`, a layer that sets `opt-level` drops the `opt.*` keys of `options`, and a
-/// layer that sets `opt.<name>` drops the keys `opt.<name>.*` of `options`, the rows of the group
-/// `<name>`. So a preset or a group of a later layer isn't undone by a row of an earlier one.
+/// A key of `layer` replaces the same key of `options`, and it can drop others:
+///
+/// - `opt-level` drops all `opt.*` keys of `options`.
+/// - `opt.<name>` drops the keys `opt.<name>.*` of `options`, which are the rows of the group
+///   `<name>`.
+///
+/// Without this, a row that an earlier layer sets would partly undo the preset or group of a later
+/// layer.
+/// riSim's `risim-run-options` merges layers by the same rule.
 pub fn overlay_run_options(options: &mut RunOptions, layer: &RunOptions) {
     if layer.contains_key(OPT_LEVEL_KEY) {
         options.retain(|key, _| !key.starts_with(OPT_PREFIX));
@@ -79,10 +87,11 @@ pub fn overlay_run_options(options: &mut RunOptions, layer: &RunOptions) {
     options.extend(layer.clone());
 }
 
-/// The keys of the run options that [`Simulator::simulate_command`] sets for every simulation, so
-/// that the run options of a configuration can't set them.
+/// The run option keys that [`Simulator::simulate_command`] sets itself.
 ///
-/// `wave-path` is set only for a simulation whose run options have `wave` ([`wave_file`]).
+/// The run options of a configuration can't set them.
+/// All keys are set for every simulation, except `wave-path`, which is set only together with the
+/// run option `wave`; see [`wave_file`].
 pub const SIMULATION_KEYS: [&str; 13] = [
     "format",
     "work",
@@ -99,40 +108,47 @@ pub const SIMULATION_KEYS: [&str; 13] = [
     "wave-path",
 ];
 
-/// The stem of the wave file in a test's output directory, as risim-run-options'
-/// `DEFAULT_WAVE_STEM`.
+/// The name of the wave file in a test's output directory, without its extension.
+///
+/// It is the same as `DEFAULT_WAVE_STEM` in `risim-run-options`.
 const WAVE_STEM: &str = "wave";
 
-/// The wave file of a simulation with the run options `options` whose output directory is `dir`:
-/// `dir/wave.<format>` if `options` has the run option `wave`, such as `"vcd"`.
+/// Returns the wave file of a simulation with the run options `options` and the output directory
+/// `dir`.
 ///
-/// The format names its file extension; a value that can't be an extension gives no file, and the
-/// runner then refuses `wave` without `wave-path`.
+/// It is `dir/wave.<format>`, where the format is the value of the run option `wave`, such as
+/// `"vcd"`.
+/// Without this option, there is no wave file.
+///
+/// There is also none if the format can't be a file extension.
+/// The runner then reports an error, because `wave` requires `wave-path`.
 pub fn wave_file(options: &RunOptions, dir: &Utf8Path) -> Option<Utf8PathBuf> {
     let format = options.get("wave")?.as_str()?;
     let extension = !format.is_empty() && format.bytes().all(|byte| byte.is_ascii_alphanumeric());
     extension.then(|| dir.join(format!("{WAVE_STEM}.{format}")))
 }
 
-/// What identifies a riSim installation: the runner, the analyzer, and the runner's `--version`.
+/// The identity of a riSim installation: its two executables, and the `--version` output of the
+/// runner.
 ///
-/// Libraries compiled with another identity are discarded. The `--version` output names the
-/// archive format, so a rebuilt risim-runner with the same format keeps the libraries.
+/// Libraries that were compiled with another identity are discarded.
+/// The `--version` output contains the archive format, but doesn't change with every build.
+/// A rebuilt risim-runner with the same format therefore keeps the libraries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SimulatorIdentity {
-    /// The runner executable, which simulates.
+    /// The runner executable.
     pub path: Utf8PathBuf,
-    /// The analyzer executable, which analyses.
+    /// The analyzer executable.
     ///
-    /// State stored before the analyzer had its own path loads with an empty one, so that its
-    /// libraries are compiled again.
+    /// It is empty in old state files, which don't contain it.
+    /// Such an identity differs from every detected one, so the libraries are compiled again.
     #[serde(default)]
     pub analyzer: Utf8PathBuf,
     /// The output of the runner's `--version`.
     pub version_output: String,
 }
 
-/// The version of risim-runner, from the `risim-runner <major>.<minor>` line of `--version`.
+/// The version of risim-runner, from the line `risim-runner <major>.<minor>` of `--version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     /// The major version.
@@ -141,7 +157,7 @@ pub struct Version {
     pub minor: u32,
 }
 
-/// risim-runner can't be used.
+/// The reason why risim-runner can't be used.
 #[derive(Debug, Error)]
 pub enum DetectError {
     /// The executable can't be run.
@@ -170,8 +186,9 @@ pub enum DetectError {
         /// The format that `--version` names.
         format: String,
     },
-    /// risim-runner names no format of run options in `--version`, as one from before the JSON
-    /// object does.
+    /// The `--version` output of risim-runner doesn't contain a format of run options.
+    ///
+    /// This is a risim-runner that doesn't take its options as a JSON object yet.
     #[error(
         "{path} names no run options format in `--version`, so it reads none, but this build \
          writes format {RUN_OPTIONS_FORMAT}"
@@ -182,7 +199,7 @@ pub enum DetectError {
     },
 }
 
-/// A command line can't be built.
+/// The reason why a command line can't be built.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CommandError {
     /// riSim doesn't support the VHDL standard ([`check_standard`]).
@@ -191,8 +208,7 @@ pub enum CommandError {
         /// The standard.
         standard: VhdlStandard,
     },
-    /// The run options of a configuration set a key that every simulation sets
-    /// ([`SIMULATION_KEYS`]).
+    /// The run options of a configuration set one of [`SIMULATION_KEYS`].
     #[error("the run options can't set `{key}`, which every simulation sets itself")]
     SimulationKey {
         /// The key.
@@ -204,7 +220,7 @@ pub enum CommandError {
 ///
 /// # Errors
 ///
-/// Fails for every standard but VHDL-2008 and VHDL-2019.
+/// Fails for all standards except VHDL-2008 and VHDL-2019.
 pub const fn check_standard(standard: VhdlStandard) -> Result<(), CommandError> {
     match standard {
         VhdlStandard::Vhdl2008 | VhdlStandard::Vhdl2019 => Ok(()),
@@ -214,8 +230,9 @@ pub const fn check_standard(standard: VhdlStandard) -> Result<(), CommandError> 
     }
 }
 
-/// A detected risim-runner executable, with the analyzer that compiles for it; cheap enough to
-/// clone into every simulation.
+/// A detected risim-runner, together with the analyzer that compiles for it.
+///
+/// It is small enough to be cloned for every simulation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Simulator {
     identity: SimulatorIdentity,
@@ -227,12 +244,13 @@ static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^risim-runner ([0-9]+)\.([0-9]+)").unwrap()
 });
 
-/// The line of the `--version` output that names the format of the run options, before the
-/// number.
+/// The start of the line in the `--version` output that contains the format of the run options.
 const RUN_OPTIONS_FORMAT_LINE: &str = "run options format ";
 
-/// Checks that the `--version` output `output` of the runner `path` names the format of the run
-/// options that this build writes, [`RUN_OPTIONS_FORMAT`].
+/// Checks that a runner reads the format of the run options that this build writes,
+/// [`RUN_OPTIONS_FORMAT`].
+///
+/// `output` is the `--version` output of the runner at `path`.
 fn check_run_options_format(path: &Utf8Path, output: &str) -> Result<(), DetectError> {
     let format = output
         .lines()
@@ -250,7 +268,7 @@ fn check_run_options_format(path: &Utf8Path, output: &str) -> Result<(), DetectE
     }
 }
 
-/// The major and minor version in the `--version` output `output`.
+/// Finds the major and minor version in the `--version` output `output`.
 fn parse_version(output: &str) -> Option<Version> {
     let captures = VERSION_RE.captures(output)?;
     Some(Version {
@@ -260,15 +278,15 @@ fn parse_version(output: &str) -> Option<Version> {
 }
 
 impl Simulator {
-    /// Runs `<runner> --version` and records the identity of the runner and the analyzer
-    /// `analyzer`.
+    /// Runs `<runner> --version`, and records the identity of the runner and the analyzer.
     ///
-    /// The analyzer isn't run: a missing one fails the compiles that need it.
+    /// The analyzer isn't run.
+    /// If it is missing, the first compile fails.
     ///
     /// # Errors
     ///
-    /// Fails if the runner can't be run, isn't risim-runner, or reads another format of run
-    /// options than [`RUN_OPTIONS_FORMAT`].
+    /// Fails if the runner can't be run, if it isn't risim-runner, or if it reads another format of
+    /// run options than [`RUN_OPTIONS_FORMAT`].
     pub async fn detect(runner: &Utf8Path, analyzer: &Utf8Path) -> Result<Self, DetectError> {
         let output = process::command(runner, ["--version"], None)
             .output()
@@ -298,7 +316,7 @@ impl Simulator {
         Ok(simulator)
     }
 
-    /// Creates a simulator from an identity, parsing the version from its `--version` output.
+    /// Creates a simulator from an identity, whose `--version` output contains the version.
     ///
     /// # Errors
     ///
@@ -310,7 +328,7 @@ impl Simulator {
         }
     }
 
-    /// The identity of the executable.
+    /// The identity of the riSim installation.
     pub const fn identity(&self) -> &SimulatorIdentity {
         &self.identity
     }
@@ -325,26 +343,27 @@ impl Simulator {
         &self.identity.analyzer
     }
 
-    /// The version.
+    /// The version of the runner.
     pub const fn version(&self) -> Version {
         self.version
     }
 
-    /// The command line of the analyzer analysing files into one library, which prints the
-    /// reports as JSON lines.
+    /// Returns the command line with which the analyzer compiles files into one library.
     ///
-    /// It passes `--prune`, so that a file removes the design units that it no longer defines,
-    /// and a file that doesn't exist all of them. `--prune` isn't one of
-    /// [`Project::analyze_args`](crate::project::Project::analyze_args), so compile keys and the
-    /// language server don't see it.
-    /// The standard of the library becomes `--std`, unless it is VHDL-2008, the default of
-    /// `risim analyze`, and each file with another one gets a `--std-file`.
-    /// The width of `INTEGER` becomes `--integer-bits`, unless it is the default of the call's
-    /// `--std`.
+    /// The analyzer prints its reports as JSON lines.
+    ///
+    /// - `--prune` removes the design units that a file no longer defines. If a file doesn't exist
+    ///   anymore, it removes all of its design units. The option isn't one of
+    ///   [`Project::analyze_args`](crate::project::Project::analyze_args), so compile keys and the
+    ///   language server don't see it.
+    /// - `--std` is the standard of the library. It is left out for VHDL-2008, the default of
+    ///   `risim analyze`. Each file with another standard than the library gets a `--std-file`.
+    /// - `--integer-bits` is the width of `INTEGER`. It is left out if it is the default of the
+    ///   standard in `--std`.
     ///
     /// # Errors
     ///
-    /// Fails if a standard of the VHDL files isn't supported.
+    /// Fails if riSim doesn't support one of the VHDL standards.
     pub fn compile_command(&self, args: &CompileArgs<'_>) -> Result<Vec<String>, CommandError> {
         for &standard in args
             .vhdl_standard
@@ -380,19 +399,23 @@ impl Simulator {
         Ok(command)
     }
 
-    /// The command line of the runner elaborating and running a testbench:
-    /// `<runner> run <options>`, with the options of the simulation as one JSON object.
+    /// Returns the command line with which the runner elaborates and simulates a testbench.
     ///
-    /// The object has the keys [`SIMULATION_KEYS`], the run options of the simulation's lease,
-    /// and the run options of the configuration over the defaults of the runtime
-    /// ([`overlay_run_options`]).
-    /// `wave-path` is the [`wave_file`] in the output directory, and only set if those run
-    /// options have `wave`.
+    /// It is `<runner> run <options>`, where the options are one JSON object.
+    /// The object consists of these layers, from the lowest to the highest precedence:
+    ///
+    /// 1. the defaults of the runtime
+    /// 2. the run options of the configuration; see [`overlay_run_options`]
+    /// 3. the run options of the simulation's lease
+    /// 4. the keys that every simulation sets ([`SIMULATION_KEYS`])
+    ///
+    /// If the first three layers have the option `wave`, `wave-path` is the [`wave_file`] in the
+    /// output directory.
     ///
     /// # Errors
     ///
-    /// Fails if the VHDL standard isn't supported, or if the run options of the configuration set
-    /// one of [`SIMULATION_KEYS`].
+    /// Fails if riSim doesn't support the VHDL standard, or if the run options of the configuration
+    /// set one of [`SIMULATION_KEYS`].
     pub fn simulate_command(&self, args: &SimulateArgs<'_>) -> Result<Vec<String>, CommandError> {
         if let Some(standard) = args.vhdl_standard {
             check_standard(standard)?;
@@ -403,8 +426,10 @@ impl Simulator {
         {
             return Err(CommandError::SimulationKey { key });
         }
-        // Tagged with the language, so that a design unit of the other language with the same
-        // name in the library doesn't make the name ambiguous; the runner looks it up in `work`.
+        // The prefix is the language of the top.
+        // Without it, the name would be ambiguous if the library also has a design unit of the
+        // other language with this name.
+        // The runner looks the name up in the library `work`.
         let top = match args.top {
             Top::Configuration(name) => format!("vhdl:{name}"),
             Top::Entity {
@@ -456,16 +481,18 @@ pub struct CompileArgs<'a> {
     pub library: &'a str,
     /// The directory of the library's archive.
     pub library_dir: &'a Utf8Path,
-    /// The standard of the library, which its VHDL files have by default; `None` if there are only
-    /// SystemVerilog and Verilog files.
+    /// The standard of the library, which applies to all VHDL files that aren't in
+    /// `file_standards`.
+    ///
+    /// It is `None` if there are only SystemVerilog and Verilog files.
     pub vhdl_standard: Option<VhdlStandard>,
-    /// The VHDL files among `files` whose standard differs from the library's, with theirs.
+    /// The VHDL files in `files` with another standard than the library, and their standards.
     pub file_standards: &'a [(&'a Utf8Path, VhdlStandard)],
     /// The width of the type `INTEGER` in all libraries.
     pub integer_width: IntegerWidth,
     /// The directories of all libraries, passed with `-L`.
     pub library_dirs: &'a [Utf8PathBuf],
-    /// The arguments of the library's options, [`Project::analyze_args`].
+    /// The arguments for the options of the library; see [`Project::analyze_args`].
     ///
     /// [`Project::analyze_args`]: crate::project::Project::analyze_args
     pub analyze_args: &'a [String],
@@ -473,11 +500,10 @@ pub struct CompileArgs<'a> {
     pub files: &'a [&'a Utf8Path],
 }
 
-/// The top-level unit of a simulation: a VHDL configuration or entity, or a SystemVerilog or
-/// Verilog module, in the library that the run option `work` names.
+/// The top-level unit of a simulation, which is in the library of the run option `work`.
 ///
-/// [`Simulator::simulate_command`] writes it into the run options as the one element of `tops`,
-/// tagged `vhdl:` or `sv:`.
+/// [`Simulator::simulate_command`] writes it as the only element of the run option `tops`, with the
+/// prefix `vhdl:` or `sv:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Top {
     /// A VHDL configuration.
@@ -489,15 +515,16 @@ pub enum Top {
         /// The architecture name.
         architecture: String,
     },
-    /// A module, by its name as declared.
+    /// A SystemVerilog or Verilog module, with its name as declared.
     Module(String),
 }
 
-/// Writes `value` as a SystemVerilog string literal (1800 5.9.1), as a parameter of a module's
-/// run takes it.
+/// Returns `value` as a SystemVerilog string literal (IEEE 1800 5.9.1), for example for a string
+/// parameter of the top module.
 ///
-/// The literal is in double quotes, with `\` and `"` escaped by a backslash, the bytes below
-/// 0x20 and 0x7f as octal escapes `\ooo`, and all other bytes as they are.
+/// The characters `\` and `"` are escaped with a backslash.
+/// Control characters (below 0x20, and 0x7f) become octal escapes `\ooo`.
+/// All other characters stay as they are.
 pub fn sv_string_literal(value: &str) -> String {
     let mut literal = String::with_capacity(value.len() + 2);
     literal.push('"');
@@ -519,42 +546,46 @@ pub fn sv_string_literal(value: &str) -> String {
 /// The arguments of [`Simulator::simulate_command`].
 #[derive(Debug, Clone)]
 pub struct SimulateArgs<'a> {
-    /// The standard of a VHDL testbench; `None` for a module.
+    /// The standard of a VHDL testbench, or `None` for a module.
     pub vhdl_standard: Option<VhdlStandard>,
     /// The library of the testbench.
     pub library: &'a str,
     /// The directory of that library's archive.
     pub library_dir: &'a Utf8Path,
-    /// The directories of all libraries, the run option `library-paths`.
+    /// The directories of all libraries (the run option `library-paths`).
     pub library_dirs: &'a [Utf8PathBuf],
     /// The unit to elaborate.
     pub top: &'a Top,
-    /// The run options of the configuration, which mustn't set [`SIMULATION_KEYS`].
+    /// The run options of the configuration, which can't contain any of [`SIMULATION_KEYS`].
     pub run_options: &'a RunOptions,
-    /// The run options of every simulation, which the configuration's override
+    /// The default run options of the runtime
     /// ([`RuntimeOptions::run_defaults`](crate::RuntimeOptions::run_defaults)).
     pub run_defaults: &'a RunOptions,
-    /// Generic values.
+    /// The generics or parameters and their values.
     pub generics: &'a BTreeMap<String, String>,
     /// The assertion severity that stops the simulation.
     pub assert_level: AssertLevel,
     /// Which failed assertions of library `ieee` are reported.
     pub ieee_asserts: IeeeAsserts,
-    /// Whether to start paused (GUI mode).
+    /// Whether the simulation starts paused (GUI mode).
     pub wait: bool,
-    /// The testcase name, which links the simulation to the testcase.
+    /// The name of the testcase, which links the simulation to it.
     pub name: &'a str,
-    /// The run option `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the
-    /// random generators of processes and objects, and follows from the run's seed
-    /// ([`random_seed`](crate::runner::random_seed)).
+    /// The run option `seed`, which [`random_seed`](crate::runner::random_seed) derives from the
+    /// seed of the run.
+    ///
+    /// It seeds SystemVerilog's `$random` and `$urandom`, and the random generators of processes
+    /// and objects.
     pub random_seed: u32,
-    /// The run options of the simulation's lease ([`crate::threads::Lease`]), which go over the
-    /// run options of the configuration and the defaults.
+    /// The run options of the simulation's lease ([`crate::threads::Lease`]).
+    ///
+    /// They override the run options of the configuration and the defaults.
     pub lease_options: &'a RunOptions,
-    /// The file into which the simulator writes its run summary (the run option
-    /// `summary-path`), which the runner reads ([`crate::runner`]).
+    /// The file into which the simulator writes its run summary (the run option `summary-path`).
+    ///
+    /// [`crate::runner`] reads it after the run.
     pub summary_path: &'a Utf8Path,
-    /// The test's output directory, which gets the wave file ([`wave_file`]).
+    /// The output directory of the test, in which the [`wave_file`] is written.
     pub output_dir: &'a Utf8Path,
 }
 
@@ -583,8 +614,8 @@ mod tests {
         }
     }
 
-    /// An identity stored before the analyzer had its own path loads with an empty one, which
-    /// differs from every detected identity.
+    /// An old state file has an identity without an analyzer.
+    /// It is read as an empty path, so that the identity differs from every detected one.
     #[test]
     fn identity_without_analyzer_loads() {
         let identity: SimulatorIdentity =
@@ -657,7 +688,7 @@ mod tests {
         simulator().compile_command(&args).unwrap();
     }
 
-    /// `--integer-bits` is passed if the width isn't the default of `--std`.
+    /// `--integer-bits` is passed only if the width isn't the default of the standard in `--std`.
     #[test]
     fn integer_width_of_the_compile_command() {
         let command = |vhdl_standard, integer_width| {
@@ -697,7 +728,7 @@ mod tests {
         }
     }
 
-    /// The runner must name the format of the run options that this build writes.
+    /// A runner is rejected if `--version` contains another format of run options, or none.
     #[test]
     fn run_options_format_is_checked() {
         let path = Utf8Path::new("/bin/risim-runner");
@@ -730,8 +761,7 @@ mod tests {
         );
     }
 
-    /// A later layer replaces the same keys; its `opt-level` drops the earlier `opt.*` keys, and
-    /// its `opt.<name>` the earlier `opt.<name>.*` keys, but not those of other names.
+    /// Checks which keys of the earlier layer the keys `opt-level` and `opt.<name>` drop.
     #[test]
     fn overlay_run_options_by_the_layer_rule() {
         let overlaid = |earlier: &Value, layer: Value| {
@@ -778,15 +808,15 @@ mod tests {
             ),
             json!({"jit": "off", "opt-level": "off", "opt.collapse-signals": "on"})
         );
-        // A layer's own keys stay, also those of a group and its rows.
+        // Within one layer, a group doesn't drop its own rows.
         assert_eq!(
             overlaid(&json!({}), json!({"opt.mir": "off", "opt.mir.cse": "on"})),
             json!({"opt.mir": "off", "opt.mir.cse": "on"})
         );
     }
 
-    /// The wave file is `wave.<format>` in the directory, only with `wave`, and only for a format
-    /// that can be an extension.
+    /// There is a wave file only if the run options have `wave`, with a format that can be an
+    /// extension.
     #[test]
     fn wave_file_names_the_format() {
         let dir = Utf8Path::new("/out/t");
@@ -805,8 +835,8 @@ mod tests {
         }
     }
 
-    /// The run options of a simulation's lease go over the configuration's and the defaults, but
-    /// not over the simulation's own keys.
+    /// The run options of a lease override those of the configuration, but not the keys that every
+    /// simulation sets.
     #[test]
     fn lease_options_go_over_the_others() {
         let generics = BTreeMap::new();
@@ -841,8 +871,8 @@ mod tests {
         assert_eq!(options["name"], "lib.tb.test");
     }
 
-    /// The options of a simulation are one JSON object: the runtime's defaults, the
-    /// configuration's run options over them, and the simulation's own keys.
+    /// Checks the whole JSON object of a run: the defaults, the run options of the configuration
+    /// over them, and the keys that every simulation sets.
     #[test]
     fn simulate_command() {
         let library_dirs = vec![
@@ -947,7 +977,7 @@ mod tests {
             with_wave.as_object().unwrap().len(),
             SIMULATION_KEYS.len() + 1
         );
-        // Also from the defaults.
+        // The run option `wave` can also come from the defaults.
         let from_defaults = options_of(SimulateArgs {
             run_defaults: &wave,
             ..args.clone()
@@ -975,14 +1005,14 @@ mod tests {
             })
         );
 
-        // A module has no standard to check, and is tagged `sv:`.
+        // A module has no VHDL standard to check, and its prefix is `sv:`.
         let module = Top::Module("tb_Mod".to_owned());
         args.top = &module;
         args.vhdl_standard = None;
         assert_eq!(options_of(args.clone())["tops"], json!(["sv:tb_Mod"]));
     }
 
-    /// A string literal escapes `\`, `"`, and the control bytes, and keeps all other text.
+    /// Only `\`, `"`, and control characters are escaped in a string literal.
     #[test]
     fn sv_string_literals() {
         for (value, literal) in [

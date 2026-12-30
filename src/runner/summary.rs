@@ -2,16 +2,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The run summary that risim-runner writes at its end into `run_summary.json` of the test's
-//! output directory (the run option `summary-path`), from which the digest of a failed test is
-//! built ([`crate::digest`]), and from which a passed or failed test takes the counts of its
-//! assertions ([`AssertionResults`]) and of its skipped constructs ([`SkippedResults`]).
+//! Reading the run summary of a test.
 //!
-//! These types mirror risim-runner's `src/summary.rs`, whose README § 5 documents the contract;
-//! vunit doesn't depend on riSim's crates.
-//! Keys are `snake_case` and kinds `kebab-case`; absent fields are left out.
-//! A summary of another version, or one that isn't valid JSON, is ignored, and the digest falls
-//! back to the output file.
+//! The *run summary* is the file `run_summary.json` in the test's output directory.
+//! risim-runner writes it at the end of the run, because every simulation sets the run option
+//! `summary-path`.
+//! The digest of a failed test is built from it; see [`crate::digest`].
+//! Failed and passed tests also take the counts of their assertions ([`AssertionResults`]) and of
+//! their skipped constructs ([`SkippedResults`]) from it.
+//!
+//! The format is described in § 5 of the README of risim-runner.
+//! The types here mirror those in its `src/summary.rs`, because this crate doesn't depend on
+//! riSim's crates.
+//!
+//! A summary that has another version or isn't valid is ignored.
+//! The digest is then built from the output file alone.
 
 use std::io;
 
@@ -21,33 +26,34 @@ use serde::Deserialize;
 use crate::store::AssertionResults;
 use crate::store::SkippedResults;
 
-/// The version of the summary's format that this reader knows.
+/// The version of the format that this module can read.
 pub(crate) const SUMMARY_VERSION: u32 = 2;
 
 /// The summary of a run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct RunSummary {
-    /// The format's version, [`SUMMARY_VERSION`].
+    /// The version of the format, which is always [`SUMMARY_VERSION`].
     pub version: u32,
-    /// The exit status, after the final procedures.
+    /// The exit status, which includes the effect of the final procedures.
     pub status: i32,
     /// What ended the run.
     pub end: SummaryEnd,
-    /// The time of the end; absent before the simulation started.
+    /// The time at which the run ended, or `None` if the simulation hadn't started.
     #[serde(default)]
     pub time: Option<SummaryTime>,
     /// The report or execution error that ended the simulation.
     #[serde(default)]
     pub stop: Option<StopRecord>,
-    /// The text of an `error` end without a stop, such as an elaboration error.
+    /// The message of the end [`SummaryEnd::Error`] if there is no `stop`, such as an elaboration
+    /// error.
     #[serde(default)]
     pub message: Option<String>,
-    /// The printed reports per severity.
+    /// The number of printed reports by severity.
     pub counts: SummaryCounts,
-    /// The counts of the assertions; absent for a design without assertions.
+    /// The counts of the assertions, or `None` if the design has none.
     #[serde(default)]
     pub assertions: Option<AssertionResults>,
-    /// The counts of the SystemVerilog constructs that the run skipped; absent if it skipped none.
+    /// The counts of the skipped SystemVerilog constructs, or `None` if there are none.
     #[serde(default)]
     pub skipped: Option<SkippedResults>,
 }
@@ -56,30 +62,31 @@ pub(crate) struct RunSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub(crate) enum SummaryEnd {
-    /// The end of events, `finish`, or `finish-after`.
+    /// There were no more events, the design called `finish`, or the run option `finish-after` was
+    /// reached.
     Finished {
         /// The exit status.
         status: i32,
     },
-    /// `std.env.stop` or `$stop`.
+    /// The design called `std.env.stop` or `$stop`.
     Stopped {
         /// The exit status.
         status: i32,
     },
-    /// A budget of the run.
+    /// The run used up one of its budgets.
     Budget {
-        /// Which budget.
+        /// The budget.
         budget: SummaryBudget,
-        /// Its limit, as text.
+        /// The limit of the budget, as text.
         limit: String,
     },
-    /// The client's stop.
+    /// A client stopped the simulation.
     ClientStop,
-    /// A stopping report, an execution error, or an error of the run.
+    /// A report or an execution error stopped the simulation, or the run failed for another reason.
     Error,
 }
 
-/// A budget of a run.
+/// A budget of a run, named after its run option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum SummaryBudget {
@@ -96,14 +103,14 @@ pub(crate) enum SummaryBudget {
 /// A simulation time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub(crate) struct SummaryTime {
-    /// Femtoseconds.
+    /// The time in femtoseconds.
     pub fs: u64,
-    /// The delta cycle, where known.
+    /// The number of the delta cycle, if it is known.
     #[serde(default)]
     pub delta: Option<u64>,
 }
 
-/// The kind of a stop.
+/// The kind of a [`StopRecord`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum StopKind {
@@ -118,23 +125,25 @@ pub(crate) enum StopKind {
 /// The report or execution error that ended a simulation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct StopRecord {
-    /// Its kind.
+    /// What stopped the simulation.
     pub kind: StopKind,
-    /// `note`, `warning`, `error`, `failure`, or a number; absent for an execution error.
+    /// The severity: `note`, `warning`, `error`, `failure`, or the number of a higher one.
+    ///
+    /// An execution error has none.
     #[serde(default)]
     pub severity: Option<String>,
-    /// Its message.
+    /// The complete message.
     pub message: String,
-    /// The source file.
+    /// The path of the source file.
     #[serde(default)]
     pub file: Option<String>,
-    /// The line, from 1.
+    /// The line, starting at 1.
     #[serde(default)]
     pub line: Option<u32>,
-    /// The column, from 1.
+    /// The column, starting at 1.
     #[serde(default)]
     pub column: Option<u32>,
-    /// The design unit.
+    /// The design unit, such as `vunit_lib.core_pkg`.
     #[serde(default)]
     pub design_unit: Option<String>,
     /// The instance path of the process, such as `:tb:test_runner:`.
@@ -142,12 +151,14 @@ pub(crate) struct StopRecord {
     pub instance_path: Option<String>,
     /// The time of the stop.
     pub time: SummaryTime,
-    /// The text that the process wrote before the stop in its cycle.
+    /// The last text that the process wrote to `OUTPUT` in the same cycle before the stop.
+    ///
+    /// Only VHDL processes have it.
     #[serde(default)]
     pub preceding_text: Option<String>,
 }
 
-/// The printed reports of a run per severity.
+/// The number of printed reports by severity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct SummaryCounts {
     /// Notes.
@@ -163,8 +174,10 @@ pub(crate) struct SummaryCounts {
     pub execution_error: u64,
 }
 
-/// Reads the summary at `path`; `None` if it is missing, unreadable, of another version, or not
-/// valid JSON, which is logged at debug.
+/// Reads the summary at `path`.
+///
+/// Returns `None` if the file is missing or unreadable, has another version, or isn't valid.
+/// The reason is only logged, at the level `debug`.
 pub(crate) fn read(path: &Utf8Path) -> Option<RunSummary> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -180,7 +193,7 @@ pub(crate) fn read(path: &Utf8Path) -> Option<RunSummary> {
     parse(&bytes, path)
 }
 
-/// Parses the summary `bytes` of `path`, as [`read`] does.
+/// Parses the contents of a summary, with the same result as [`read`].
 fn parse(bytes: &[u8], path: &Utf8Path) -> Option<RunSummary> {
     #[derive(Deserialize)]
     struct Version {

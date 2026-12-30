@@ -2,42 +2,67 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! An open workspace: a project, its compile and simulation operations, and its events.
+//! An open workspace: a project, its compiles and simulations, and its events.
 //!
-//! One actor task per workspace owns the project, the compile state and the results.
-//! [`Workspace`] handles send it commands, and it publishes a [`Snapshot`] after every change
-//! and a [`WorkspaceEvent`] for every step.
+//! One actor task per workspace owns the project, the compile state, and the results.
+//! The [`Workspace`] handles send commands to it.
+//! After every change, the actor publishes a new [`Snapshot`], and it sends a [`WorkspaceEvent`]
+//! for every step.
 //!
-//! - **Project:** loaded at open, again whenever the watcher reports a change of the
-//!   configuration file or the sources, and again before every operation, so that a file saved
-//!   right before a request is included even if the watcher hasn't reported it yet. Only changed
-//!   files are read. The testcase list is maintained continuously; file changes never start a
-//!   compile.
-//! - **Operations:** a compile, or a simulate, which compiles first and then runs the matching
-//!   testcases. At most one compile runs per workspace. A request arriving while a compile runs
-//!   merges into the last queued operation, if there is one (see `operation.rs`), so at most one
-//!   operation waits, except that simulates with different run options queue one behind the
-//!   other. After its compile, a simulate runs its tests while the next operation may
-//!   already compile.
-//! - **Cancel:** [`Workspace::cancel_all`] cancels the running compile, the queued operations,
-//!   and all running and waiting tests. [`Workspace::cancel`] cancels only what one request asked
-//!   for: an operation that serves other requests too keeps running for them.
-//! - **Output directory:** `risim-out/` may be deleted or replaced while the workspace is open.
-//!   The watcher reports it, and every operation checks first that the lock file is still the
-//!   locked one.
-//!   The running compile and simulations are cancelled then, since their files are gone, and
-//!   the layout is detached, so that nothing writes to the directory any more
-//!   ([`OutputLayout::detach`]); a state file is never written into a missing `risim-out/`.
-//!   The next operation waits until the directory has been quiet for [`OUTPUT_QUIET`] and the
-//!   cancelled simulations ended.
-//!   Then it locks the directory again and starts over like a newly opened workspace: it
-//!   compiles everything, with the builtins extracted again, and the results are those that
-//!   the directory has.
-//!   Missing builtins alone are extracted again, and a missing workspace root isn't created.
-//!   If the directory can't be set up, a project error says why, and the next operation tries
-//!   again; if another process locked it, the workspace closes with
-//!   [`WorkspaceEventKind::OutputTaken`].
-//!   A workspace closed without its directory saves nothing.
+//! # Project
+//!
+//! The project is loaded when the workspace is opened, and again when the watcher reports a change
+//! of the configuration file or of the sources.
+//! A changed file therefore updates the list of testcases, but it never starts a compile.
+//! Every operation also loads the project first, because the watcher may not have reported a file
+//! yet that was saved right before the request.
+//! Each load reads only the files that have changed.
+//!
+//! # Operations
+//!
+//! A *workspace operation* is a compile or a simulate operation.
+//! A simulate operation compiles first, and then runs the matching testcases.
+//!
+//! At most one compile runs per workspace.
+//! A request that arrives in the meantime merges into the last queued operation, if there is one,
+//! so usually at most one operation waits.
+//! Only simulate operations with different run options or seeds aren't merged, but queue one behind
+//! the other; see `operation.rs`.
+//! After the compile of a simulate operation, its tests run while the next operation may already
+//! compile.
+//!
+//! # Cancellation
+//!
+//! [`Workspace::cancel_all`] cancels the running compile, the queued operations, and all running
+//! and waiting tests.
+//! [`Workspace::cancel`] cancels only what one request asked for.
+//! An operation that also serves other requests keeps running for them.
+//!
+//! # Output directory
+//!
+//! Someone may delete or replace `risim-out/` while the workspace is open.
+//! The watcher reports this, and every operation also checks first whether the lock file is still
+//! the one that the workspace has locked.
+//!
+//! When the directory is lost, the actor cancels the running compile and the simulations, because
+//! their files are gone.
+//! It also detaches the layout, so that no state files are written anymore; see
+//! [`OutputLayout::detach`].
+//!
+//! The next operation sets the directory up again.
+//! It first waits until the directory has been quiet for [`OUTPUT_QUIET`] and the canceled
+//! simulations have ended.
+//! Then it locks the directory again, and extracts the builtins.
+//! The workspace starts over at this point: it compiles everything, and the test results are those
+//! that it finds in the directory.
+//!
+//! If only the builtins are missing, the next operation just extracts them again.
+//! A missing workspace root isn't created again.
+//!
+//! If the directory can't be set up, a project error says why, and the next operation tries again.
+//! If another process has locked the directory in the meantime, the workspace closes with
+//! [`WorkspaceEventKind::OutputTaken`].
+//! A workspace that closes without its directory saves nothing.
 //!
 //! [`OUTPUT_QUIET`]: crate::watch::OUTPUT_QUIET
 
@@ -96,19 +121,21 @@ use crate::vhdl_conditional::ToolIdentifiers;
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectSource {
-    /// A `risim-config.toml`, relative to the workspace root or absolute. The file is watched
-    /// and read again when it changes.
+    /// A `risim-config.toml`, whose path is absolute or relative to the workspace root.
+    ///
+    /// The file is watched, and read again when it changes.
     ConfigFile(Utf8PathBuf),
     /// A fixed project; only its source files are watched.
     Spec(ProjectSpec),
 }
 
-/// An opaque tag of a request, echoed in the events of its operation; clients use it for their
-/// request IDs.
+/// An opaque tag of a request, which the events of its operation repeat.
+///
+/// Clients use it for their request IDs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestTag(pub String);
 
-/// A workspace can't be opened.
+/// The reason why a workspace can't be opened.
 #[derive(Debug, Error)]
 pub enum OpenError {
     /// Another process holds the lock on `risim-out/`.
@@ -116,8 +143,8 @@ pub enum OpenError {
     Locked {
         /// The lock file.
         path: Utf8PathBuf,
-        /// The owner record of the process that holds the lock, if it wrote one (see
-        /// [`RuntimeOptions::lock_owner`](crate::RuntimeOptions::lock_owner)).
+        /// The owner record of the process that holds the lock, if it wrote one; see
+        /// [`RuntimeOptions::lock_owner`](crate::RuntimeOptions::lock_owner).
         owner: Option<String>,
     },
     /// `risim-out/` can't be set up.
@@ -149,12 +176,12 @@ pub struct DiagnosticSets {
 }
 
 impl DiagnosticSets {
-    /// The diagnostics of `source`.
+    /// Returns the diagnostics of `source`.
     pub fn get(&self, source: DiagnosticSource) -> &[Diagnostic] {
         self.sets.get(&source).map_or(&[], Vec::as_slice)
     }
 
-    /// All sets, including empty ones, in the order of [`DiagnosticSource::ALL`].
+    /// Returns all sets, including empty ones, in the order of [`DiagnosticSource::ALL`].
     pub fn iter(&self) -> impl Iterator<Item = (DiagnosticSource, &[Diagnostic])> {
         DiagnosticSource::ALL
             .into_iter()
@@ -169,7 +196,7 @@ impl DiagnosticSets {
 /// The state of a workspace at one point in time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// The testcases, in run order.
+    /// The testcases, ordered by testbench, then by test, and then by configuration.
     pub testcases: Vec<Testcase>,
     /// The diagnostics.
     pub diagnostics: DiagnosticSets,
@@ -190,23 +217,31 @@ pub struct WorkspaceEvent {
 ///
 /// The snapshot is updated before the event is sent.
 ///
-/// A simulate operation whose compile phase fails or is cancelled ends with
-/// [`CompileFinished`](Self::CompileFinished) without success, and sends neither
-/// [`SimulationStarted`](Self::SimulationStarted) nor
-/// [`SimulationFinished`](Self::SimulationFinished). A queued operation dropped by a cancel
-/// ends with `CompileFinished` without success and without `CompileStarted`.
+/// If the compile of a simulate operation fails or is canceled, the operation ends with
+/// [`CompileFinished`](Self::CompileFinished) without success.
+/// It then sends neither [`SimulationStarted`](Self::SimulationStarted) nor
+/// [`SimulationFinished`](Self::SimulationFinished).
+///
+/// If a queued request is canceled, it also ends with `CompileFinished` without success, but there
+/// is no [`CompileStarted`](Self::CompileStarted) before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceEventKind {
-    /// The testcase list was loaded, or changed.
+    /// The testcase list was loaded for the first time, or it has changed.
     TestcasesChanged(Vec<Testcase>),
-    /// The diagnostics of `source` changed; they replace that set only.
+    /// The diagnostics of `source` have changed.
+    ///
+    /// They replace only the set of this source.
     DiagnosticsChanged {
         /// The set that changed.
         source: DiagnosticSource,
         /// All diagnostics of the set.
         diagnostics: Vec<Diagnostic>,
     },
-    /// A compile determined its compile set.
+    /// The number of files that a compile has to compile is known.
+    ///
+    /// If an operation can't compile at all, for example because the project never had a valid
+    /// configuration, the event has the `total` 0, and [`CompileFinished`](Self::CompileFinished)
+    /// without success follows.
     CompileStarted {
         /// The tags of the operation.
         tags: Vec<RequestTag>,
@@ -224,30 +259,30 @@ pub enum WorkspaceEventKind {
         /// The number of files to compile.
         total: usize,
     },
-    /// A compile ended, including the compile phase of a simulate.
+    /// A compile has ended, or the compile phase of a simulate operation.
     CompileFinished {
         /// The tags of the operation.
         tags: Vec<RequestTag>,
-        /// Whether every file of the compile set is compiled.
+        /// Whether the compile succeeded, so that all files that it covers are up to date.
         success: bool,
         /// The patterns of a simulate operation; `None` for a compile operation.
         simulation_patterns: Option<Vec<String>>,
     },
-    /// A simulate operation resolved its patterns.
+    /// The testcases that a simulate operation will run are known.
     SimulationStarted {
         /// The tags of the operation.
         tags: Vec<RequestTag>,
         /// The testcases to run, sorted.
         testcases: Vec<String>,
     },
-    /// A testcase waits for threads, or its simulation's threads changed
-    /// ([`SimulationEvent::TestThreads`](crate::runner::SimulationEvent::TestThreads)).
+    /// A testcase waits for threads, or the threads of its simulation have changed; see
+    /// [`SimulationEvent::TestThreads`](crate::runner::SimulationEvent::TestThreads).
     TestThreads {
         /// The tags of the simulate operation.
         tags: Vec<RequestTag>,
         /// The testcase name.
         name: String,
-        /// What its simulation does with its threads.
+        /// The state of its threads.
         state: ThreadState,
     },
     /// The simulator of a testcase is about to be spawned.
@@ -258,12 +293,13 @@ pub enum WorkspaceEventKind {
         name: String,
         /// The simulator output file.
         output_path: Utf8PathBuf,
-        /// Whether the simulation starts paused: the effective GUI mode of the testcase, after
-        /// merging the requests of the operation and after the rule that a GUI pattern
-        /// matching several testcases runs them without GUI mode.
+        /// Whether the simulation starts paused (GUI mode).
+        ///
+        /// This is the effective mode, after the requests of the operation were merged.
+        /// A request for GUI mode has no effect if its pattern matches several testcases.
         gui: bool,
     },
-    /// A testcase finished, failed to start, or was cancelled.
+    /// A testcase finished, failed to start, or was canceled.
     TestFinished {
         /// The tags of the simulate operation.
         tags: Vec<RequestTag>,
@@ -271,22 +307,22 @@ pub enum WorkspaceEventKind {
         name: String,
         /// How it ended.
         outcome: TestOutcome,
-        /// The simulator output file (`output.txt`). For a test cancelled before it started,
-        /// the file belongs to an earlier run, if any.
-        output_path: Utf8PathBuf,
-        /// How long the simulator ran.
+        /// The simulator output file (`output.txt`).
         ///
-        /// Zero if it never started.
+        /// If the test was canceled before it started, the file belongs to an earlier run, or
+        /// doesn't exist.
+        output_path: Utf8PathBuf,
+        /// How long the simulator ran; zero if it didn't start.
         duration: Duration,
-        /// The seed of the run, 16 hex digits; `None` if the simulator didn't start.
+        /// The seed of the run, or `None` if the simulator didn't start.
         seed: Option<String>,
-        /// The digest of `output.txt`, for a failed test whose file could be read.
+        /// The digest, if the test failed and its run summary or `output.txt` could be read.
         digest: Option<TestDigest>,
-        /// The wave file of a passed or failed run that wrote one (the run option `wave`).
+        /// The wave file, if the run passed or failed and wrote one (the run option `wave`).
         wave_path: Option<Utf8PathBuf>,
-        /// The assertion counts of a passed or failed run of a design with assertions.
+        /// The assertion counts, if the run passed or failed and its design has assertions.
         assertions: Option<Box<AssertionResults>>,
-        /// The counts of the constructs that a passed or failed run skipped.
+        /// The counts of the skipped constructs, if the run passed or failed and skipped any.
         skipped: Option<Box<SkippedResults>>,
     },
     /// All testcases of a simulate operation are done.
@@ -296,10 +332,11 @@ pub enum WorkspaceEventKind {
         /// The number of testcases per outcome.
         counts: TestCounts,
     },
-    /// Another process locked `risim-out/` after it was deleted or replaced, so the workspace
-    /// closed; this is its last event.
+    /// Another process has locked `risim-out/` after it was deleted or replaced, so the workspace
+    /// closes.
     ///
-    /// The fields are those of [`OpenError::Locked`], which opening the workspace again would
+    /// This is its last event.
+    /// The fields are the same as in [`OpenError::Locked`], which opening the workspace again would
     /// return.
     OutputTaken {
         /// The lock file.
@@ -309,10 +346,11 @@ pub enum WorkspaceEventKind {
     },
 }
 
-/// A handle to an open workspace; cheap to clone.
+/// A handle to an open workspace, which is cheap to clone.
 ///
-/// Dropping all handles doesn't cancel anything: the workspace finishes its operations and then
-/// closes itself. [`close`](Self::close) cancels them and closes it right away.
+/// Dropping all handles doesn't cancel anything: the workspace finishes its operations, and then
+/// closes itself.
+/// [`close`](Self::close) cancels the operations and closes the workspace right away.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     root: Arc<Utf8Path>,
@@ -321,12 +359,12 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// The workspace root.
+    /// Returns the workspace root.
     pub fn root(&self) -> &Utf8Path {
         &self.root
     }
 
-    /// The current state.
+    /// Returns the current state.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         Arc::clone(&self.snapshot.borrow())
     }
@@ -339,17 +377,22 @@ impl Workspace {
 
     /// Compiles the files that the testbenches need.
     ///
-    /// `max_parallel` limits the compile processes of the request, in addition to the limit of
-    /// the [`Runtime`]. Merged requests use the smallest limit.
+    /// `max_parallel` limits the compile processes of the request, in addition to the limit of the
+    /// [`Runtime`].
+    /// If requests are merged, the smallest limit applies.
     pub fn compile(&self, tag: Option<RequestTag>, max_parallel: Option<NonZeroUsize>) {
         self.send(Command::Compile { tag, max_parallel });
     }
 
-    /// Compiles, then runs the testcases matching `requests`.
+    /// Compiles, and then runs the testcases that match `requests`.
     ///
-    /// `max_parallel` limits the compile and simulation processes of the request, and `threads`
-    /// the simulation threads of its simulations together (the operation's thread cap), in
-    /// addition to the limits of the [`Runtime`]. Merged requests use the smallest limits.
+    /// Two limits apply in addition to those of the [`Runtime`]:
+    ///
+    /// - `max_parallel` limits the compile and simulation processes of the request.
+    /// - `threads` limits the simulation threads that its simulations use together (the *thread
+    ///   cap*).
+    ///
+    /// If requests are merged, the smallest limits apply.
     pub fn simulate(
         &self,
         requests: Vec<SimulationRequest>,
@@ -372,20 +415,31 @@ impl Workspace {
 
     /// Cancels what the request with `tag` asked for.
     ///
-    /// An operation whose only tag is `tag` is cancelled like by [`cancel_all`](Self::cancel_all).
-    /// An operation that has other tags too keeps running for them and loses `tag`; for `tag`,
-    /// the operation ends right away: with
-    /// [`CompileFinished`](WorkspaceEventKind::CompileFinished) without success during its compile,
-    /// or with [`SimulationFinished`](WorkspaceEventKind::SimulationFinished) counting its
-    /// unfinished tests as cancelled afterwards. Operations without `tag` aren't affected.
+    /// If `tag` is the only tag of an operation, the operation is canceled as by
+    /// [`cancel_all`](Self::cancel_all).
+    ///
+    /// If the operation has other tags, too, it loses `tag` and keeps running for the other
+    /// requests.
+    /// For `tag`, it ends right away:
+    ///
+    /// - while it is queued or compiles, with
+    ///   [`CompileFinished`](WorkspaceEventKind::CompileFinished) without success
+    /// - while it runs its tests, with
+    ///   [`SimulationFinished`](WorkspaceEventKind::SimulationFinished), which counts the
+    ///   unfinished tests as canceled
+    ///
+    /// Operations without `tag` aren't affected.
     pub fn cancel(&self, tag: RequestTag) {
         self.send(Command::Cancel(tag));
     }
 
-    /// Cancels everything, waits for the processes to end, saves the state and releases the
-    /// lock. Other handles of the workspace stop working.
+    /// Cancels everything, and closes the workspace.
     ///
-    /// A workspace that lost `risim-out/` saves nothing, and only unlocks its lock.
+    /// The workspace waits for its processes to end, saves its state, and releases the lock before
+    /// this method returns.
+    /// Other handles of the workspace stop working.
+    ///
+    /// A workspace that has lost `risim-out/` saves nothing, and only unlocks its lock.
     pub async fn close(self) {
         let (reply, done) = oneshot::channel();
         self.send(Command::Close(reply));
@@ -394,7 +448,7 @@ impl Workspace {
     }
 }
 
-/// Opens a workspace (see [`Runtime::open_workspace`]).
+/// Opens a workspace; see [`Runtime::open_workspace`].
 pub(crate) async fn open(
     runtime: Runtime,
     root: &Utf8Path,
@@ -459,8 +513,8 @@ struct Opened {
     results: ResultStore,
 }
 
-/// Reads the configuration, locks `risim-out/` for `owner`, extracts the builtins, loads the
-/// stored state and loads the project.
+/// Reads the configuration, locks `risim-out/` for `owner`, extracts the builtins, and loads the
+/// stored state and the project.
 fn prepare(
     root: Utf8PathBuf,
     layout: OutputLayout,
@@ -513,20 +567,24 @@ fn prepare(
     })
 }
 
-/// `risim-out/`, opened again after it was deleted or replaced while the workspace was open.
+/// The new lock and the results of a `risim-out/` that was opened again.
 struct Reopened {
     lock: OutputLock,
     results: ResultStore,
 }
 
-/// Locks `risim-out/` again for `owner`, starts its compile state over, extracts the builtins
-/// and [attaches](OutputLayout::attach) `layout`.
+/// Sets `risim-out/` up again after it was deleted or replaced while the workspace was open.
 ///
-/// What is left of the directory, or what the operations that ran without the lock wrote to a
-/// new one, doesn't match the compile state.
-/// The state file and the libraries are deleted, so that the next compile compiles everything.
-/// The test results are read from the directory, as on open.
-/// A workspace root that is gone isn't created again.
+/// The function locks the directory for `owner`, extracts the builtins, and
+/// [attaches](OutputLayout::attach) `layout`.
+/// The test results are read from the directory, as when a workspace is opened.
+///
+/// The function deletes the state file and the libraries, so that the next compile compiles
+/// everything.
+/// They may be the rest of the old directory, or operations may have written them into a new one
+/// without the lock, so they don't match the compile state.
+///
+/// If the workspace root is gone, the function fails instead of creating it again.
 fn reopen_output(layout: &OutputLayout, owner: &str) -> Result<Reopened, OpenError> {
     if let Some(workspace_root) = layout.root().parent()
         && !workspace_root.is_dir()
@@ -573,7 +631,7 @@ mod tests {
         let temp = TempRoot::new();
         let layout = OutputLayout::new(&temp.root);
         let (lost, _) = OutputLock::acquire(&layout, "first").unwrap();
-        // What the operations without the lock wrote to a recreated directory.
+        // Operations that ran without the lock have written these files into a new directory.
         fs::remove_dir_all(layout.root()).unwrap();
         fs::create_dir_all(layout.root()).unwrap();
         CompileState::default().save(&layout).unwrap();
@@ -592,7 +650,7 @@ mod tests {
         assert!(layout.builtins_root().join(builtins::hash()).is_dir());
         assert!(results.snapshot().is_empty());
 
-        // Locked by another process in the meantime.
+        // Another process has locked the directory in the meantime.
         let error = reopen_output(&layout, "third").err();
         assert!(
             matches!(&error, Some(OpenError::Locked { owner: Some(owner), .. }) if owner == "second"),
@@ -600,7 +658,7 @@ mod tests {
         );
         lock.release();
 
-        // The whole workspace was deleted: it isn't created again.
+        // If the whole workspace was deleted, it isn't created again.
         let gone = TempRoot::new();
         let gone_layout = OutputLayout::new(&gone.root.join("workspace"));
         let gone_error = reopen_output(&gone_layout, "fourth").err();

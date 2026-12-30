@@ -2,19 +2,25 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Collecting, reading and parsing the source files of a project.
+//! Collecting, reading, and parsing the source files of a project.
 //!
-//! Replaces the globbing of `ui/common.py`, the file reading of `ostools.py` and the caching of
-//! `cached.py`:
+//! [`build_project`] turns a [`ProjectSpec`] into a [`Project`] in three steps:
 //!
-//! - [`collect`] expands the file patterns of a [`ProjectSpec`], sorts the files by their
-//!   extension ([`FileKind`]), and adds the builtin libraries.
-//! - [`SourceCache`] reads, hashes and parses VHDL files, reusing earlier results while a file's
-//!   modification time and size, or its contents, stay the same; a file with directives of the
-//!   conditional analysis is parsed for each of its [`ConditionalSettings`], without the text that
-//!   they exclude. Its [`SvScanCache`] scans SystemVerilog and Verilog files with the
-//!   `verilog_parser`, with their libraries' options.
-//! - [`build_project`] combines both into a [`Project`].
+//! 1. [`collect`] expands the file patterns of the spec, determines the kind of each file from its
+//!    extension ([`FileKind`]), and adds the built-in libraries.
+//! 2. The [`SourceCache`] reads and parses the VHDL files. Its [`SvScanCache`] scans the
+//!    SystemVerilog and Verilog files with the [`verilog_parser`](crate::verilog_parser).
+//! 3. The results become the files of the [`Project`].
+//!
+//! The cache reuses the parse result of a VHDL file if the contents of the file are unchanged.
+//! If its modification time and size are unchanged, the cache assumes this without reading the
+//! file.
+//! The result of a file with conditional analysis directives also depends on its
+//! [`ConditionalSettings`], which decide what text is excluded.
+//! Such a file has one result for each of the settings that it is parsed with.
+//!
+//! This module replaces the globbing of VUnit's `ui/common.py`, the file reading of `ostools.py`,
+//! and the caching of `cached.py`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -63,7 +69,7 @@ mod sv_scan;
 
 pub use self::sv_scan::SvScanCache;
 
-/// The directory below the workspace root that holds all generated files.
+/// The directory in the workspace root that contains all generated files.
 pub const OUTPUT_DIR: &str = "risim-out";
 
 /// The blake3 hash of a file's raw contents.
@@ -90,8 +96,11 @@ impl fmt::Debug for ContentHash {
     }
 }
 
-/// What a file is, by its extension: VUnit's copy of hydrolyze's table (`hydrolyze::FileKind`),
-/// which riSim's tests check against it.
+/// The kind of a file, which its extension determines.
+///
+/// The table of extensions is a copy of the one in hydrolyze (`hydrolyze::FileKind`), because this
+/// crate doesn't depend on hydrolyze.
+/// A test in `risim-lsp` checks that they agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileKind {
     /// A VHDL source: `.vhd`, `.vhdl`, or `.vho`.
@@ -100,15 +109,15 @@ pub enum FileKind {
     SystemVerilog,
     /// A Verilog source, `.v` or `.vo`.
     Verilog,
-    /// An include file, `.svh` or `.vh`, which is read only where a source includes it.
+    /// An include file, `.svh` or `.vh`, which isn't compiled on its own.
     Header,
-    /// A file of the SystemVerilog family that isn't compiled, for the reason.
+    /// A file of the SystemVerilog family that riSim can't compile, with the reason.
     Skipped(SkipReason),
 }
 
-/// Why a [`FileKind::Skipped`] file isn't compiled.
+/// The reason why a [`FileKind::Skipped`] file isn't compiled.
 ///
-/// It displays as an adjective of "files": "encrypted", "Verilog-AMS".
+/// Its [`Display`](fmt::Display) text is an adjective for the word "files", such as "encrypted".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SkipReason {
     /// An encrypted source, `.svp` or `.vp`.
@@ -142,8 +151,10 @@ impl FileKind {
         ("vams", Self::Skipped(SkipReason::VerilogAms)),
     ];
 
-    /// Returns the kind that the extension of `path` stands for, compared case-insensitively, or
-    /// `None` for any other extension and for a path without one.
+    /// Returns the kind of the file `path`, or `None` if its extension isn't in
+    /// [`Self::EXTENSIONS`].
+    ///
+    /// The case of the extension doesn't matter.
     pub fn from_path(path: &Utf8Path) -> Option<Self> {
         let extension = path.extension()?;
         Self::EXTENSIONS
@@ -157,8 +168,11 @@ impl FileKind {
         matches!(self, Self::SystemVerilog | Self::Verilog)
     }
 
-    /// The keywords that a SystemVerilog or Verilog source starts with unless the `keywords`
-    /// option says otherwise, as a version of [`KEYWORD_VERSIONS`](crate::spec::KEYWORD_VERSIONS).
+    /// The default keywords of a SystemVerilog or Verilog source, which the option `keywords` can
+    /// override.
+    ///
+    /// The value is one of [`KEYWORD_VERSIONS`](crate::spec::KEYWORD_VERSIONS).
+    /// Files of other kinds have none.
     pub const fn default_keywords(self) -> Option<&'static str> {
         match self {
             Self::SystemVerilog => Some("1800-2023"),
@@ -167,8 +181,9 @@ impl FileKind {
         }
     }
 
-    /// The keywords that the scanner reads a SystemVerilog or Verilog source with: those of
-    /// `keywords`, else those of the kind.
+    /// Returns the keywords with which the scanner reads a SystemVerilog or Verilog source.
+    ///
+    /// `keywords` is the value of the option `keywords`; without it, the kind decides.
     fn keyword_set(self, keywords: Option<KeywordVersion>) -> KeywordSet {
         let version = keywords
             .map(KeywordVersion::text)
@@ -187,9 +202,10 @@ impl FileKind {
 pub struct CollectedFile {
     /// The absolute path.
     pub path: Utf8PathBuf,
-    /// The kind, a VHDL, SystemVerilog, or Verilog source.
+    /// The kind, which is always VHDL, SystemVerilog, or Verilog.
     pub kind: FileKind,
-    /// The standard of a VHDL file if its pattern names one, else `None` for the library's.
+    /// The standard of a VHDL file if one of its patterns sets it; otherwise, `None`, which stands
+    /// for the standard of the library.
     pub vhdl_standard: Option<VhdlStandard>,
 }
 
@@ -198,19 +214,23 @@ pub struct CollectedFile {
 pub struct CollectedLibrary {
     /// The library name.
     pub name: String,
-    /// The standard of the library's VHDL files that don't have their own.
+    /// The standard of the VHDL files for which no pattern sets another one.
     pub vhdl_standard: VhdlStandard,
-    /// For a precompiled library, its directory.
+    /// The directory of a precompiled library, or `None` for a library with sources.
     pub external_path: Option<Utf8PathBuf>,
-    /// The source files, without duplicates, in the order of their patterns: VHDL,
-    /// SystemVerilog, and Verilog files, without include files and skipped files.
+    /// The source files of all three languages, in the order of their patterns and without
+    /// duplicates.
+    ///
+    /// Include files and skipped files aren't in the list.
     pub files: Vec<CollectedFile>,
-    /// The effective options of the library's files: [`Options::for_builtins`] of the project's
-    /// for the builtin libraries (also for files added to `vunit_lib`),
-    /// [`Options::for_library`] for user libraries, with the include directories resolved
-    /// against the workspace root, and the default for precompiled ones.
-    /// A user library with SystemVerilog or Verilog files searches VUnit's include directory
-    /// (`verilog/include` of the builtins) before its own include directories, as VUnit does.
+    /// The options that apply to the library's files.
+    ///
+    /// - A user library has the options [`Options::for_library`], with the include directories
+    ///   resolved against the workspace root. If it has SystemVerilog or Verilog files, VUnit's own
+    ///   include directory ([`BUILTIN_INCLUDE_DIR`]) comes before the others, as in VUnit.
+    /// - The built-in libraries have the options [`Options::for_builtins`]. This includes the files
+    ///   that the project adds to `vunit_lib`.
+    /// - A precompiled library has the default options.
     pub options: Options,
 }
 
@@ -224,25 +244,25 @@ impl CollectedLibrary {
 /// The libraries of a project with their files.
 #[derive(Debug, Clone, Default)]
 pub struct Collected {
-    /// Builtin libraries first, then the libraries of the spec.
+    /// The built-in libraries, followed by the libraries of the spec.
     pub libraries: Vec<CollectedLibrary>,
-    /// Problems with the spec: invalid libraries and patterns, unsupported features.
+    /// Problems with the spec, such as invalid libraries and patterns, or unsupported features.
     pub config_diagnostics: Vec<Diagnostic>,
-    /// Problems with files: unsupported file types.
+    /// Warnings about files that are skipped because of their type.
     pub project_diagnostics: Vec<Diagnostic>,
 }
 
-/// The directory of VUnit's SystemVerilog include files below the builtins directory.
+/// The directory of VUnit's SystemVerilog include files, relative to the directory of the built-in
+/// files.
 pub const BUILTIN_INCLUDE_DIR: &str = "verilog/include";
 
-/// Expands the patterns of `spec` relative to `root`, and adds the builtin libraries, whose
-/// files are expected in `builtins_dir` (see [`builtins::extract`]).
+/// Expands the file patterns of `spec` relative to `root`, and adds the built-in libraries.
 ///
-/// Include files (`.svh`, `.vh`) that a pattern matches are left out without a warning;
-/// skipped files (`.svp`, `.vp`, `.vams`) and files of unknown extensions get one.
-/// The builtins depend on the user libraries, since a project with SystemVerilog or Verilog
-/// files gets VUnit's SystemVerilog package, so they are selected after them, and still come
-/// first.
+/// The files of the built-in libraries are expected in `builtins_dir`; see [`builtins::extract`].
+///
+/// If a pattern matches a skipped file (`.svp`, `.vp`, or `.vams`) or a file with an unknown
+/// extension, the file is left out with a warning.
+/// Include files (`.svh` and `.vh`) are left out without a warning.
 pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> Collected {
     let mut collected = Collected::default();
     let excluded = root.join(OUTPUT_DIR);
@@ -250,9 +270,9 @@ pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> 
     let (libraries, include_osvvm) = valid_libraries(spec, &mut collected.config_diagnostics);
 
     let mut user_libraries = Vec::new();
-    // The files of a user library `vunit_lib`, which go into the builtin one.
+    // The files of a user library `vunit_lib`, which are added to the built-in library.
     let mut vunit_lib_files = Vec::new();
-    // The include directories that don't exist, so that each gets one warning.
+    // The missing include directories that already have a warning.
     let mut missing_dirs = FxHashSet::default();
     for library in libraries {
         match library {
@@ -264,7 +284,7 @@ pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> 
             } => {
                 let library_files = collect_files(root, files, &excluded, &mut collected);
                 if name.eq_ignore_ascii_case(builtins::VUNIT_LIB) {
-                    // Like `ui.library("vunit_lib").add_source_files(…)` in VUnit.
+                    // VUnit does the same for `ui.library("vunit_lib").add_source_files(…)`.
                     if vhdl_standard.is_some_and(|standard| standard != spec.vhdl_standard) {
                         collected.config_diagnostics.push(Diagnostic::error(format!(
                             "library '{name}' must use the project's VHDL standard"
@@ -288,7 +308,7 @@ pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> 
                     ),
                 };
                 if collected_library.has_sv() {
-                    // `add_verilog_include_dir`: VUnit's directory comes first.
+                    // As with VUnit's `add_verilog_include_dir`, VUnit's own directory comes first.
                     let builtin = IncludeDir::new(builtins_dir.join(BUILTIN_INCLUDE_DIR));
                     collected_library
                         .options
@@ -317,6 +337,8 @@ pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> 
         }
     }
 
+    // The built-in libraries are selected last, because VUnit's SystemVerilog package is needed
+    // only if the project has SystemVerilog or Verilog files.
     let has_sv = user_libraries.iter().any(CollectedLibrary::has_sv)
         || vunit_lib_files.iter().any(|file| file.kind.is_sv());
     let selection = builtins::select(spec.vhdl_standard, &spec.features, include_osvvm, has_sv);
@@ -353,13 +375,12 @@ pub fn collect(root: &Utf8Path, spec: &ProjectSpec, builtins_dir: &Utf8Path) -> 
 
 /// Expands the patterns `files` of a library, and returns its source files without duplicates.
 ///
-/// A file's place in the order comes from the first pattern that matches it, and its standard from
-/// any pattern with one; two patterns that give a file different standards are an error, and the
-/// first one counts.
+/// If several patterns match a file, the first one determines the file's place in the order.
+/// The standard of a VHDL file can come from any of them.
+/// If two patterns set different standards, this is an error, and the first one applies.
 ///
-/// Include files are left out silently; skipped files and files of unknown extensions get a
-/// warning in the project diagnostics of `collected`, and problems with patterns go to its
-/// configuration diagnostics.
+/// Problems with patterns are added to the configuration diagnostics of `collected`.
+/// Skipped files and files with unknown extensions are added to its project diagnostics.
 fn collect_files(
     root: &Utf8Path,
     files: &[FilePattern],
@@ -367,11 +388,13 @@ fn collect_files(
     collected: &mut Collected,
 ) -> Vec<CollectedFile> {
     let mut library_files: Vec<CollectedFile> = Vec::new();
-    // The index of each file in `library_files`, and the pattern that its standard comes from.
+    // The index of each file in `library_files`.
     let mut indices: FxHashMap<Utf8PathBuf, usize> = FxHashMap::default();
+    // For each file, by its index, the pattern that set its standard.
     let mut standards: FxHashMap<usize, &FilePattern> = FxHashMap::default();
     for pattern in files {
-        // One error per pair of patterns, which can share many files.
+        // The earlier patterns that contradict this one.
+        // Each gets only one error, because the two can have many files in common.
         let mut contradicted: Vec<&str> = Vec::new();
         let paths = expand_pattern(root, pattern, excluded, &mut collected.config_diagnostics);
         for path in paths {
@@ -416,12 +439,15 @@ fn collect_files(
     library_files
 }
 
-/// Returns the effective options of a user library whose own options are `library`, with
-/// `project` as the project's ([`Options::for_library`]).
+/// Returns the options that apply to a user library ([`Options::for_library`]).
 ///
-/// The include directories are resolved against `root`; a directory that doesn't exist stays,
-/// since it may be created later, and gives a warning in `diagnostics` unless it is in
-/// `missing_dirs` already, as it is for the project's directories after the first library.
+/// `library` contains the options that the library sets itself, and `project` those of the project.
+/// The include directories are resolved against `root`.
+///
+/// A missing include directory causes a warning, but stays in the options, because it may be
+/// created later.
+/// `missing_dirs` contains the directories that already have a warning.
+/// This matters for the directories of the project, which many libraries can share.
 fn library_options(
     root: &Utf8Path,
     project: &Options,
@@ -448,9 +474,12 @@ fn library_options(
     options
 }
 
-/// Returns the libraries of `spec` with valid names, and whether the builtin OSVVM library is
-/// needed. A user library named `osvvm` replaces the builtin one; the files of a library named
-/// `vunit_lib` are added to the builtin one, which can't be replaced by a precompiled library.
+/// Returns the libraries of `spec` with valid names, and whether the built-in OSVVM library is
+/// needed.
+///
+/// A user library named `osvvm` replaces the built-in one.
+/// A library named `vunit_lib` can't replace the built-in one, so a precompiled library with this
+/// name is an error.
 fn valid_libraries<'spec>(
     spec: &'spec ProjectSpec,
     diagnostics: &mut Vec<Diagnostic>,
@@ -483,7 +512,7 @@ fn valid_libraries<'spec>(
     (libraries, include_osvvm)
 }
 
-/// Expands one pattern; problems are added to `diagnostics`.
+/// Expands one pattern, and adds its problems to `diagnostics`.
 fn expand_pattern(
     root: &Utf8Path,
     pattern: &FilePattern,
@@ -514,10 +543,10 @@ fn is_glob_component(component: &str) -> bool {
     component.contains(['*', '?', '[', '{'])
 }
 
-/// Splits `pattern` into its base directory, the longest prefix without glob characters
-/// resolved against `root`, and the remaining components.
+/// Splits `pattern` into its base directory and the remaining components.
 ///
-/// Without glob components, the base is the file the pattern names.
+/// The base directory is the longest prefix without glob characters, resolved against `root`.
+/// If the pattern has no glob characters, the base is the file that the pattern names.
 pub(crate) fn split_pattern<'pattern>(
     root: &Utf8Path,
     pattern: &'pattern str,
@@ -539,11 +568,13 @@ pub(crate) fn split_pattern<'pattern>(
     (normalize(&base), glob_components)
 }
 
-/// Returns the files matching `pattern`, sorted, with `excluded` and `.git` directories
-/// skipped.
+/// Returns the files that match `pattern`, sorted by name within each directory.
 ///
-/// The walk starts at the longest directory prefix without glob characters. It is recursive
-/// only if the pattern contains `**`.
+/// The search starts at the longest directory prefix without glob characters.
+/// It visits subdirectories without a limit only if the pattern contains `**`.
+///
+/// The directory `excluded`, `.git` directories, and the output directories of nested workspaces
+/// are skipped.
 ///
 /// # Errors
 ///
@@ -564,7 +595,8 @@ pub fn expand_glob(
                 .compile_matcher(),
         )
     };
-    // The output directories of nested workspaces hold extracted builtins too.
+    // The output directory of a nested workspace contains extracted built-in files too.
+    // Its lock file distinguishes it from an ordinary directory with this name.
     let is_excluded = |path: &Utf8Path| {
         path.starts_with(excluded)
             || path.file_name() == Some(".git")
@@ -618,7 +650,7 @@ pub fn expand_glob(
     Ok(paths)
 }
 
-/// Removes `.` components and resolves `..` lexically, without following symlinks.
+/// Removes `.` components, and resolves `..` components without looking at symlinks.
 pub fn normalize(path: &Utf8Path) -> Utf8PathBuf {
     let mut normalized = Utf8PathBuf::new();
     for component in path.components() {
@@ -641,7 +673,7 @@ pub fn normalize(path: &Utf8Path) -> Utf8PathBuf {
     normalized
 }
 
-/// A read, hashed and parsed VHDL file.
+/// A VHDL file after reading and parsing.
 #[derive(Debug, Clone)]
 pub struct LoadedFile {
     /// The hash of the raw contents.
@@ -653,8 +685,10 @@ pub struct LoadedFile {
 /// The parse result of a VHDL file, or why it can't be read.
 pub type LoadResult = Result<Arc<LoadedFile>, Arc<io::Error>>;
 
-/// What tells the parse results of a file apart: the hash of its [`ConditionalSettings`] if it has
-/// directives of the conditional analysis, else `None`, so that nearly all files have one result.
+/// The key that distinguishes the parse results of a file.
+///
+/// For a file with conditional analysis directives, it is the hash of the [`ConditionalSettings`].
+/// Other files have the key `None`, because one result is enough for them.
 type Variant = Option<ContentHash>;
 
 #[derive(Debug, Clone)]
@@ -662,12 +696,12 @@ struct CacheEntry {
     modified: Option<SystemTime>,
     size: u64,
     content_hash: ContentHash,
-    /// The parse results of the contents.
+    /// The parse results of these contents.
     variants: BTreeMap<Variant, Arc<LoadedFile>>,
 }
 
 impl CacheEntry {
-    /// The parse result for the settings with the hash `settings`.
+    /// Returns the parse result for the settings with the hash `settings`.
     fn variant(&self, settings: ContentHash) -> Option<&Arc<LoadedFile>> {
         self.variants
             .get(&None)
@@ -675,7 +709,7 @@ impl CacheEntry {
     }
 }
 
-/// A cache entry in `parse_cache.json`, as it is read.
+/// A cache entry of `parse_cache.json` for reading.
 #[derive(Deserialize)]
 struct PersistedEntry {
     modified: Option<FileTime>,
@@ -684,8 +718,10 @@ struct PersistedEntry {
     variants: Vec<(Variant, Result<VhdlDesignFile, ParseError>)>,
 }
 
-/// A cache entry in `parse_cache.json`, as it is written. Serializes like [`PersistedEntry`]
-/// without copying the parse result.
+/// A cache entry of `parse_cache.json` for writing.
+///
+/// It has the same JSON form as [`PersistedEntry`], but borrows the parse results instead of
+/// copying them.
 #[derive(Serialize)]
 struct PersistedEntryRef<'cache> {
     modified: Option<FileTime>,
@@ -694,7 +730,7 @@ struct PersistedEntryRef<'cache> {
     variants: Vec<(Variant, Result<&'cache VhdlDesignFile, &'cache ParseError>)>,
 }
 
-/// `parse_cache.json`, with `Files` mapping each path to its entry.
+/// The contents of `parse_cache.json`, where `Files` maps each path to its entry.
 #[derive(Serialize, Deserialize)]
 struct PersistedCache<Files> {
     parser_version: u32,
@@ -703,10 +739,10 @@ struct PersistedCache<Files> {
 
 const PARSE_CACHE_VERSION: u32 = 2;
 
-/// Parse results of files, kept between loads of a project.
+/// The parse results of files, which are kept between loads of a project.
 ///
-/// The VHDL parse results can be persisted ([`save`](Self::save)); the scans of SystemVerilog
-/// and Verilog files are kept in memory only.
+/// The results of VHDL files can be written to disk with [`save`](Self::save).
+/// Those of SystemVerilog and Verilog files are kept only in memory.
 #[derive(Debug, Clone, Default)]
 pub struct SourceCache {
     entries: FxHashMap<Utf8PathBuf, CacheEntry>,
@@ -719,16 +755,19 @@ impl SourceCache {
         Self::default()
     }
 
-    /// Loads the VHDL files `files`, each with the settings of its conditional analysis, in
-    /// parallel, reusing cached results where possible, and returns the results in the same order.
+    /// Loads VHDL files in parallel, and returns the results in the order of `files`.
     ///
-    /// A path may occur several times, as for a file of two libraries; it is read once.
-    /// The cache keeps only the given paths and settings afterwards.
-    /// A file that can't be read keeps its entry, so that its parse result is reused if it comes
-    /// back with the same contents, like the builtins extracted again into a recreated
-    /// `risim-out/`.
+    /// Each file is given with the settings of its conditional analysis.
+    /// A path may occur several times, because a file can belong to several libraries.
+    /// It is read only once.
+    ///
+    /// Afterwards, the cache contains only the results for the given paths and settings.
+    /// If a file can't be read, its old entry stays, so that the result can be reused if the file
+    /// comes back with the same contents.
+    /// This happens, for example, when `risim-out/` is deleted and the built-in files are extracted
+    /// again.
     pub fn load(&mut self, files: &[(Utf8PathBuf, Arc<ConditionalSettings>)]) -> Vec<LoadResult> {
-        // Hashes the settings once each: the files of a library share them.
+        // The files of a library share their settings, so each settings object is hashed only once.
         let mut hashes: Vec<(&Arc<ConditionalSettings>, ContentHash)> = Vec::new();
         let mut settings_of: FxHashMap<&Utf8PathBuf, BTreeMap<ContentHash, &ConditionalSettings>> =
             FxHashMap::default();
@@ -775,10 +814,10 @@ impl SourceCache {
         loaded
     }
 
-    /// Reads a cache written by [`save`](Self::save).
+    /// Reads a cache that [`save`](Self::save) has written.
     ///
-    /// A missing or invalid file, or one written by another parser version, gives an empty
-    /// cache.
+    /// The cache is empty if the file is missing or invalid, or if another version of the parser
+    /// wrote it.
     pub fn load_persisted(path: &Utf8Path) -> Self {
         let Some(persisted) = store::read_json::<
             PersistedCache<BTreeMap<Utf8PathBuf, PersistedEntry>>,
@@ -851,8 +890,10 @@ impl SourceCache {
     }
 }
 
-/// Reads the VHDL file `path` and parses it with each of `settings`, which are given by their
-/// hashes, unless `cached` has the result for the same contents.
+/// Reads the VHDL file `path`, and parses it with each of `settings`, which have their hashes as
+/// keys.
+///
+/// Results in `cached` are reused if they are for the same contents.
 fn load_file(
     path: &Utf8Path,
     settings: &BTreeMap<ContentHash, &ConditionalSettings>,
@@ -904,24 +945,27 @@ fn load_file(
     })
 }
 
-/// A project built from a spec, with the problems found on the way.
+/// A project that was built from a spec, with the problems that were found on the way.
 #[derive(Debug, Clone)]
 pub struct LoadedProject {
     /// The project.
     pub project: Project,
     /// Problems with the spec.
     pub config_diagnostics: Vec<Diagnostic>,
-    /// Problems with files: unsupported types, read and parse failures, duplicate units.
+    /// Problems with files, such as unsupported types, read and parse errors, and duplicate units.
     pub project_diagnostics: Vec<Diagnostic>,
 }
 
-/// Collects, loads, parses, and scans the sources of `spec` and builds the project.
+/// Builds the project of `spec`: collects its files, parses or scans them, and adds them to a
+/// [`Project`].
 ///
-/// The SystemVerilog and Verilog files of a library are scanned with its options: those of a
-/// library whose files form one compilation unit in order, each with the macros that the
-/// previous one leaves, the others each on their own.
-/// The conditional analysis of the VHDL files takes the identifiers of their library's options,
-/// and those of the tool from `tool`.
+/// Each file is parsed or scanned with the options of its library.
+/// `tool` contains the conditional analysis identifiers that describe the tool; the library's
+/// options can define others.
+///
+/// If the SystemVerilog and Verilog files of a library form one compilation unit, they are scanned
+/// in order, and each file starts with the macros that the previous one leaves.
+/// Otherwise, they are scanned independently of each other.
 pub fn build_project(
     root: &Utf8Path,
     spec: &ProjectSpec,
@@ -937,8 +981,9 @@ pub fn build_project(
     project.set_integer_width(spec.integer_width());
     let mut config_diagnostics = collected.config_diagnostics;
     let mut project_diagnostics = collected.project_diagnostics;
-    // The files with a reported problem: a file in two libraries is read once, so its problems are
-    // reported once. It can fail to parse in one of them only, by its conditional analysis.
+    // The files with a reported problem.
+    // A file can be in several libraries, but its problems are reported only once.
+    // With conditional analysis, it is possible that only a later library has the problem.
     let mut reported: FxHashSet<&Utf8Path> = FxHashSet::default();
     for (index, library) in collected.libraries.iter().enumerate() {
         let library_id = match project.add_library(
@@ -1019,8 +1064,9 @@ pub fn build_project(
     }
 }
 
-/// Loads the VHDL files of `libraries` with `cache`, and returns the results by the index of the
-/// library and the path.
+/// Loads the VHDL files of `libraries` with `cache`.
+///
+/// The keys of the result are the index of the library and the path.
 fn load_vhdl_files<'a>(
     libraries: &'a [CollectedLibrary],
     tool: &ToolIdentifiers,
@@ -1045,14 +1091,16 @@ fn load_vhdl_files<'a>(
     keys.into_iter().zip(cache.load(&files)).collect()
 }
 
-/// Scans the SystemVerilog and Verilog files of the source libraries of `libraries` with
-/// `cache`, and returns the results by the index of the library and the path.
+/// Scans the SystemVerilog and Verilog files of `libraries` with `cache`.
+///
+/// Precompiled libraries are left out.
+/// The keys of the result are the index of the library and the path.
 fn scan_sv_files<'a>(
     libraries: &'a [CollectedLibrary],
     cache: &mut SvScanCache,
 ) -> FxHashMap<(usize, &'a Utf8Path), io::Result<sv_scan::ScannedFile>> {
     let mut chains = Vec::new();
-    // The library and the paths of each chain.
+    // For each chain, the index of the library and the paths of the files.
     let mut chain_files: Vec<(usize, Vec<&Utf8Path>)> = Vec::new();
     for (index, library) in libraries.iter().enumerate() {
         if library.external_path.is_some() || !library.has_sv() {
@@ -1102,7 +1150,7 @@ fn scan_sv_files<'a>(
         .collect()
 }
 
-/// The macros of the `defines` of `options`, which every compilation unit starts with.
+/// Returns the macros of the option `defines`, with which every compilation unit starts.
 fn initial_defines(options: &Options) -> Defines {
     let mut defines = Defines::new();
     for (name, define) in &options.defines {
@@ -1186,10 +1234,10 @@ mod tests {
         workspace.write("risim-out/builtins/x/b.vhd", "");
         workspace.write(".git/c.vhd", "");
         workspace.write("sub/.git/d.vhd", "");
-        // The output directory of a nested workspace, recognized by its lock file.
+        // The output directory of a nested workspace is recognized by its lock file.
         workspace.write("nested/risim-out/.lock", "");
         workspace.write("nested/risim-out/builtins/x/e.vhd", "");
-        // Without a lock file, a directory named like it is an ordinary directory.
+        // Without a lock file, a directory with this name is an ordinary directory.
         workspace.write("other/risim-out/f.vhd", "");
         assert_eq!(
             glob(&workspace, "**/*.vhd"),
@@ -1358,7 +1406,8 @@ mod tests {
                 (paths[3].as_str(), FileKind::Vhdl),
             ]
         );
-        // Include files are left out silently, skipped files with their reason.
+        // Include files are left out without a warning; skipped files have a warning with the
+        // reason.
         assert_eq!(
             collected.project_diagnostics,
             [
@@ -1388,7 +1437,8 @@ mod tests {
             (last.path.as_str(), last.kind),
             ("/builtins/verilog/vunit_pkg.sv", FileKind::SystemVerilog)
         );
-        // The builtins take no include directory, and only SV libraries take VUnit's.
+        // The built-in libraries have no include directories.
+        // Only libraries with SystemVerilog files have VUnit's include directory.
         assert_eq!(vunit_lib.options.include_dirs, None);
         let include_dirs = |index: usize| {
             collected.libraries[index]
@@ -1405,7 +1455,7 @@ mod tests {
         );
         assert_eq!(include_dirs(3), [workspace.root.join("inc")]);
 
-        // Without SV files, there is neither.
+        // Without SystemVerilog files, neither the package nor the include directory is added.
         let mut vhdl_spec = ProjectSpec::new();
         vhdl_spec.add_library("vhdl", ["vhdl/*"]);
         let vhdl_only = collect(&workspace.root, &vhdl_spec, builtins);
@@ -1418,7 +1468,7 @@ mod tests {
         );
         assert_eq!(vhdl_only.libraries[2].options.include_dirs, None);
 
-        // An SV file added to `vunit_lib` counts too.
+        // A SystemVerilog file that is added to `vunit_lib` counts too.
         let mut vunit_lib_spec = ProjectSpec::new();
         vunit_lib_spec.add_library("vunit_lib", ["rtl/*"]);
         let in_vunit_lib = collect(&workspace.root, &vunit_lib_spec, builtins);
@@ -1539,7 +1589,7 @@ mod tests {
                 ..Options::default()
             }
         );
-        // The project's include directories are resolved for libraries without their own.
+        // The project's include directories are also resolved for libraries without their own.
         assert_eq!(
             options_of("plain").include_dirs,
             Some(vec![IncludeDir::new(workspace.root.join("project"))])
@@ -1630,7 +1680,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, second.as_ref().unwrap()));
 
         workspace.write("a.vhd", "entity b is end;");
-        // Force a different modification time, in case the file system is coarse.
+        // Force a different modification time, in case those of the file system are coarse.
         let file = fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
         let third = load_one(&mut cache, &path);
@@ -1705,7 +1755,7 @@ mod tests {
         let again = load_one(&mut cache, &path);
         assert!(Arc::ptr_eq(&first, again.as_ref().unwrap()));
 
-        // A path that isn't loaded any more is dropped.
+        // A path that isn't loaded anymore is dropped.
         cache.load(&[]);
         assert!(cache.entries.is_empty());
     }
@@ -1746,14 +1796,17 @@ mod tests {
             project.file(good.file).path,
             workspace.root.join("src/good.vhd")
         );
-        // Builtins are parsed too.
+        // The built-in files are parsed too.
         let vunit_lib = project.find_library("vunit_lib").unwrap();
         assert!(project.library(vunit_lib).primary_unit("run_pkg").is_some());
     }
 
-    /// The standard of a pattern applies to the files that it matches, whether another pattern of
-    /// the library collects them before or after, and only to VHDL files; two patterns that
-    /// disagree are an error at the later one, and the first counts.
+    /// Checks the standards that patterns set.
+    ///
+    /// A standard applies to all VHDL files that the pattern matches, even if another pattern of
+    /// the library matches them too.
+    /// If two patterns set different standards, the later one gets an error, and the first standard
+    /// applies.
     #[test]
     fn standards_of_patterns() {
         let workspace = Workspace::new();
@@ -1825,8 +1878,11 @@ mod tests {
         );
     }
 
-    /// The parse results of a file with directives depend on its settings, and the cache keeps
-    /// those of the last load, also on disk; other files have one result.
+    /// A file with directives has one parse result for each of its settings, and other files have
+    /// only one.
+    ///
+    /// The cache keeps the results for the settings of the last load, and `parse_cache.json`
+    /// contains them too.
     #[test]
     fn cache_keeps_a_result_per_settings() {
         let workspace = Workspace::new();
@@ -1883,9 +1939,10 @@ mod tests {
         assert_eq!(entities(&cache.load(&files[2..3])), ["b"]);
     }
 
-    /// A file of two libraries whose `vhdl-defines` differ has other design units in each, and the
-    /// tool's identifiers are those of the caller; one that fails to parse only in the second
-    /// library is reported, once.
+    /// A file in two libraries has different design units if their `vhdl-defines` differ.
+    ///
+    /// One of the files has a syntax error in the branch that only the later libraries see, and
+    /// this error is reported once.
     #[test]
     fn conditional_analysis_of_a_file_in_two_libraries() {
         let workspace = Workspace::new();
@@ -1981,7 +2038,8 @@ mod tests {
         let project = &loaded.project;
         let library = |name: &str| project.library(project.find_library(name).unwrap());
         let rtl = library("rtl");
-        // The options' macro, and in `library` mode, the macro of the previous file.
+        // `NAME` is a macro of the options.
+        // `CARRIED` comes from the previous file, because the library is one compilation unit.
         assert!(rtl.sv_definition("from_option").is_some());
         assert!(rtl.sv_definition("carried").is_some());
         let rtl_dependencies: Vec<&str> = rtl
@@ -1989,7 +2047,8 @@ mod tests {
             .map(|dependency| project.library(dependency).name.as_str())
             .collect();
         assert_eq!(rtl_dependencies, ["pkgs", "vunit_lib"]);
-        // `vunit_pkg.sv` is in `vunit_lib`, and VUnit's macros are found.
+        // `vunit_lib` contains VUnit's SystemVerilog package, and the testbench can use VUnit's
+        // macros.
         assert!(library("vunit_lib").sv_package("vunit_pkg").is_some());
         let tb = library("tb").sv_definition("tb_sv").unwrap().1;
         let parameters = &project.file(tb).sv_file.as_ref().unwrap().definitions[0].parameters;

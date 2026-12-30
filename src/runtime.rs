@@ -2,15 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The resources shared by all workspaces of a process.
+//! The resources that all workspaces of a process share.
 //!
-//! They are the detected risim-runner and the analyzer, the run options of every simulation, the
-//! limit on concurrent compile processes, the budget of simulation threads, and the provider of
-//! the simulations' leases ([`crate::threads`]).
+//! All workspaces of a process should be opened through the same [`Runtime`], because its limits on
+//! compile processes and simulation threads apply to all of them together.
+//! An operation can lower these limits for its own processes with a [`ProcessLimit`] or a
+//! [`SimulationLimit`].
 //!
-//! Every workspace of a process should be opened through the same [`Runtime`],
-//! so that the limits apply across workspaces. An operation can lower them for its own
-//! processes with a [`ProcessLimit`] or a [`SimulationLimit`].
+//! The runtime also holds what is the same for every workspace: the detected risim-runner and the
+//! analyzer, the default run options, and the provider of the simulations' leases
+//! ([`crate::threads`]).
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -41,50 +42,53 @@ use crate::workspace::WorkspaceEvent;
 /// The settings of a [`Runtime`].
 #[derive(Debug, Clone)]
 pub struct RuntimeOptions {
-    /// The analyzer, the riSim CLI `risim`, which compiles (`risim analyze`).
+    /// The *analyzer*: the riSim CLI `risim`, whose command `risim analyze` compiles the sources.
     pub analyzer: Utf8PathBuf,
-    /// The risim-runner executable, which simulates (`risim-runner run`).
+    /// The risim-runner executable, which runs the simulations (`risim-runner run`).
     pub runner: Utf8PathBuf,
-    /// The run options of every simulation, unless the run options of its configuration set them
-    /// ([`Simulator::simulate_command`]), such as the defaults that the application takes from its
-    /// environment.
+    /// The run options that every simulation gets unless the options of its configuration override
+    /// them.
+    ///
+    /// The application can use them for defaults from its environment.
+    /// [`Simulator::simulate_command`] merges the options.
     pub run_defaults: RunOptions,
-    /// Checks the run options of the `[options]` table of `risim-config.toml` (`relaxed`,
-    /// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`,
-    /// `program-finish`, `sv-assertions`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the
-    /// budgets, `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the wave keys), one key
-    /// at a time; an error becomes a configuration diagnostic, and the key is left out
-    /// ([`config::load`](crate::config::load)).
+    /// Checks the run options in the `[options]` table of `risim-config.toml`.
     ///
-    /// `None` takes them unchecked, for the runner to check.
+    /// [`config::load`](crate::config::load) calls it for one key at a time.
+    /// If the check fails, the error becomes a configuration diagnostic, and the key is left out.
+    ///
+    /// With `None`, the options aren't checked before risim-runner reads them.
     pub check_run_options: Option<CheckRunOptions>,
-    /// The conditional analysis identifiers of VHDL that describe the tool, such as
-    /// `TOOL_VERSION`, with the values that the analyzer gives them, so that the scan of the VHDL
-    /// files sees the same text as the analysis ([`crate::vhdl_conditional`]).
+    /// The identifiers of the VHDL conditional analysis that describe the tool, such as
+    /// `TOOL_VERSION`.
+    ///
+    /// They must have the same values as in the analyzer, so that the scan of the VHDL files sees
+    /// the same text as the analysis; see [`crate::vhdl_conditional`].
     pub tool_identifiers: ToolIdentifiers,
-    /// The simulation threads of all workspaces together; a paused GUI simulation holds its
-    /// threads.
+    /// The threads that the simulations of all workspaces share.
     ///
-    /// The caller may keep a clone, to resize it.
+    /// A simulation in GUI mode keeps its threads while it is paused.
+    /// The caller may keep a clone of the budget to resize it later.
     pub threads: ThreadBudget,
-    /// The most threads of the budget that one simulation takes: the threads that a simulation
-    /// can use.
+    /// The maximum number of threads that one simulation takes from the budget.
     ///
-    /// A simulation's share of the free threads is capped by it ([`crate::threads`]).
+    /// This should be the number of threads that a simulation can use.
+    /// It limits the share of a simulation; see [`crate::threads`].
     pub max_threads_per_test: NonZeroU32,
-    /// The maximum number of compile processes running at once, over all workspaces.
+    /// The maximum number of compile processes that run at the same time in all workspaces.
     pub max_parallel_compiles: NonZeroUsize,
-    /// Grants the leases of the simulations; [`NoLeases`](crate::threads::NoLeases) grants
-    /// empty ones.
-    pub leases: Arc<dyn LeaseProvider>,
-    /// The owner record of this process, an opaque text (by convention a JSON object), which
-    /// every open workspace writes to `risim-out/owner.json` while it holds the lock.
+    /// Grants the leases of the simulations.
     ///
-    /// Another process that finds the workspace locked gets it in [`OpenError::Locked`].
+    /// [`NoLeases`](crate::threads::NoLeases) is a provider that grants empty leases.
+    pub leases: Arc<dyn LeaseProvider>,
+    /// The *owner record*: a text that describes this process, by convention a JSON object.
+    ///
+    /// Every open workspace writes it to `risim-out/owner.json` while it holds the lock.
+    /// Another process that finds the workspace locked gets the text in [`OpenError::Locked`].
     pub lock_owner: String,
 }
 
-/// The [`Runtime`] can't be created.
+/// The reason why a [`Runtime`] can't be created.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     /// risim-runner can't be run, or its version can't be determined.
@@ -105,19 +109,19 @@ struct Inner {
     compile_semaphore: Arc<Semaphore>,
 }
 
-/// The resources shared by all workspaces of a process; cheap to clone.
+/// The resources that all workspaces of a process share; cheap to clone.
 #[derive(Debug, Clone)]
 pub struct Runtime {
     inner: Arc<Inner>,
 }
 
 impl Runtime {
-    /// Detects the risim-runner version (`--version`).
+    /// Creates a runtime, and detects the version of risim-runner with `--version`.
     ///
     /// # Errors
     ///
-    /// Fails if risim-runner can't be run, its version can't be determined, or it reads another
-    /// format of run options ([`Simulator::detect`]).
+    /// Fails if risim-runner can't be run, if its version can't be determined, or if it reads
+    /// another format of run options; see [`Simulator::detect`].
     pub async fn new(options: RuntimeOptions) -> Result<Self, RuntimeError> {
         let simulator = Simulator::detect(&options.runner, &options.analyzer).await?;
         tracing::info!(
@@ -146,7 +150,7 @@ impl Runtime {
         &self.inner.simulator
     }
 
-    /// The run options of every simulation ([`RuntimeOptions::run_defaults`]).
+    /// The default run options of every simulation ([`RuntimeOptions::run_defaults`]).
     pub(crate) fn run_defaults(&self) -> &Arc<RunOptions> {
         &self.inner.run_defaults
     }
@@ -173,20 +177,22 @@ impl Runtime {
         &self.inner.threads
     }
 
-    /// The most threads that one simulation takes ([`RuntimeOptions::max_threads_per_test`]).
+    /// The maximum number of threads of one simulation ([`RuntimeOptions::max_threads_per_test`]).
     pub fn max_threads_per_test(&self) -> NonZeroU32 {
         self.inner.max_threads_per_test
     }
 
-    /// Grants the leases of the simulations ([`RuntimeOptions::leases`]), also of a simulation
-    /// that the process runs outside of a workspace.
+    /// The provider of the simulations' leases ([`RuntimeOptions::leases`]).
+    ///
+    /// It also serves the simulations that the process runs outside of a workspace.
     pub fn leases(&self) -> &Arc<dyn LeaseProvider> {
         &self.inner.leases
     }
 
-    /// The shared limit on the simulations' threads ([`RuntimeOptions::threads`]), for a
-    /// simulation that the process runs outside of a workspace, so that it shares the budget
-    /// with the testcases.
+    /// Returns a limit by the shared thread budget alone ([`RuntimeOptions::threads`]).
+    ///
+    /// It is meant for simulations that the process runs outside of a workspace, so that they share
+    /// the budget with the testcases.
     pub fn simulation_limit(&self) -> SimulationLimit {
         SimulationLimit::from(self.inner.threads.clone())
     }
@@ -196,17 +202,20 @@ impl Runtime {
         &self.inner.compile_semaphore
     }
 
-    /// Opens the workspace at `root`: acquires `risim-out/.lock` and writes the owner record,
-    /// loads the stored state, loads the project and starts watching its files.
+    /// Opens the workspace at `root`.
     ///
-    /// Events are delivered losslessly through `events`, starting with the testcases and the
-    /// diagnostics of the loaded project.
+    /// This locks `risim-out/` and writes the owner record, loads the stored state and the project,
+    /// and starts to watch the files of the project.
+    ///
+    /// `events` receives every event of the workspace.
+    /// The first ones contain the testcases and the diagnostics of the loaded project.
     ///
     /// # Errors
     ///
-    /// Fails if another process holds the lock, `risim-out/` can't be set up, or the
-    /// configuration file can't be read at all. A configuration with errors still opens and
-    /// reports them as diagnostics.
+    /// Fails if another process holds the lock, if `risim-out/` can't be set up, or if the
+    /// configuration file can't be read.
+    /// If the configuration file has errors, the workspace still opens and reports them as
+    /// diagnostics.
     pub async fn open_workspace(
         &self,
         root: &Utf8Path,
@@ -217,15 +226,17 @@ impl Runtime {
     }
 }
 
-/// Limits the concurrent compile processes of an operation: by the shared semaphore of the
-/// [`Runtime`] and, optionally, by a semaphore of the operation; cheap to clone.
+/// The limit on the concurrent compile processes of one operation; cheap to clone.
+///
+/// It consists of the semaphore that all operations of a [`Runtime`] share, and optionally of a
+/// second one for the operation alone.
 #[derive(Debug, Clone)]
 pub struct ProcessLimit {
     shared: Arc<Semaphore>,
     operation: Option<Arc<Semaphore>>,
 }
 
-/// Permission to run a process; released when dropped.
+/// The permission to run one process, which is released when it is dropped.
 #[derive(Debug)]
 pub struct ProcessPermit {
     _operation: Option<OwnedSemaphorePermit>,
@@ -233,15 +244,16 @@ pub struct ProcessPermit {
 }
 
 impl ProcessLimit {
-    /// A limit by `shared` and, if given, by `operation` too.
+    /// Creates a limit by `shared` and, if given, also by `operation`.
     pub const fn new(shared: Arc<Semaphore>, operation: Option<Arc<Semaphore>>) -> Self {
         Self { shared, operation }
     }
 
-    /// Waits for a permit of both semaphores.
+    /// Waits for a permit from each semaphore.
     ///
-    /// The permit of the operation comes first, so that a process waiting for it doesn't hold a
-    /// shared permit that other operations could use.
+    /// The permit of the operation comes first.
+    /// Otherwise, a process that waits for it would hold a shared permit that other operations
+    /// could use.
     ///
     /// # Errors
     ///
@@ -260,7 +272,7 @@ impl ProcessLimit {
 }
 
 impl From<Arc<Semaphore>> for ProcessLimit {
-    /// A limit by `shared` alone.
+    /// Creates a limit by `shared` alone.
     fn from(shared: Arc<Semaphore>) -> Self {
         Self::new(shared, None)
     }

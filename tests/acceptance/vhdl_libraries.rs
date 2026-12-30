@@ -176,8 +176,7 @@ pub async fn random() {
     check(&runtime, &root, &spec, &[], RisimDeviations::None).await;
 }
 
-/// Testbenches that depend on the width of `INTEGER`, and that expect log entries without a
-/// location.
+/// The testbenches of [`integer_64_bits`] that expect log entries without a location.
 ///
 /// With VHDL-2019, VUnit finds the location of each log call itself, so they pass only with
 /// VHDL-2008.
@@ -197,7 +196,7 @@ pub async fn integer_64_bits_vhdl_2008() {
     .await;
 }
 
-/// The other testbenches that depend on the width of `INTEGER`, with 64 bits, which is the
+/// The other testbenches of the same libraries, also with an `INTEGER` of 64 bits, which is the
 /// default of VHDL-2019.
 pub async fn integer_64_bits_vhdl_2019() {
     integer_64_bits(VhdlStandard::Vhdl2019, |testbench| {
@@ -206,10 +205,11 @@ pub async fn integer_64_bits_vhdl_2019() {
     .await;
 }
 
-/// Runs the testbenches of `com`, `data_types`, `random`, and the memory model that `selected`
-/// accepts, with an `INTEGER` of 64 bits.
+/// Runs testbenches with an `INTEGER` of 64 bits.
 ///
-/// The trials of these libraries run all of them with 32 bits.
+/// `selected` chooses them by file name from those of `com`, `data_types`, `random`, and the memory
+/// model.
+/// The trials of these libraries run the same testbenches with 32 bits.
 async fn integer_64_bits(vhdl_standard: VhdlStandard, selected: fn(&str) -> bool) {
     let runtime = harness::runtime().await;
     let root = Root::new();

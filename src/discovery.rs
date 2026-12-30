@@ -586,7 +586,7 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    /// Returns the testcases in run order.
+    /// Returns the testcases in the order of [`runs`](Self::runs).
     pub fn testcases(&self) -> Vec<Testcase> {
         self.runs.iter().map(|run| run.testcase.clone()).collect()
     }

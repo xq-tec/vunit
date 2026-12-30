@@ -2,32 +2,39 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Rust replacement for the VUnit Python frontend, to be used with the riSim simulator.
+//! The VUnit frontend of riSim: it finds, compiles, and runs the testcases of VUnit projects.
 //!
-//! The testbench detection stays compatible with the original VUnit, so existing test suites are
-//! usable with both frontends.
-//! The VHDL libraries under `vunit/vhdl` stay upstream VUnit sources.
+//! This crate is a Rust port of VUnit's Python frontend, which the comments call *upstream*.
+//! It runs the testcases with riSim.
+//! It finds testbenches by the same rules as upstream, so existing test suites work with both
+//! frontends.
+//! The VHDL libraries under `vunit/vhdl` are upstream's sources; `UPSTREAM.md` lists our changes to
+//! them.
+//!
+//! The entry point is [`Workspace`], which loads a project, watches its files, and compiles and
+//! runs its testcases on request.
+//! All workspaces of a process share one [`Runtime`].
 //!
 //! # Crate organization
 //!
-//! - configuration: [`config`], [`spec`]
-//! - collecting and parsing sources: [`sources`], [`vhdl_parser`], [`vhdl_standard`],
-//!   [`verilog_parser`]
-//! - builtin libraries: [`builtins`]
-//! - project model with dependency analysis: [`project`], [`dependency_graph`], and the library
-//!   names: [`library_name`]
-//! - test discovery with configurations and testcase patterns: [`discovery`], [`configuration`], [`pattern`]
-//! - diagnostics: [`diagnostics`]
-//! - the digest of a failed test's output: [`digest`]
-//! - `risim-out/` directory: [`store`]
-//! - the simulator (the analyzer `risim` and risim-runner): [`simulator`], [`process`]
-//! - incremental parallel compilation: [`compile`]
-//! - simulation runs with persisted results: [`runner`]
-//! - the simulation threads, their budget and leases: [`threads`]
-//! - workspace management and monitoring: [`workspace`], [`watch`], [`runtime`]
-//!
-//! Entry points: a [`Runtime`] shared by all workspaces of a process,
-//! and [`Workspace`]s that load and watch their project.
+//! - [`config`] reads `risim-config.toml` into the description of a project, which [`spec`]
+//!   defines.
+//! - [`sources`] collects, reads, and scans the source files. The scanners are [`vhdl_parser`] and
+//!   [`verilog_parser`], and [`vhdl_conditional`] handles the conditional analysis of VHDL.
+//!   [`vhdl_standard`] has the revisions of the VHDL standard.
+//! - [`builtins`] contains the built-in libraries.
+//! - [`project`] has the libraries, files, and design units of a project, and the dependencies
+//!   between the files. It uses [`dependency_graph`] and [`library_name`].
+//! - [`discovery`] finds the testbenches and their tests. [`configuration`] describes the
+//!   configurations of a test, and [`pattern`] the patterns that select testcases.
+//! - [`compile`] compiles the files that have changed, in parallel if possible.
+//! - [`runner`] runs the testcases and stores their results. [`threads`] limits the threads of the
+//!   simulations, and [`digest`] extracts from the output of a failed testcase why it failed.
+//! - [`simulator`] builds the command lines of `risim analyze` and risim-runner, and [`process`]
+//!   runs them.
+//! - [`store`] manages the `risim-out/` directory.
+//! - [`diagnostics`] defines the diagnostics that clients receive.
+//! - [`workspace`], [`watch`], and [`runtime`] keep projects open and up to date.
 
 pub mod builtins;
 pub mod compile;

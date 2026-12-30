@@ -2,8 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Tests ported from `tests/unit/test_test_suites.py`, adapted to one test per simulation, and
-//! tests of the simulation plan.
+//! Tests ported from `tests/unit/test_test_suites.py`, and tests of the simulation plan and the run
+//! summary.
+//!
+//! The ported tests are adapted, because each test runs in a simulation of its own.
 
 use serde_json::Value;
 use serde_json::json;
@@ -80,8 +82,10 @@ fn generated_seeds_are_16_hex_digits_and_differ() {
     assert_ne!(generate_seed(), seed);
 }
 
-/// The seed of `$random` is what VUnit's `get_seed(runner_cfg, "$random")` derives: the low 32
-/// bits of FNV-1a 64 over the seed and the salt.
+/// The run option `seed` has the same bits as `get_seed(runner_cfg, "$random")` in VUnit's VHDL
+/// code.
+///
+/// These are the low 32 bits of the FNV-1a hash of the seed and the salt `$random`.
 #[test]
 fn random_seed_is_fnv_1a_of_the_seed_and_salt() {
     assert_eq!(fnv_1a_64(""), 0xcbf2_9ce4_8422_2325);
@@ -91,8 +95,8 @@ fn random_seed_is_fnv_1a_of_the_seed_and_salt() {
         assert_eq!(u64::from(random_seed(seed)), hash & 0xffff_ffff);
     }
     assert_ne!(random_seed("1"), random_seed("2"));
-    // risim-runner reports `get_seed(runner_cfg, "$random")` of this seed as the integer
-    // -1467280116, the same bits.
+    // In a simulation by risim-runner, `get_seed(runner_cfg, "$random")` returns the integer
+    // -1467280116 for this seed, which has the same bits.
     assert_eq!(random_seed("0123456789abcdef"), 2_827_687_180);
 
     let mut fixture = Fixture::new();
@@ -132,7 +136,7 @@ fn started_test_fails_when_the_suite_is_not_done() {
 
 #[test]
 fn test_that_never_started_fails() {
-    // VUnit reports this test as skipped.
+    // Upstream reports this test as skipped.
     let results = "test_start:test1\ntest_suite_done\n";
     assert!(!results_show_pass(results, Some("test2")));
     // Names are compared exactly.
@@ -232,7 +236,7 @@ impl Fixture {
     }
 }
 
-/// A testbench with the given extra generics and tests.
+/// Returns the code of a testbench with additional generics and the given explicit tests.
 fn testbench(name: &str, generics: &str, tests: &[&str]) -> String {
     let body = if tests.is_empty() {
         String::new()
@@ -252,7 +256,7 @@ fn testbench(name: &str, generics: &str, tests: &[&str]) -> String {
     )
 }
 
-/// The run options of the command line of `test` with `seed`, without defaults of the runtime.
+/// Returns the run options in the command line of `test`, without any defaults of the runtime.
 fn run_options(test: &PlannedTest, seed: &str) -> Value {
     let command = test
         .command(&simulator(), seed, &RunOptions::new())
@@ -262,7 +266,7 @@ fn run_options(test: &PlannedTest, seed: &str) -> Value {
     serde_json::from_str(&command[2]).unwrap()
 }
 
-/// The value of the generic `name` in the run options `options`.
+/// Returns the value of the generic `name` in the run options `options`.
 fn generic<'options>(options: &'options Value, name: &str) -> Option<&'options str> {
     let prefix = format!("{name}=");
     options["generics"]
@@ -362,8 +366,10 @@ fn output_path_generic_is_filled_unless_set() {
     assert_eq!(generic(&overridden, "output_path"), None);
 }
 
-/// A module runs as an `sv:` top, without a standard check; its `runner_cfg`, `output_path`,
-/// `tb_path`, and string parameters are string literals, and other values are as written.
+/// A module runs as a top with the prefix `sv:`, and without a check of the standard.
+///
+/// Its `runner_cfg`, `output_path`, `tb_path`, and string parameters are passed as string literals,
+/// and all other values as written.
 #[test]
 fn command_of_a_module() {
     let mut fixture = Fixture::new();
@@ -477,8 +483,10 @@ fn configurations_set_options_seed_and_vhdl_configuration() {
     assert_eq!(warn_options["assert-level"], "warning");
 }
 
-/// The run options of a configuration override the defaults of the runtime by the layer rule of
-/// `overlay_run_options`, and can't set a key of the simulation.
+/// The run options of a configuration override the defaults of the runtime, by the layer rule of
+/// `overlay_run_options`.
+///
+/// They can't set a key of the simulation.
 #[test]
 fn run_options_override_the_defaults() {
     let mut fixture = Fixture::new();
@@ -510,8 +518,10 @@ fn run_options_override_the_defaults() {
     );
 }
 
-/// The run options of a request go over those of the configuration by the layer rule, and a
-/// testcase that requests with different options match runs with those of the first of them.
+/// The run options of a request override those of the configuration, by the same layer rule.
+///
+/// A testcase that matches several requests with different options runs with those of the first
+/// one.
 #[test]
 fn request_options_override_the_configuration() {
     let mut fixture = Fixture::new();
@@ -551,9 +561,11 @@ fn request_options_override_the_configuration() {
     );
 }
 
-/// A request's seed choice picks the seed of its runs: a value wins over the configuration's
-/// seed, `last` takes the stored seed or falls back to the configuration's, and requests with
-/// different seeds that match one testcase give a warning.
+/// A request can choose the seed of its runs.
+///
+/// A given value takes precedence over the configuration's seed.
+/// `last` takes the stored seed, or falls back to the configuration's.
+/// If requests with different seeds match the same testcase, there is a warning.
 #[test]
 fn request_seeds_choose_the_seed() {
     let mut fixture = Fixture::new();
@@ -570,7 +582,7 @@ fn request_seeds_choose_the_seed() {
         missing_last,
     };
     let stored = || Some("fedcba9876543210".to_owned());
-    // The first test of a plan of the one request of `seed`.
+    // Returns the first test of a plan for a single request with the seed choice `seed`.
     let first = |of: &Fixture, seed| {
         let mut plan = of.plan_requests(&[request("*", seed)]);
         assert_eq!(plan.diagnostics, []);
@@ -589,7 +601,7 @@ fn request_seeds_choose_the_seed() {
         drawn("config-seed", false)
     );
 
-    // Without a configured seed, the fallback of `last` is a new one.
+    // Without a configured seed, `last` falls back to a new one.
     fixture.sim_options.seed = None;
     let fallback = first(&fixture, Some(SeedChoice::Last)).seed(|| None);
     assert!(fallback.missing_last);
@@ -665,7 +677,7 @@ async fn cancelled_simulation_starts_nothing_despite_free_permits() {
         cancel: CancellationToken::new(),
     };
     context.cancel.cancel();
-    // Nothing is dispatched, so `/ws` is never touched.
+    // No simulation is started, so `/ws` is never accessed.
     let report = simulate(plan, &context).await;
     assert_eq!(report.counts().cancelled, 3);
     drop(context);
@@ -676,7 +688,9 @@ async fn cancelled_simulation_starts_nothing_despite_free_permits() {
     assert_eq!(started, 0);
 }
 
-/// The run summary of risim-runner's README § 5, which the runner's tests serialize too.
+/// The example of a run summary in § 5 of the README of risim-runner.
+///
+/// The tests of risim-runner check that it writes this example.
 const SUMMARY_EXAMPLE: &str = r#"{
   "version": 2,
   "status": 1,
@@ -822,7 +836,8 @@ fn a_missing_unknown_or_invalid_summary_is_none() {
 fn the_digest_comes_from_the_summary() {
     let temp = TempRoot::new();
     let summary_path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
-    // The output's own stop and counts differ, so that the test sees where each part comes from.
+    // The stop and the counts in the output differ from those in the summary, so the test can tell
+    // where each part of the digest comes from.
     let output = temp.write(
         "output.txt",
         "Seed for lib.tb.test: 1\n\
@@ -858,8 +873,11 @@ fn the_digest_comes_from_the_summary() {
     assert_eq!(entry.message, "Equality check failed - Got 1. Expected 2.");
 }
 
-/// A testbench of VHDL-2019 can set the format of the reports (`SetVhdlAssertFormat`), so that no
-/// line of the output looks like a report; the summary has the stop and the counts nevertheless.
+/// The digest has the stop and the counts even if the output contains no line that looks like a
+/// report.
+///
+/// This happens if a VHDL-2019 testbench sets another format for the reports with
+/// `SetVhdlAssertFormat`.
 #[test]
 fn the_summary_makes_up_for_reports_in_a_custom_format() {
     let temp = TempRoot::new();
@@ -916,7 +934,7 @@ fn without_a_summary_the_digest_comes_from_the_output() {
     assert_eq!(digest.end, None);
     assert_eq!(digest.end_time_fs, Some(700));
     assert_eq!(digest.stop.expect("the stop").message, "broken");
-    // A summary without an output still gives a digest.
+    // A summary is enough for a digest, even if the output file is missing.
     let summary_path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
     let read = summary::read(&summary_path);
     let from_summary = read_digest_with(

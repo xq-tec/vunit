@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Tests ported from `tests/unit/test_project.py`.
+//! Tests ported from `tests/unit/test_project.py`, and tests for SystemVerilog and PSL.
 //!
-//! VUnit checks dependencies by marking a file as recompiled and checking which files then
-//! need recompilation. Here, `assert_compiles` checks the dependency graph and the compile
-//! order directly. Recompilation tests belong to the `compile` module.
+//! The upstream tests mark a file as recompiled, and then check which other files need to be
+//! recompiled.
+//! Here, `assert_compiles` checks the dependency graph and the compile order directly.
+//! The tests of recompilation are in the `compile` module.
 
 use super::*;
 use crate::diagnostics::Position;
@@ -51,8 +52,7 @@ impl TestProject {
             .contains(&dependent)
     }
 
-    /// `dependency` is compiled before `dependent`, which needs recompiling when `dependency`
-    /// changes.
+    /// Checks that `before` depends on `dependency`, and that `dependency` is compiled first.
     fn assert_compiles(&self, dependency: FileId, before: FileId) {
         assert!(
             self.depends_on(before, dependency, false),
@@ -94,7 +94,8 @@ impl TestProject {
         add_sv(&mut self.project, library, Utf8Path::new(path), code)
     }
 
-    /// The names of the SV dependencies of `library`, after [`Project::finish`].
+    /// The names of the SystemVerilog dependencies of `library`, after a call of
+    /// [`Project::finish`].
     fn sv_dependencies(&self, library: &str) -> Vec<&str> {
         self.library(library)
             .sv_dependencies()
@@ -166,7 +167,8 @@ end architecture;
 fn parses_entity_architecture() {
     let mut test = TestProject::new();
     test.add_library("lib");
-    // The architecture is added before the entity, to test that they are paired later.
+    // The architecture is added before the entity, to test that they are still found to belong
+    // together.
     test.add(
         "lib",
         "file2.vhd",
@@ -347,7 +349,7 @@ fn finds_use_package_dependencies() {
 
 #[test]
 fn finds_extra_package_body_dependencies() {
-    // VUnit adds these with `depend_on_package_body`; here they are implementation
+    // Upstream adds these with `depend_on_package_body`. Here, they are implementation
     // dependencies.
     let (test, package, body, module) = module_package_and_body(true);
     let body = body.unwrap();
@@ -400,8 +402,10 @@ fn error_on_case_insensitive_library_name_conflict() {
     );
 }
 
-/// Extended library names that differ only in case are distinct in VHDL, but VUnit's dependency
-/// scan, which lowercases the VHDL text, can't tell their library clauses apart.
+/// Extended library names that differ only in case are rejected.
+///
+/// VHDL distinguishes them, but the dependency scan converts the VHDL text to lowercase, and so
+/// can't tell which library a clause names.
 #[test]
 fn error_on_extended_library_names_that_differ_in_case() {
     let mut test = TestProject::new();
@@ -417,7 +421,7 @@ fn error_on_extended_library_names_that_differ_in_case() {
             existing: r"\Lib\".to_owned(),
         }
     );
-    // the basic `Lib` is another library
+    // The basic identifier `Lib` names another library.
     test.add_library("Lib");
     assert_ne!(
         test.project.find_library("lib"),
@@ -434,8 +438,10 @@ fn error_on_extended_library_names_that_differ_in_case() {
     }
 }
 
-/// A library clause and a use clause, which the dependency scan reads in lowercase, find an
-/// extended library and one with a Latin-1 letter.
+/// A library clause and a use clause find a library whose name is an extended identifier or has a
+/// Latin-1 letter.
+///
+/// The dependency scan reads both clauses in lowercase.
 #[test]
 fn finds_extended_and_latin1_libraries() {
     for library in [r"\My Lib\", "\u{c4}Lib"] {
@@ -443,7 +449,7 @@ fn finds_extended_and_latin1_libraries() {
         test.add_library(library);
         let package = test.add(library, "package.vhd", "package pkg is\nend package;\n");
         test.add_library("user");
-        // the file is Latin-1, as VHDL files are
+        // The file is encoded in Latin-1, as VHDL files are.
         let code =
             format!("library {library};\nuse {library}.PKG.all;\nentity e is\nend entity;\n");
         let code: Vec<u8> = code
@@ -682,7 +688,7 @@ begin
 end architecture;
 ",
     );
-    // Reported once, although `ent` is instantiated twice.
+    // The error is reported once, although `ent` is instantiated twice.
     let analysis = test.project.dependency_graph(false);
     assert_eq!(analysis.diagnostics.len(), 1);
     let diagnostic = &analysis.diagnostics[0];
@@ -696,7 +702,8 @@ end architecture;
     assert_eq!(order.diagnostics.len(), 1);
     assert_eq!(order.files.unwrap().len(), 4);
 
-    // Implementation dependencies include all architectures, which isn't ambiguous.
+    // With implementation dependencies, the file depends on all architectures, so nothing is
+    // ambiguous.
     assert!(test.project.dependency_graph(true).diagnostics.is_empty());
 }
 
@@ -724,7 +731,8 @@ end architecture;
 ",
     );
     test.assert_compiles(ent_a1, top1);
-    // references name libraries in lowercase, as the dependency scan reads them
+    // References contain the lowercase names of libraries, because the dependency scan reads VHDL
+    // in lowercase.
     assert_eq!(test.project.file(top1).dependencies[0].library, "upper");
 }
 
@@ -875,7 +883,7 @@ end architecture;
     assert!(order.contains(&comp1));
     assert!(order.contains(&comp1_arch));
     assert!(order.contains(&comp2));
-    // Components aren't dependencies for ordering.
+    // Component instantiations don't affect the compile order.
     test.assert_not_compiles(comp1, top);
 }
 
@@ -1191,8 +1199,11 @@ begin
 end architecture;
 ";
 
-/// A project with library `cells` holding `cells_pkg`, entity `cell` and its architecture in
-/// separate files, and an empty library `top`.
+/// A project with the libraries `cells` and `top`.
+///
+/// `cells` contains the package `cells_pkg`, the entity `cell`, and its architecture, each in a
+/// file of its own.
+/// `top` is empty.
 struct CellsProject {
     test: TestProject,
     cells_pkg: FileId,
@@ -1216,8 +1227,10 @@ impl CellsProject {
         }
     }
 
-    /// Adds `top.vhd` to library `top`, with `context` before entity `top` and an architecture
-    /// that instantiates `component`.
+    /// Adds `top.vhd` to the library `top`.
+    ///
+    /// The file has the context clause `context`, the entity `top`, and an architecture that
+    /// instantiates `component`.
     fn add_top(&mut self, context: &str, component: &str) -> FileId {
         self.test
             .add("top", "top.vhd", &top_code(context, component))
@@ -1306,7 +1319,7 @@ fn component_is_found_through_nested_context_reference() {
     cells.test.add(
         "ctxs",
         "outer_ctx.vhd",
-        // A context declaration can't refer to `work` (IEEE 1076-2008 §13.3).
+        // A context declaration can't refer to `work` (LRM 13.3).
         "context outer_ctx is\n  library ctxs;\n  context ctxs.cells_ctx;\nend context;\n",
     );
     let top = cells.add_top("library ctxs;\ncontext ctxs.outer_ctx;", "cell");
@@ -1353,7 +1366,7 @@ fn component_with_library_and_package_prefix_also_matches_visible_entity() {
         "cells.cells_pkg.cell",
     );
     assert!(cells.includes_cell(top));
-    // `use other.all` makes `other.cell` directly visible, so default binding prefers it.
+    // `use other.all` makes `other.cell` directly visible, so the default binding prefers it.
     assert!(cells.includes_all(top, &other_cell));
 }
 
@@ -1493,7 +1506,7 @@ fn duplicate_sv_definitions_and_packages_are_reported() {
                 .at(Some(range(3, 9, 9))),
         ]
     );
-    // The later one wins, as for VHDL.
+    // The later definition wins, as in VHDL.
     assert_eq!(
         test.library("lib").sv_definition("m"),
         Some((SvDefinitionKind::Interface, second))
@@ -1535,7 +1548,7 @@ fn interface_port_is_an_analysis_dependency() {
     );
     test.project.finish();
     test.assert_compiles(interface, user);
-    // An instance of a module is an implementation dependency only.
+    // An instance of a module is only an implementation dependency.
     test.assert_not_compiles(module, user);
     assert!(test.depends_on(user, module, true));
     // Only the interface adds a library.
@@ -1561,11 +1574,11 @@ fn instances_and_components_are_implementation_dependencies_across_languages() {
          component;\nbegin\n  u_counter : counter port map (q => q);\nend;",
     );
     test.project.finish();
-    // SV to VHDL, matched case-insensitively.
+    // From SystemVerilog to VHDL, where the case doesn't matter.
     assert!(test.depends_on(sv_top, entity, true));
     assert!(test.depends_on(sv_top, architecture, true));
     assert!(!test.depends_on(sv_top, entity, false));
-    // VHDL to SV.
+    // From VHDL to SystemVerilog.
     assert!(test.depends_on(vhdl_top, module, true));
     assert!(!test.depends_on(vhdl_top, module, false));
 }
@@ -1618,7 +1631,7 @@ fn an_import_of_vunit_pkg_keeps_vunit_lib_last_and_once() {
         "module tb;\n  import vunit_pkg::*;\n  import pb::*;\nendmodule\n",
     );
     test.project.finish();
-    // `vunit_lib` stays last, also when a file imports from it first.
+    // `vunit_lib` stays last, even if a file imports from it first.
     assert_eq!(test.sv_dependencies("a"), ["b", "vunit_lib"]);
 }
 
@@ -1641,7 +1654,7 @@ fn explicit_sv_libraries_replace_the_derived_ones() {
     test.set_sv_libraries("c", &["vunit_lib", "b"]);
     test.project.finish();
     assert_eq!(test.sv_dependencies("a"), ["c", "vunit_lib"]);
-    // Naming `vunit_lib` is redundant, and doesn't add it twice.
+    // The option names `vunit_lib` itself, so it isn't added a second time.
     assert_eq!(test.sv_dependencies("c"), ["vunit_lib", "b"]);
     assert_eq!(test.project.diagnostics(), []);
     let library_a = test.project.find_library("a").unwrap();
@@ -1744,8 +1757,8 @@ fn an_instance_of_a_definition_of_one_other_library_adds_it_in_first_use_order()
         "module counter(bus_if port);\n  leaf u_leaf();\n  import p::*;\nendmodule\n",
     );
     test.project.finish();
-    // In the order of their first use, with a file's imports before its interface ports and
-    // instances.
+    // The order is that of the first use. In a file, the imports come before the interface ports
+    // and the instances.
     assert_eq!(
         test.sv_dependencies("rtl"),
         ["pkgs", "ifs", "ip", "vunit_lib"]
@@ -1771,11 +1784,13 @@ fn an_instance_of_an_entity_of_one_other_library_adds_it() {
     assert_eq!(test.sv_dependencies("rtl"), ["vhdl"]);
     assert!(test.depends_on(top, entity, true));
     assert!(test.depends_on(top, architecture, true));
-    // A library without SV files has no SV dependencies.
+    // A library without SystemVerilog files has no SystemVerilog dependencies.
     assert_eq!(test.sv_dependencies("vhdl"), [] as [&str; 0]);
 }
 
-/// A VHDL configuration is found like an entity, and brings its entity and the architectures.
+/// An instance finds a VHDL configuration in the same way as an entity.
+///
+/// The configuration depends on its entity and the entity's architectures.
 #[test]
 fn an_instance_of_a_configuration_of_one_other_library_adds_it() {
     let mut test = TestProject::new();
@@ -1808,8 +1823,11 @@ fn an_instance_of_a_configuration_of_one_other_library_adds_it() {
     assert!(test.depends_on(top, local, true));
 }
 
-/// A configuration makes no definition or entity of its name in another library ambiguous,
-/// wherever it is declared, but two configurations of a name are ambiguous.
+/// A definition or an entity takes precedence over configurations of the same name in other
+/// libraries.
+///
+/// The configurations therefore don't make the name ambiguous.
+/// Two configurations with the same name are ambiguous, however.
 #[test]
 fn a_configuration_yields_to_a_definition_or_an_entity_of_its_name() {
     let mut test = TestProject::new();
@@ -1869,7 +1887,8 @@ fn an_instance_of_a_name_of_two_other_libraries_adds_neither() {
     );
     test.project.finish();
     assert_eq!(test.sv_dependencies("rtl"), [] as [&str; 0]);
-    // Without a derived library, binding doesn't find the instances, nor do recompiles.
+    // No library was derived, so the binding doesn't find the instantiated units. They must not be
+    // dependencies either.
     assert!(!test.depends_on(top, in_a, true));
     assert!(!test.depends_on(top, in_b, true));
     assert!(!test.depends_on(top, sub, true));
@@ -1934,7 +1953,8 @@ fn an_instance_adds_no_library_that_names_the_own_one_in_a_library_clause() {
         "module counter;\n  leaf u_leaf();\nendmodule\n",
     );
     test.project.finish();
-    // `rtl` searching `vhdl` would form a cycle with the library clause, which can't be loaded.
+    // If `rtl` searched `vhdl`, the library clause would complete a cycle, and the libraries
+    // couldn't be loaded.
     assert_eq!(test.sv_dependencies("rtl"), [] as [&str; 0]);
     assert_eq!(test.project.diagnostics(), []);
 }
@@ -2010,9 +2030,13 @@ fn analyze_args_of_a_library_without_sv_files_have_no_sv_keys() {
     assert_eq!(args("vunit_lib"), [] as [&str; 0]);
 }
 
-/// An entity aspect without an entity of its name names a module of its library through the
-/// module's view, an analysis dependency: of the exact spelling, else the only one that matches
-/// in case; an extended identifier only exactly (`doc/mixed_language.md` MX3.6).
+/// An entity aspect can name a module, which is then an analysis dependency
+/// (`doc/mixed_language.md` MX3.6).
+///
+/// This requires that the library has no entity of the name.
+/// The module with exactly this spelling is preferred over the only one that matches if case is
+/// ignored.
+/// An extended identifier matches only exactly.
 #[test]
 fn an_entity_aspect_of_a_module_is_an_analysis_dependency() {
     let mut test = TestProject::new();
@@ -2044,9 +2068,11 @@ fn an_entity_aspect_of_a_module_is_an_analysis_dependency() {
     test.assert_not_compiles(exact, binding);
 }
 
-/// An entity of the name wins over a module (`doc/mixed_language.md` MX3.3, MX3.6), and several
-/// modules that match only in case are all dependencies, of which analysis reports the
-/// ambiguity.
+/// An entity takes precedence over a module of the same name (`doc/mixed_language.md` MX3.3 and
+/// MX3.6).
+///
+/// If several modules match only in case, all of them are dependencies.
+/// The analysis then reports that the name is ambiguous.
 #[test]
 fn an_entity_suppresses_the_module_and_ambiguous_modules_are_all_dependencies() {
     let mut test = TestProject::new();
@@ -2068,9 +2094,11 @@ fn an_entity_suppresses_the_module_and_ambiguous_modules_are_all_dependencies() 
     test.assert_compiles(mixed, user);
 }
 
-/// A use clause or a selected name without a VHDL design unit of its name names an SV package
-/// of its library through the package's view (`doc/mixed_language.md` MX10.1); a selected name
-/// that names nothing is no dependency.
+/// A use clause or a selected name can name a SystemVerilog package (`doc/mixed_language.md`
+/// MX10.1).
+///
+/// This requires that the library has no VHDL design unit of the name.
+/// A selected name that finds nothing is ignored.
 #[test]
 fn use_clauses_and_selected_names_of_sv_packages_are_analysis_dependencies() {
     let mut test = TestProject::new();
@@ -2102,10 +2130,11 @@ fn use_clauses_and_selected_names_of_sv_packages_are_analysis_dependencies() {
     );
 }
 
-/// `import p::*` without an SV package `p` in the search names the VHDL package declared with
-/// exactly that spelling, as an analysis dependency, and its body as an implementation
-/// dependency; an SV package of the name in any library of the search wins
+/// An import can name a VHDL package if its spelling is exactly that of the package's declaration
 /// (`doc/mixed_language.md` MX10.3).
+///
+/// The package is an analysis dependency, and its body is an implementation dependency.
+/// A SystemVerilog package of the same name in any of the searched libraries takes precedence.
 #[test]
 fn an_import_of_a_vhdl_package_by_its_declared_spelling() {
     let mut test = TestProject::new();
@@ -2134,7 +2163,7 @@ fn an_import_of_a_vhdl_package_by_its_declared_spelling() {
     test.assert_compiles(types, user);
     test.assert_not_compiles(shadowed, user);
     test.assert_not_compiles(package, folded);
-    // An extended identifier is spelled without its backslashes.
+    // SystemVerilog names an extended identifier without its backslashes.
     let library = test.library("vhd");
     let spelled = |name: &str| library.vhdl_package_by_spelling(name).map(|(_, file)| file);
     assert_eq!(spelled("Ext Pkg"), Some(extended));
@@ -2143,8 +2172,7 @@ fn an_import_of_a_vhdl_package_by_its_declared_spelling() {
     assert_eq!(test.project.diagnostics(), []);
 }
 
-/// The VHDL packages of the library itself add no library to the derived SystemVerilog
-/// dependencies.
+/// An import adds no library if the importing library has a VHDL package of the name itself.
 #[test]
 fn an_import_of_an_own_vhdl_package_adds_no_library() {
     let mut test = TestProject::new();
@@ -2162,10 +2190,13 @@ fn an_import_of_an_own_vhdl_package_adds_no_library() {
     test.assert_compiles(own, user);
 }
 
-/// A component matches the modules that its declaration's spelling matches (MX3.2) in the
-/// libraries of `use L.all`, in their order, and then in the library of the declaration:
-/// the exact spelling in any of them first, else the only fold of the first library that has
-/// any, else all folds of that library (`doc/mixed_language.md` MX3.1, MX3.2).
+/// A component matches modules by the spelling in its declaration (`doc/mixed_language.md` MX3.1
+/// and MX3.2).
+///
+/// The search covers the libraries of `use L.all`, and then the library of the declaration.
+/// A module with exactly this spelling in any of them wins.
+/// Otherwise, the first library with modules that match in any case decides, and all these modules
+/// are dependencies.
 #[test]
 fn components_match_modules_by_the_spelling_of_their_declaration() {
     let mut test = TestProject::new();
@@ -2191,19 +2222,20 @@ fn components_match_modules_by_the_spelling_of_their_declaration() {
          u3 : leaf port map (a => b);\nend;",
     );
     test.project.finish();
-    // `Counter` exactly, in the library of its declaration after `ip`.
+    // `Counter` matches exactly in the library of its declaration, although `ip` is searched first.
     assert!(test.depends_on(user, own_exact, true));
     assert!(!test.depends_on(user, ip_upper, true));
-    // `fifo` only in case: the only fold of `ip`, the first library.
+    // `fifo` matches only in case, so the module in `ip`, the first library, is taken.
     assert!(test.depends_on(user, ip_fifo, true));
     assert!(!test.depends_on(user, own_fifo, true));
-    // `leaf` only in case, twice in `top`.
+    // `leaf` matches two modules in `top`, both only in case.
     assert!(test.depends_on(user, own_leaf_a, true));
     assert!(test.depends_on(user, own_leaf_b, true));
     assert!(!test.depends_on(user, own_exact, false));
 }
 
-/// A component that an entity binds to has no module dependency (MX3.3).
+/// A component that binds to an entity has no dependency on a module of the same name
+/// (`doc/mixed_language.md` MX3.3).
 #[test]
 fn a_component_bound_to_an_entity_has_no_module_dependency() {
     let mut test = TestProject::new();
@@ -2221,9 +2253,10 @@ fn a_component_bound_to_an_entity_has_no_module_dependency() {
     assert!(!test.depends_on(user, module, true));
 }
 
-/// A VHDL file that names an SV unit of another library through its view, and an SV import of
-/// a VHDL package of that file's library, form a cycle of libraries, an error that names the
-/// edges.
+/// Two libraries form a cycle if a VHDL file names a SystemVerilog unit of the other library, and a
+/// SystemVerilog file there imports a VHDL package of the first library.
+///
+/// The error describes both edges.
 #[test]
 fn a_cycle_through_a_view_is_an_error() {
     let mut test = TestProject::new();
@@ -2254,8 +2287,9 @@ fn a_cycle_through_a_view_is_an_error() {
     );
 }
 
-/// VHDL files of two libraries that name SystemVerilog packages of each other form a cycle,
-/// which an `sv-libraries` list can't break, so the error doesn't suggest one.
+/// Two libraries form a cycle if their VHDL files name SystemVerilog packages of each other.
+///
+/// An `sv-libraries` list can't break this cycle, so the error doesn't suggest one.
 #[test]
 fn a_cycle_of_vhdl_references_suggests_no_list() {
     let mut test = TestProject::new();
@@ -2285,9 +2319,10 @@ fn a_cycle_of_vhdl_references_suggests_no_list() {
     );
 }
 
-/// A selected name `lib.pkg.x` of a VHDL package outside a use clause is an analysis dependency
-/// on the package, and its body an implementation dependency, as for a use clause (IEEE
-/// 1076-2008 13.5 a).
+/// A selected name `lib.pkg.x` outside a use clause creates the same dependencies as a use clause
+/// (LRM 13.5).
+///
+/// The package is an analysis dependency, and its body is an implementation dependency.
 #[test]
 fn a_selected_name_of_a_vhdl_package_is_a_dependency() {
     let mut test = TestProject::new();
@@ -2309,8 +2344,11 @@ fn a_selected_name_of_a_vhdl_package_is_a_dependency() {
     assert!(test.depends_on(user, body, true));
 }
 
-/// A testbench `tb` in `tb.vhd` that instantiates `fifo`, whose entity and architecture `rtl` are
-/// in `fifo.vhd`, and an entity `other` that nothing needs, in `other.vhd`.
+/// A project with a testbench `tb` that instantiates the entity `fifo`, and an entity `other` that
+/// nothing needs.
+///
+/// Each entity is in a file of its own, together with its architecture.
+/// Returns the project and the files of `tb` and `fifo`.
 fn fifo_project() -> (TestProject, FileId, FileId) {
     let mut test = TestProject::new();
     test.add_library("lib");
@@ -2339,8 +2377,10 @@ end architecture;
     (test, tb, fifo)
 }
 
-/// A verification unit in a file of its own is needed if its header binds it to an entity of a
-/// needed file, and it is compiled after the entity; one bound to another entity isn't needed.
+/// A verification unit is needed if it is bound to an entity in a needed file.
+///
+/// It is compiled after the entity.
+/// A unit that is bound to another entity isn't needed.
 #[test]
 fn a_verification_unit_bound_to_a_needed_entity_is_needed() {
     let (mut test, tb, fifo) = fifo_project();
@@ -2371,9 +2411,12 @@ fn a_verification_unit_bound_to_a_needed_entity_is_needed() {
     assert_eq!(unit.file, checks);
 }
 
-/// A binding to an architecture needs that architecture, and depends on it and on its entity; a
-/// binding to an entity depends on all its architectures, whose last analyzed one its analysis
-/// sees, so they are all needed then.
+/// A verification unit that is bound to an architecture depends only on this architecture and its
+/// entity.
+///
+/// A unit that is bound to an entity depends on all architectures of the entity, because its
+/// analysis uses the one that was analyzed last.
+/// All of them are therefore needed.
 #[test]
 fn a_binding_to_an_architecture_needs_that_architecture() {
     let mut test = entity_with_two_architectures();
@@ -2417,8 +2460,10 @@ end architecture;
     assert!(test.project.dependency_graph(false).diagnostics.is_empty());
 }
 
-/// The units that a needed unit inherits are needed with their dependencies, and so is the
-/// default `vmode` of a library with a needed file, which is in a file of its own.
+/// The verification units that a needed unit inherits are needed, with their dependencies.
+///
+/// The default `vmode` of a library with a needed file is needed too, even if it is in a file of
+/// its own.
 #[test]
 fn inherited_units_and_the_default_vmode_are_needed() {
     let (mut test, tb, _) = fifo_project();
@@ -2448,8 +2493,8 @@ fn inherited_units_and_the_default_vmode_are_needed() {
     test.assert_compiles(default, common);
 }
 
-/// The units that the `use vunit` of a needed configuration names are needed, and compiled
-/// before it.
+/// The verification units that the `use vunit` of a needed configuration names are needed, and are
+/// compiled before the configuration.
 #[test]
 fn units_that_a_configuration_uses_are_needed() {
     let (mut test, _, _) = fifo_project();
@@ -2474,8 +2519,9 @@ end configuration;
     test.assert_compiles(default, cfg);
 }
 
-/// Without automatic binding, a unit bound to a needed entity isn't needed, while the default
-/// `vmode` still is.
+/// Without automatic binding, a verification unit that is bound to a needed entity isn't needed.
+///
+/// The default `vmode` is still needed.
 #[test]
 fn without_automatic_binding_header_bound_units_are_not_needed() {
     let (mut test, tb, _) = fifo_project();
@@ -2492,8 +2538,11 @@ fn without_automatic_binding_header_bound_units_are_not_needed() {
     );
 }
 
-/// A unit in another library binds to an entity of a library that its library clause names, and
-/// a unit that a needed unit's items need brings the units bound to those design units.
+/// A verification unit can be bound to an entity in another library, which its library clause
+/// names.
+///
+/// If the unit instantiates an entity, the verification units that are bound to this entity are
+/// needed too.
 #[test]
 fn units_of_other_libraries_and_of_the_items_of_units_are_needed() {
     let (mut test, tb, fifo) = fifo_project();

@@ -4,60 +4,99 @@
 
 //! Compiling the files that the testbenches need.
 //!
-//! Replaces `compile_source_files` of `sim_if/__init__.py` and the recompile logic of
-//! `project.py`:
+//! [`compile`] does this in three steps:
 //!
-//! - **Compile set:** the testbench files, the files that declare the VHDL configurations the
-//!   test runs elaborate, and everything they need, following implementation dependencies.
-//!   VHDL files no testbench uses aren't compiled.
-//!   Every SystemVerilog and Verilog file is compiled, since the scan's names don't find every
-//!   dependency of one, such as packages through `$unit` and macros ([`targets`]).
-//!   The PSL verification units that apply to the compile set join it with their files
-//!   ([`Project::needed_files`]), as do those that the run option `vunits` of a run names
-//!   ([`VunitSelection`]).
-//! - **Recompile decision:** every file gets a compile key, a Merkle-style hash over its
-//!   contents, the contents of the files its includes found (or that they found none), its
-//!   standard, its library's `risim analyze` arguments ([`Project::analyze_args`]), the
-//!   simulator identity and the keys of its direct dependencies. A file is compiled if its
-//!   stored key differs, its library archive is missing, or one of its dependencies is compiled.
-//!   A change anywhere upstream changes the keys of all dependents. Compiling a file removes the
-//!   stored keys of dependents outside the compile set: `risim analyze` makes the design units of
-//!   a dependent in another file of the library obsolete (LRM 13.5) and reports them, and those
-//!   of a dependent in another library are dropped at the next load of the library. A file whose
-//!   design unit `risim analyze` reports as obsolete loses its stored key too, unless a later
-//!   batch compiles it, also when the dependency graph doesn't know the dependency; the report
-//!   itself is dropped, because it is about another file.
-//! - **Pruning:** every compile passes `--prune`, so a file removes the design units that it no
-//!   longer defines. `risim analyze` keeps the design units of a file that no call names, also of
-//!   a deleted one, so a compile first prunes the compiled files that were deleted and left the
-//!   project, in one `--prune` call per library (`prune_deleted_files`); a file that left the
-//!   project but still exists keeps its design units.
-//! - **Groups:** the SystemVerilog and Verilog files of a library with
-//!   `compilation-unit = "library"` are one compilation unit, which `risim analyze` needs whole
-//!   in every call. They are one compile item ([`PlannedFile::group`]): one node in the compile
-//!   order, expanded in the order of their collection, with one compile key, compiled or skipped
-//!   together. The VHDL files of the library in a dependency cycle with them, through views of
-//!   SystemVerilog packages in VHDL and of VHDL packages in SystemVerilog, join the item, since
-//!   one `risim analyze` orders their design units.
-//! - **Standards:** the VHDL files of a library can have different standards. They still compile in
-//!   one batch, since `risim analyze` takes the standard per file.
-//! - **Scheduling:** libraries that depend on each other are merged into scheduling units. A
-//!   unit starts once the units it depends on have finished, among them those of the libraries
-//!   that its `--sv-library` arguments and the library clauses of its VHDL files name, and units
-//!   run in parallel. The `--sv-library` arguments leave out the libraries that have neither
-//!   files to compile nor a precompiled archive: they have nothing for SystemVerilog to find, and
-//!   maybe no archive to load. Within a unit, files compile in compile order. The consecutive
-//!   files of one library that need compiling compile in one batch, one `risim analyze` with all
-//!   of them, because every call loads and saves the archives of the libraries; the reports are
-//!   mapped back to the files by their locations, a report in an include file to the file that
-//!   includes it.
-//! - **Failures:** the transitive dependents of a failed file are skipped, also those in the
-//!   batch of the failed file, whose reports are dropped; all other files are still compiled.
-//!   The stored keys of failed and cancelled files and of all their dependents are removed,
-//!   because the analysis may have made their units obsolete.
-//! - **Refusals:** a dependency cycle between the files to compile, a VHDL standard that riSim
-//!   doesn't support, and a cycle between the SystemVerilog dependencies of libraries, which
-//!   `risim analyze` can't load, prevent compiling anything.
+//! 1. It removes the design units of deleted files from the compiled libraries.
+//! 2. [`CompilePlan::new`] selects the files that the test runs need, and decides which of them
+//!    have to be compiled again.
+//! 3. [`execute`] compiles these files with `risim analyze`.
+//!
+//! The module replaces `compile_source_files` of `sim_if/__init__.py` and the recompile logic of
+//! `project.py`.
+//!
+//! # Compile set
+//!
+//! The *compile set* contains the files that must be up to date before the test runs can start.
+//! It consists of the [`targets`], the PSL verification units that the runs bind
+//! ([`VunitSelection`]), and everything that these files need ([`Project::needed_files`]).
+//! This includes files that are only needed to run the design, such as those with package bodies.
+//! VHDL files that no testbench needs aren't compiled.
+//! SystemVerilog and Verilog files are always in the set, because the scan of the sources doesn't
+//! find all of their dependencies.
+//!
+//! # Compile keys
+//!
+//! Every file has a *compile key*, which is a hash over everything that determines the result of
+//! its compilation.
+//! This includes the contents of the file and of its include files, its standard, the options of
+//! its library, the simulator, and the compile keys of its direct dependencies.
+//! A change in a file therefore changes the keys of all files that depend on it, directly or
+//! indirectly.
+//!
+//! A file is compiled in three cases:
+//!
+//! - Its key differs from the one that was stored when it was last compiled, or none is stored.
+//! - The archive of its library is missing.
+//! - One of its dependencies is compiled.
+//!
+//! A compile can also affect files that it doesn't compile.
+//! It removes the stored keys of the following files, so that they are compiled again when they are
+//! needed:
+//!
+//! - Files outside the compile set that depend on a compiled file. If they are in the same library,
+//!   `risim analyze` makes their design units obsolete (LRM 13.5). If they are in another library,
+//!   their design units are dropped when that library is loaded the next time.
+//! - Files with a design unit that `risim analyze` reports as obsolete, even if the dependency
+//!   graph doesn't contain the dependency. The report itself is dropped, because it is about
+//!   another file than the compiled ones. If a later batch compiles the file, it keeps its key.
+//! - Failed and canceled files, and all files that depend on them, because the analysis may have
+//!   made their design units obsolete.
+//!
+//! # Removed design units
+//!
+//! `risim analyze` keeps the design units of a file until a later call names the file.
+//! Every call has the option `--prune`, so that a file also loses the design units that it no
+//! longer defines.
+//! A deleted file isn't compiled anymore, so a separate call has to name it before the compile
+//! (`prune_deleted_files`).
+//! A file that has left the project but still exists keeps its design units.
+//!
+//! # Groups
+//!
+//! If a library has the option `compilation-unit = "library"`, its SystemVerilog and Verilog files
+//! form one compilation unit, and every call of `risim analyze` needs all of them.
+//! These files are a *group* ([`PlannedFile::group`]).
+//! A group is a single node in the compile order and has one compile key, so its files are compiled
+//! or skipped together.
+//!
+//! VHDL files of the library join the group if they are in a dependency cycle with it.
+//! Such a cycle is possible because VHDL can use SystemVerilog packages, and SystemVerilog can use
+//! VHDL packages.
+//! A single call of `risim analyze` can compile the whole cycle, because it orders design units
+//! instead of files.
+//!
+//! # Scheduling
+//!
+//! Libraries that depend on each other form one *scheduling unit*.
+//! A unit starts when the units that it depends on have finished, and independent units run in
+//! parallel.
+//!
+//! Within a unit, the files are compiled in compile order.
+//! Consecutive files of one library that need compiling form a *batch*, which one call of
+//! `risim analyze` compiles.
+//! This saves time, because every call loads and saves the archives of the libraries.
+//! The VHDL files of a batch can have different standards, because `risim analyze` accepts a
+//! standard per file.
+//! The reports of the call are assigned to the files by their locations.
+//!
+//! # Errors
+//!
+//! If a file fails, all files that depend on it are skipped, and all others are still compiled.
+//! If a skipped file was in the same batch as the failed one, its reports are dropped.
+//!
+//! Some errors prevent the whole compile: a dependency cycle between files, a VHDL standard that
+//! riSim doesn't support, and a cycle between the SystemVerilog dependencies of libraries, whose
+//! archives `risim analyze` couldn't load.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -113,16 +152,17 @@ use crate::vhdl_standard::VhdlStandard;
 #[cfg(test)]
 mod tests;
 
-/// The files a compile starts from.
+/// Returns the files from which a compile starts.
 ///
-/// These are the entity and architecture files of all VHDL testbenches, the files of all module
-/// testbenches, the files declaring the VHDL configurations the test runs elaborate, and every
-/// SystemVerilog and Verilog file of the libraries that aren't precompiled, the builtins'
-/// included.
-/// Nothing depends on a configuration declaration, so it must be a target itself.
-/// The SystemVerilog and Verilog files are compiled whether a testbench needs them or not, since
-/// the scan's names don't find every dependency of a SystemVerilog file, such as packages
-/// through `$unit` and macros.
+/// These are:
+///
+/// - the files with the entities, architectures, and modules of all testbenches
+/// - the files that declare the VHDL configurations of the test runs. The testbenches don't depend
+///   on these declarations, so nothing else would add the files to the compile set.
+/// - all SystemVerilog and Verilog files, including those of the built-in libraries, but not those
+///   of precompiled libraries. The scan of the sources doesn't find every dependency on such a
+///   file. For example, it misses packages that are used through `$unit`, and dependencies through
+///   macros.
 pub fn targets(project: &Project, discovery: &Discovery) -> Vec<FileId> {
     let mut seen = FxHashSet::default();
     let testbench_files = discovery.testbenches.iter().flat_map(Testbench::files);
@@ -149,19 +189,22 @@ pub fn targets(project: &Project, discovery: &Discovery) -> Vec<FileId> {
         .collect()
 }
 
-/// The PSL verification units that the runs bind by their run options, for the compile set.
+/// The PSL verification units that the test runs bind, as far as this depends on their run options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VunitSelection {
-    /// Whether the verification units that their headers bind to design units of the compile
-    /// set join it ([`Project::needed_files`]): unless every run sets the run option `no-vunits`.
+    /// Whether verification units join the compile set if their headers bind them to a design unit
+    /// in it ([`Project::needed_files`]).
+    ///
+    /// This is `false` only if the project's run options and those of every run set `no-vunits`.
     pub automatic: bool,
-    /// The files of the verification units that the run option `vunits` of a run names, which
-    /// join the compile set like [`targets`].
+    /// The files of the verification units that the run option `vunits` of a run names.
+    ///
+    /// They join the compile set in the same way as the [`targets`].
     pub files: Vec<FileId>,
 }
 
 impl Default for VunitSelection {
-    /// Header-bound verification units, and no named ones.
+    /// Selects the verification units that are bound by their headers, and no others.
     fn default() -> Self {
         Self {
             automatic: true,
@@ -171,16 +214,23 @@ impl Default for VunitSelection {
 }
 
 impl VunitSelection {
-    /// The selection of the runs of `discovery`, by their run options: `defaults`, those of
-    /// every simulation, under those of `sim_options`, the project's, under those of each run's
-    /// configuration, and these alone and under each of `requests`, the run options of the
-    /// requests of a simulate.
+    /// Returns the selection for the runs of `discovery`.
     ///
-    /// A request's options count for every run, although they apply only to the runs that the
-    /// request matches, and `no-vunits` of the project's options counts too, so that a project
-    /// without runs binds automatically by them: the selection may hold more than the runs bind.
-    /// A name of `vunits` without a library is in the library of the run's testbench, and a name
-    /// that no verification unit of the project has is left out: the run reports it.
+    /// The run options of a run come from several layers, and a later layer takes precedence.
+    /// `defaults` are the defaults for every simulation, and `sim_options` the options of the
+    /// project.
+    /// The options of the run's configuration follow, and then those of a request.
+    /// `requests` has the run options of all requests that are served by the same compile.
+    ///
+    /// The selection can contain more than the runs bind, for two reasons:
+    ///
+    /// - Each request is applied to every run, and not only to the runs that it matches. Each run
+    ///   also counts without any request.
+    /// - The project's options count even if no run uses them. They decide about `automatic` in a
+    ///   project without runs.
+    ///
+    /// If a name in `vunits` has no library, it refers to the library of the run's testbench.
+    /// Unknown names are ignored here, because the run reports them.
     pub fn of_runs(
         project: &Project,
         discovery: &Discovery,
@@ -237,17 +287,21 @@ impl VunitSelection {
 /// The run option that names verification units, a list of `[LIBRARY.]NAME`.
 const VUNITS_KEY: &str = "vunits";
 
-/// The run option that turns the binding of header-bound verification units off.
+/// The run option that turns off the binding of verification units by their headers.
 const NO_VUNITS_KEY: &str = "no-vunits";
 
-/// Whether a run with the run options `options` binds header-bound verification units: unless
-/// `no-vunits` is `true`.
+/// Returns whether a run with `options` binds verification units by their headers.
+///
+/// This is the default, which only `no-vunits: true` turns off.
 fn binds_automatically(options: &RunOptions) -> bool {
     options.get(NO_VUNITS_KEY) != Some(&serde_json::Value::Bool(true))
 }
 
-/// The file of the verification unit `name`, `[LIBRARY.]NAME` with basic or extended identifiers,
-/// whose library is `work` without one, the library of a run's testbench.
+/// Returns the file of the verification unit `name`, which has the form `[LIBRARY.]NAME`.
+///
+/// Both parts are basic or extended identifiers.
+/// `work` is the library of the run's testbench.
+/// It is used if `name` has no library, or the library `work`.
 fn vunit_file(project: &Project, work: LibraryId, name: &str) -> Option<FileId> {
     let name = name.trim();
     // A dot outside an extended identifier separates the library.
@@ -287,9 +341,9 @@ pub struct PlanInput<'a> {
     pub layout: &'a OutputLayout,
     /// The project.
     pub project: &'a Project,
-    /// The files to compile, together with everything they need (see [`targets`]).
+    /// The files from which the compile starts; see [`targets`].
     pub targets: &'a [FileId],
-    /// The verification units that the runs bind by their run options.
+    /// The verification units that the runs bind.
     pub vunits: &'a VunitSelection,
     /// The simulator.
     pub simulator: &'a Simulator,
@@ -306,32 +360,31 @@ pub struct PlannedFile {
     pub library: String,
     /// The source file.
     pub path: Utf8PathBuf,
-    /// The compile key the file has now.
+    /// The current compile key of the file.
     pub compile_key: CompileKey,
-    /// Whether the file must be compiled: its stored compile key differs, its library archive
-    /// is missing, or a dependency must be compiled.
+    /// Whether the file must be compiled; see [compile keys](self#compile-keys).
     pub needs_compile: bool,
     /// The kind of file: VHDL, SystemVerilog, or Verilog.
     pub kind: FileKind,
-    /// The standard of a VHDL file; the library's for any other.
+    /// The standard of a VHDL file, or the default standard of the library for any other file.
     pub vhdl_standard: VhdlStandard,
-    /// The standard of the library, the default of its files.
+    /// The default standard of the library's files.
     library_standard: VhdlStandard,
-    /// The compile item that the file is a member of, if its library's SystemVerilog and Verilog
-    /// files form one compilation unit (`compilation-unit = "library"`), or if it is a VHDL file
-    /// of the library in a dependency cycle with them.
+    /// The index of the [group](self#groups) to which the file belongs, if any.
     ///
-    /// The members of a group follow each other in the compile order, in the order of their
-    /// collection, which is the text order of the compilation unit. They share their compile
-    /// key, [`needs_compile`](Self::needs_compile), and the union of their dependencies, so they
-    /// are compiled, or skipped, together, in one batch.
+    /// The members of a group follow each other in the compile order.
+    /// They are in the order of their collection, which is the text order of the compilation unit.
+    /// All members have the same compile key, the same [`needs_compile`](Self::needs_compile), and
+    /// the dependencies of the whole group, so that one batch contains all of them.
     pub group: Option<usize>,
     /// The file receiving the compiler output.
     pub output_file: Utf8PathBuf,
     library_dir: Utf8PathBuf,
-    /// The `risim analyze` arguments of the library ([`Project::analyze_args`]), shared by its
-    /// files, without the `--sv-library` libraries that have neither files in the plan nor
-    /// precompiled archives.
+    /// The `risim analyze` arguments of the library ([`Project::analyze_args`]), which its files
+    /// share.
+    ///
+    /// `--sv-library` arguments for libraries that may have no archive are left out; see
+    /// [`CompilePlan::add_files`].
     analyze_args: Arc<[String]>,
     /// Direct dependencies, as indices into [`CompilePlan::files`].
     dependencies: Vec<usize>,
@@ -347,24 +400,27 @@ pub struct CompilePlan {
     units: Vec<Vec<usize>>,
     /// The units each unit depends on.
     unit_dependencies: Vec<Vec<usize>>,
-    /// Edges from dependencies to dependents over all files of the project.
+    /// The analysis dependencies between all files of the project.
+    ///
+    /// The edges go from a dependency to its dependents.
     graph: DependencyGraph<FileId>,
     /// The keys of all files of the project.
     all_keys: FxHashMap<FileId, FileKey>,
-    /// The directory with the extracted builtins; their warnings and notes are dropped.
+    /// The directory with the extracted built-in files, whose warnings and notes are dropped.
     builtins_root: Utf8PathBuf,
-    /// The simulator that compiles, once the files are added.
+    /// The simulator that compiles the files, or `None` if the plan has errors.
     simulator: Option<Simulator>,
     /// The width of the type `INTEGER` in all libraries.
     integer_width: IntegerWidth,
     /// The directories of all libraries.
     library_dirs: Vec<Utf8PathBuf>,
-    /// Errors that prevent compiling: dependency cycles, an unsupported standard or width of
-    /// `INTEGER`.
+    /// Errors that prevent the compile: a dependency cycle between files, or an unsupported
+    /// standard.
     pub errors: Vec<Diagnostic>,
-    /// Errors among the project's own diagnostics that prevent compiling, which the compile
-    /// doesn't report again: cycles between the SystemVerilog dependencies of libraries
-    /// ([`Project::sv_library_cycle_errors`]), whose archives `risim analyze` can't load.
+    /// Cycles between the SystemVerilog dependencies of libraries, which also prevent the compile.
+    ///
+    /// They come from [`Project::sv_library_cycle_errors`].
+    /// The compile doesn't report them, because the project's own diagnostics already contain them.
     pub project_errors: Vec<Diagnostic>,
     /// Problems with the dependencies that don't prevent compiling.
     pub warnings: Vec<Diagnostic>,
@@ -386,10 +442,10 @@ impl CompilePlan {
         self.files.iter().filter(|file| file.needs_compile).count()
     }
 
-    /// The command line compiling the files `batch`, indices into [`files`](Self::files) of one
-    /// library.
+    /// Returns the command line that compiles the files `batch` of one library.
     ///
-    /// Empty for a plan with errors or an empty batch.
+    /// `batch` contains indices into [`files`](Self::files).
+    /// The result is empty if the plan has errors or the batch is empty.
     pub fn compile_command(&self, batch: &[usize]) -> Vec<String> {
         let (Some(simulator), Some(&first)) = (&self.simulator, batch.first()) else {
             return Vec::new();
@@ -399,7 +455,7 @@ impl CompilePlan {
             .iter()
             .map(|&index| self.files[index].path.as_path())
             .collect();
-        // The standards were checked when the files were added.
+        // `Self::new` has checked the standards, so building the command line below doesn't fail.
         let vhdl_files: Vec<&PlannedFile> = batch
             .iter()
             .map(|&index| &self.files[index])
@@ -424,7 +480,9 @@ impl CompilePlan {
             .unwrap_or_default()
     }
 
-    /// Plans compiling `input.targets` given the compile `state`.
+    /// Plans the compile of the files that `input` selects.
+    ///
+    /// `state` has the compile keys of the previous compiles.
     pub fn new(input: &PlanInput<'_>, state: &CompileState) -> Self {
         let project = input.project;
         let mut plan = Self {
@@ -498,8 +556,9 @@ impl CompilePlan {
         plan
     }
 
-    /// Adds the files of `order` with their compile keys; the members of each of `groups`
-    /// follow each other in `order`, and share their key.
+    /// Adds the files of `order` with their compile keys.
+    ///
+    /// The members of each group in `groups` must follow each other in `order`.
     fn add_files(
         &mut self,
         input: &PlanInput<'_>,
@@ -523,11 +582,13 @@ impl CompilePlan {
             .enumerate()
             .flat_map(|(group, members)| members.iter().map(move |&member| (member, group)))
             .collect();
-        // `risim analyze` fails on a library of `--sv-library` without an archive. A precompiled
-        // library has one, and a library with files in the plan is compiled first
-        // ([`Self::schedule`]). Any other, which only an `sv-libraries` option can name, may have
-        // none, but it has nothing that SystemVerilog searches for: its SystemVerilog and Verilog
-        // files would be in the plan, and so would an entity that an SV file instantiates.
+        // `risim analyze` fails if a library of `--sv-library` has no archive, so the arguments
+        // leave out the libraries that may have none.
+        // A precompiled library has an archive, and so has a library with files in the plan,
+        // because it is compiled first ([`Self::schedule`]).
+        // Any other library can only come from an option `sv-libraries`.
+        // SystemVerilog can't find anything in it: its SystemVerilog and Verilog files would be in
+        // the plan, and so would an entity that a SystemVerilog file instantiates.
         let planned: FxHashSet<LibraryId> =
             order.iter().map(|&id| project.file(id).library).collect();
         let searched = |library: LibraryId| {
@@ -575,8 +636,10 @@ impl CompilePlan {
                     .collect(),
             });
             let library_dir = input.layout.library_dir(library);
-            // Recompiling a file may make its dependents obsolete, even if its compile key is
-            // unchanged, for example because its library archive was deleted.
+            // If a dependency is compiled, the design units of the file may become obsolete even if
+            // its compile key is unchanged.
+            // For example, the dependency may be compiled only because its library archive was
+            // deleted.
             let needs_compile = members.iter().any(|member| {
                 state
                     .files
@@ -614,17 +677,22 @@ impl CompilePlan {
         }
     }
 
-    /// Groups the files into scheduling units: libraries that depend on each other, directly
-    /// or indirectly, form one unit.
+    /// Distributes the files among the scheduling units.
     ///
-    /// A library with SystemVerilog or Verilog files also depends on the libraries of its
-    /// [SystemVerilog dependencies](crate::project::Library::sv_dependencies) that have files in
-    /// the plan, because `risim analyze` loads their archives (`--sv-library`).
-    /// A library also depends on the other libraries with files in the plan that the library
-    /// clauses of its VHDL files in the plan name, because a library clause needs the library's
-    /// archive, also when no reference makes a file depend on a file of it, such as a component
-    /// bound to a SystemVerilog module.
-    /// These edges order the units only: they don't make files depend on each other.
+    /// Libraries that depend on each other, directly or indirectly, form one unit.
+    /// A library depends on another library with files in the plan in three cases:
+    ///
+    /// - One of its files depends on a file of the other library.
+    /// - The other library is one of its [SystemVerilog
+    ///   dependencies](crate::project::Library::sv_dependencies), because `risim analyze` loads
+    ///   their archives (`--sv-library`).
+    /// - A library clause in one of its VHDL files names the other library, because `risim analyze`
+    ///   then needs the archive. This doesn't always imply a dependency between files. For example,
+    ///   the scan finds none if a component is bound to a SystemVerilog module.
+    ///
+    /// The last two cases only affect how the units are formed and ordered.
+    /// They don't make files depend on each other, so they don't cause a file to be skipped when a
+    /// file of the other library fails.
     fn schedule(&mut self, project: &Project) {
         let mut libraries: Vec<LibraryId> = Vec::new();
         let mut library_index: FxHashMap<LibraryId, usize> = FxHashMap::default();
@@ -640,8 +708,8 @@ impl CompilePlan {
             })
             .collect();
 
-        // The libraries each library's `--sv-library` arguments and the library clauses of its
-        // VHDL files name, among those of the plan.
+        // For each library, the libraries of the plan that its `--sv-library` arguments and the
+        // library clauses of its VHDL files name.
         let mut library_dependencies: Vec<Vec<usize>> = libraries
             .iter()
             .map(|&library| {
@@ -688,8 +756,9 @@ impl CompilePlan {
             .map(|library| library_graph.dependencies([library]))
             .collect();
 
-        // Libraries that reach each other are strongly connected. Units are numbered in the
-        // order their first file appears in the compile order.
+        // Two libraries belong to the same unit if each can reach the other.
+        // The units are numbered in the order in which their first files appear in the compile
+        // order.
         let mut unit_of_library: Vec<Option<usize>> = vec![None; libraries.len()];
         let mut unit_of_file = Vec::with_capacity(self.files.len());
         for &library in &library_of {
@@ -751,16 +820,18 @@ fn file_key(project: &Project, id: FileId, path: &Utf8Path) -> FileKey {
     FileKey::new(&project.library(library).name, path)
 }
 
-/// The compile items of several files: per library whose SystemVerilog and Verilog files form
-/// one compilation unit (`compilation-unit = "library"`), those of `selected`, together with the
-/// VHDL files of the library that are in a dependency cycle with them in `graph`, in the order of
-/// their collection.
+/// Returns the [groups](self#groups) of the files in `selected`.
 ///
-/// Such a cycle goes through two files of the compilation unit, such as a VHDL package that uses
-/// a SystemVerilog package of the library and that another SystemVerilog file imports: one
-/// `risim analyze` orders their design units.
-/// A cycle through a file of another library or through another kind of file stays, and is
-/// an error of the compile order.
+/// There is one group for each library with `compilation-unit = "library"` and selected
+/// SystemVerilog or Verilog files.
+/// Its members are in the order of their collection.
+///
+/// VHDL files of the library join the group if they are in a dependency cycle with it in `graph`.
+/// For example, a VHDL package may use a SystemVerilog package of the library, while another
+/// SystemVerilog file imports the VHDL package.
+/// If any other file is part of the cycle, such as a file of another library, no file joins the
+/// group.
+/// [`compile_order`] then reports the cycle as an error.
 fn groups(
     project: &Project,
     graph: &DependencyGraph<FileId>,
@@ -806,8 +877,8 @@ fn groups(
 
 /// Sorts `selected` in compile order, considering only dependencies within `selected`.
 ///
-/// The members of each of `groups` are ordered as one node, with the dependencies between them
-/// dropped and the others united, which is expanded into the members in their order.
+/// Each group in `groups` is sorted as a single node with the dependencies of all its members.
+/// The members stay together in the result, in the order that they have in the group.
 fn compile_order(
     graph: &DependencyGraph<FileId>,
     selected: &FxHashSet<FileId>,
@@ -850,12 +921,14 @@ fn compile_order(
         .collect())
 }
 
-/// What a compile key is computed from.
+/// The inputs of a compile key.
 ///
-/// The `-L` paths of external libraries aren't part of it. Their libraries can't be configured
-/// yet; once they can, a changed path or a recompiled external library must change the key.
+/// The `-L` paths of precompiled libraries aren't among them, because a configuration file can't
+/// name such libraries yet.
+/// Once it can, the key must change if such a path changes or the library is compiled again.
 struct CompileKeyInput<'a> {
-    /// The files compiled under the key: one, or the members of a group, in order.
+    /// The files that are compiled with this key: a single file, or the members of a group in
+    /// order.
     files: Vec<KeyedFile<'a>>,
     library: &'a str,
     /// The `risim analyze` arguments of the files' library ([`Project::analyze_args`]).
@@ -870,8 +943,10 @@ struct KeyedFile<'a> {
     content_hash: ContentHash,
     /// The standard of a VHDL file, `None` for any other.
     vhdl_standard: Option<VhdlStandard>,
-    /// Per include of a SystemVerilog or Verilog file, its spelling and the hash of the file it
-    /// found, or `None` if it found none, so that creating the file changes the key.
+    /// The includes of a SystemVerilog or Verilog file, each with its spelling and the hash of the
+    /// file that it found.
+    ///
+    /// The hash is `None` if the include found no file, so that creating the file changes the key.
     includes: Vec<(&'a str, Option<ContentHash>)>,
 }
 
@@ -924,7 +999,7 @@ fn compile_key(input: &CompileKeyInput<'_>) -> CompileKey {
             }
         }
     }
-    // the key of the library name, which is equal for equal names
+    // Equal library names can have different spellings, but they have the same key.
     let library = library_name::parse(input.library).map_or_else(
         |_| input.library.to_ascii_lowercase(),
         |name| name.key().to_owned(),
@@ -963,7 +1038,7 @@ pub enum CompileEvent {
         /// The number of files to compile.
         total: usize,
     },
-    /// A compile process is about to start. Previous diagnostics of the file are obsolete.
+    /// The compilation of a file has started, so its previous diagnostics are no longer valid.
     FileStarted {
         /// The file key.
         key: FileKey,
@@ -973,8 +1048,10 @@ pub enum CompileEvent {
         file: Utf8PathBuf,
         /// The 1-based count of files whose compilation has started, including this one.
         index: usize,
-        /// The number of files to compile. Files skipped after failures are never started, so
-        /// `index` may not reach `total`.
+        /// The number of files to compile.
+        ///
+        /// `index` may never reach it, because files that are skipped after a failure are never
+        /// started.
         total: usize,
     },
     /// The compiler reported a diagnostic for the file being compiled.
@@ -984,7 +1061,7 @@ pub enum CompileEvent {
         /// The diagnostic; it may refer to another file.
         diagnostic: Diagnostic,
     },
-    /// A file was compiled, failed, was cancelled, or was skipped.
+    /// A file was compiled, failed, was canceled, or was skipped.
     FileFinished {
         /// The file key.
         key: FileKey,
@@ -1008,18 +1085,18 @@ pub enum FileStatus {
     Skipped,
     /// The compile process was terminated.
     Cancelled,
-    /// The compile was cancelled before the file was started.
+    /// The compile was canceled before the file was started.
     NotStarted,
 }
 
 /// The overall result of a compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompileStatus {
-    /// Every file of the compile set is compiled.
+    /// Every file of the compile set is up to date now.
     Succeeded,
     /// A file failed or was skipped, or the plan has errors.
     Failed,
-    /// The compile was cancelled before it finished.
+    /// The compile was canceled before it finished.
     Cancelled,
 }
 
@@ -1030,10 +1107,12 @@ pub struct CompileReport {
     pub status: CompileStatus,
     /// What happened to each file of the compile set, in compile order.
     pub files: Vec<(FileKey, FileStatus)>,
-    /// The compile diagnostics of all files in the compile set: the stored warnings of
-    /// up-to-date files, and the messages of compiled files.
+    /// The diagnostics of the files in the compile set.
+    ///
+    /// For an up-to-date file, these are the stored diagnostics of its last compilation.
+    /// Files that were skipped or not started have no entry.
     pub diagnostics: BTreeMap<FileKey, Vec<Diagnostic>>,
-    /// The planning errors and warnings, which belong to the project diagnostics.
+    /// The errors and warnings that belong to the project diagnostics, such as those of the plan.
     pub project_diagnostics: Vec<Diagnostic>,
 }
 
@@ -1060,11 +1139,14 @@ pub struct CompileContext {
     pub cancel: CancellationToken,
 }
 
-/// Compiles the compile set of `input`: adopts the simulator and the width of `INTEGER`, plans,
-/// runs the compile processes, updates `state` and saves it.
+/// Compiles the files that `input` selects, and updates and saves `state`.
 ///
-/// While compile processes run, the saved state has [`CompileState::compiling`] set, so that a
-/// crash in the meantime discards the libraries.
+/// If the simulator or the width of `INTEGER` has changed since the last compile, all compiled
+/// libraries are deleted first.
+///
+/// While compile processes run, the saved state has [`CompileState::compiling`] set.
+/// After a crash in the meantime, the libraries are discarded when the output directory is opened
+/// the next time.
 pub async fn compile(
     input: &PlanInput<'_>,
     state: &mut CompileState,
@@ -1083,7 +1165,8 @@ pub async fn compile(
     let prune_diagnostics = prune_deleted_files(input, state, context).await;
     let plan = CompilePlan::new(input, state);
     if plan.compile_count() > 0 {
-        // Marks the libraries as changing, so that a crash before the end discards them.
+        // After a crash before the end of the compile, this flag causes the libraries to be
+        // discarded.
         state.compiling = true;
         if let Err(error) = state.save(input.layout) {
             tracing::warn!(%error, "failed to save the compile state");
@@ -1103,18 +1186,22 @@ pub async fn compile(
     report
 }
 
-/// Removes the design units of the deleted files that left the project from their library
-/// archives, and returns the errors of doing so, which are project diagnostics.
+/// Removes the design units of deleted files from the library archives, and returns the errors.
 ///
-/// `risim analyze` keeps the design units of a file that no call names, also of a deleted one,
-/// until `--prune` names it. So the state keys that [`prune_state`] would drop and whose path no
-/// longer exists are pruned: per library, by the prefix of the key, longest first, one
-/// `risim analyze --prune` with the library's options and the deleted paths, without
-/// `FileStarted` events. A file that left the project but still exists keeps its design units.
-/// Libraries with an external path or without an archive are skipped, and so are the
-/// SystemVerilog and Verilog files of `compilation-unit = "library"` libraries, whose group
-/// compiles again anyway. A file that an `obsolete-design-unit` report locates loses its state
-/// key, so that the plan compiles it again.
+/// `risim analyze` keeps the design units of a file until a call with `--prune` names the file.
+/// The compile only names files of the project, so this function names the deleted ones, in one
+/// call per library.
+/// It finds them in `state`, which still has their keys, because [`prune_state`] runs after the
+/// compile.
+/// A file that has left the project but still exists isn't pruned.
+///
+/// SystemVerilog and Verilog files of a library with `compilation-unit = "library"` are left out,
+/// because the change of their group causes the remaining files to be compiled again.
+/// `risim analyze` then drops the design units of all SystemVerilog files that the call doesn't
+/// name.
+/// Precompiled libraries and libraries without an archive are left out too.
+///
+/// The function doesn't send [`CompileEvent::FileStarted`] events.
 async fn prune_deleted_files(
     input: &PlanInput<'_>,
     state: &mut CompileState,
@@ -1126,7 +1213,7 @@ async fn prune_deleted_files(
         .files()
         .map(|(id, file)| file_key(project, id, &file.path))
         .collect();
-    // the key prefix of each library, longest first
+    // The key prefix of each library, longest first.
     let mut prefixes: Vec<(String, LibraryId)> = project
         .libraries()
         .map(|(id, library)| {
@@ -1161,10 +1248,12 @@ async fn prune_deleted_files(
     diagnostics
 }
 
-/// Runs `risim analyze --prune` with the deleted files `paths` of `library`, removes the state
-/// keys of the files that its `obsolete-design-unit` reports locate, and returns its errors,
-/// except the `io` error of a deleted file that the archive doesn't know, which has nothing to
-/// prune.
+/// Prunes the deleted files `paths` of `library` with `risim analyze --prune`, and returns the
+/// errors.
+///
+/// Design units of other files that depend on the removed ones become obsolete.
+/// `risim analyze` reports them, and the keys of their files are removed from `state`, so that the
+/// plan compiles these files again.
 async fn prune_library(
     input: &PlanInput<'_>,
     state: &mut CompileState,
@@ -1175,7 +1264,7 @@ async fn prune_library(
     let project = input.project;
     let layout = input.layout;
     let name = &project.library(library).name;
-    // a library of `--sv-library` without an archive would be an error
+    // `risim analyze` fails if a library of `--sv-library` has no archive.
     let analyze_args = project.analyze_args_searching(library, |dependency| {
         let dependency = project.library(dependency);
         dependency.is_external() || layout.library_archive(&dependency.name).is_file()
@@ -1222,8 +1311,8 @@ async fn prune_library(
         {
             obsolete.push(FileKey::new(name, &path));
         } else if report.code.as_deref() == Some(IO) {
-            // a deleted file that the archive doesn't know, such as one without design units,
-            // has nothing to prune
+            // The archive doesn't know the file, for example because the file had no design units.
+            // There is nothing to prune then.
         } else if report.severity == Severity::Error {
             diagnostics.push(Diagnostic::error(format!(
                 "pruning the deleted files of library {name}: {}",
@@ -1252,12 +1341,15 @@ fn prune_state(state: &mut CompileState, project: &Project) {
     state.files.retain(|key, _| keys.contains(key));
 }
 
+/// What the tasks of a compile share.
 struct Shared {
     plan: CompilePlan,
     context: CompileContext,
     started: AtomicUsize,
     total: usize,
-    /// The number of batches started so far, which orders the batches of one library.
+    /// The number of batches that have started, from which each batch gets its own number.
+    ///
+    /// The batches of one library run one after the other, so their numbers show their order.
     batches: AtomicUsize,
     /// The files whose design units a batch reported as obsolete, with the number of the batch.
     obsolete: Mutex<Vec<(FileKey, usize)>>,
@@ -1279,7 +1371,7 @@ impl FileResult {
     }
 }
 
-/// Runs the compile processes of `plan` and updates `state`; doesn't save it.
+/// Runs the compile processes of `compile_plan`, and updates `state` without saving it.
 pub async fn execute(
     compile_plan: CompilePlan,
     state: &mut CompileState,
@@ -1328,7 +1420,7 @@ pub async fn execute(
         let (unit, unit_results) = match joined {
             Ok(result) => result,
             Err(error) => {
-                // A panic in a unit; its files stay without result and count as failed.
+                // The task of a unit panicked. Its files have no result, so they count as failed.
                 tracing::error!(%error, "compile task failed");
                 continue;
             },
@@ -1352,8 +1444,10 @@ pub async fn execute(
     report
 }
 
-/// Removes the stored keys of the files whose design units a batch reported as obsolete, unless
-/// a later batch compiled them, so that they are compiled again.
+/// Removes the stored keys of the files with design units that a batch reported as obsolete, so
+/// that these files are compiled again.
+///
+/// A file that a later batch has compiled keeps its key.
 fn forget_obsolete(shared: &Shared, state: &mut CompileState) {
     let compiled_in = shared
         .compiled_in
@@ -1370,9 +1464,13 @@ fn forget_obsolete(shared: &Shared, state: &mut CompileState) {
     }
 }
 
+/// The index of a scheduling unit, and the results of its files with their indices into
+/// [`CompilePlan::files`].
 type UnitResults = (usize, Vec<(usize, FileResult)>);
 
-/// Starts compiling `unit`; `failed` are the files whose dependents must be skipped.
+/// Starts a task that compiles the scheduling unit `unit`.
+///
+/// `failed` has the files that weren't compiled successfully, whose dependents must be skipped.
 fn spawn_unit(
     tasks: &mut JoinSet<UnitResults>,
     shared: &Arc<Shared>,
@@ -1447,8 +1545,8 @@ fn finish(
         };
         report.files.push((file.key.clone(), result.status));
     }
-    // Compiled files may make their dependents obsolete, so those must be compiled again unless
-    // they were compiled after them.
+    // The design units of files that depend on the compiled ones may be obsolete now.
+    // Such a file loses its key unless it was compiled itself, so that it is compiled again.
     let obsolete = plan
         .graph
         .dependents(compiled.iter().copied())
@@ -1462,6 +1560,9 @@ fn finish(
     report
 }
 
+/// Compiles the files of `unit` that need it, one batch after the other.
+///
+/// `bad` has the files of other units whose dependents must be skipped.
 async fn run_unit(shared: &Shared, unit: usize, mut bad: FxHashSet<usize>) -> UnitResults {
     let plan = &shared.plan;
     let files = &plan.units[unit];
@@ -1526,15 +1627,16 @@ async fn run_unit(shared: &Shared, unit: usize, mut bad: FxHashSet<usize>) -> Un
 /// call made obsolete.
 const OBSOLETE_DESIGN_UNIT: &str = "obsolete-design-unit";
 
-/// The code of the error of `risim analyze` about a named file that it can't read; with
-/// `--prune`, a deleted file that the library doesn't know.
+/// The code of the error of `risim analyze` about a named file that it can't read.
+///
+/// With `--prune`, a file that doesn't exist causes this error only if the library doesn't know it.
 const IO: &str = "io";
 
-/// The code of the warning of `risim analyze` that a call changed the SystemVerilog options of
-/// a library with SystemVerilog sources of other files, whose design units become obsolete.
+/// The code of the warning of `risim analyze` that a call has changed the SystemVerilog options of
+/// a library, which makes the design units of the library's other SystemVerilog files obsolete.
 ///
-/// A compile always passes the library's full options, and its compile keys recompile the
-/// files whose options changed, so the warning tells the user nothing.
+/// Users don't need this warning.
+/// The options are part of the compile keys, so these files are compiled again anyway.
 const SV_OPTIONS_CHANGED: &str = "sv-options-changed";
 
 /// Whether `file` depends directly on one of the files `files`.
@@ -1605,16 +1707,20 @@ struct BatchOutput<'a> {
     /// The indices of the files into [`CompilePlan::files`].
     batch: &'a [usize],
     files: Vec<&'a PlannedFile>,
-    /// Whether a file has been reported as started.
+    /// Whether each file has been reported as started.
     ///
-    /// The first file starts with the batch, the others at their first report or at the end of
-    /// the batch, so that a cancel keeps the others from starting.
+    /// The first file starts with the batch.
+    /// Each other file starts with its first report, or at the end of the batch.
+    /// If the batch is canceled, the files that haven't started by then count as
+    /// [`FileStatus::NotStarted`].
     started: Vec<bool>,
     /// The diagnostics of each file.
     diagnostics: Vec<Vec<Diagnostic>>,
-    /// The output that isn't a JSON report, such as a crash message.
+    /// The output that isn't in JSON, such as a crash message.
     text: FailureOutput,
-    /// The sources the reports refer to, for converting their byte offsets.
+    /// The contents of the files that the reports refer to, for converting byte offsets.
+    ///
+    /// A file that can't be read has `None`.
     sources: FxHashMap<Utf8PathBuf, Option<Vec<u8>>>,
 }
 
@@ -1635,7 +1741,7 @@ impl<'a> BatchOutput<'a> {
         }
     }
 
-    /// Reports that the file `member` of the batch starts compiling, unless it did already.
+    /// Reports that the file `member` of the batch has started, unless this was reported before.
     fn start(&mut self, member: usize) {
         if std::mem::replace(&mut self.started[member], true) {
             return;
@@ -1653,8 +1759,9 @@ impl<'a> BatchOutput<'a> {
         );
     }
 
-    /// Takes a line of the output: a report goes to the file it is attributed to
-    /// ([`Self::member_of`]).
+    /// Processes a line of the output.
+    ///
+    /// A report is added to the diagnostics of the file that [`Self::member_of`] returns.
     fn push_line(&mut self, line: &str) {
         let report = match ReportLine::parse(line) {
             ReportLine::Diagnostic(report) => report,
@@ -1672,8 +1779,8 @@ impl<'a> BatchOutput<'a> {
         if report.code.as_deref() == Some(SV_OPTIONS_CHANGED) {
             return;
         }
-        // A design unit of a file outside the batch that the batch made obsolete; that file is
-        // compiled again ([`forget_obsolete`]).
+        // The batch has made a design unit of a file outside the batch obsolete.
+        // [`forget_obsolete`] later makes sure that this file is compiled again.
         if report.code.as_deref() == Some(OBSOLETE_DESIGN_UNIT)
             && let Some(path) = &report_path
             && !self.files.iter().any(|file| file.path == *path)
@@ -1727,15 +1834,18 @@ impl<'a> BatchOutput<'a> {
         }
     }
 
-    /// The member of the batch that `report`, located in `report_path`, is attributed to:
+    /// Returns the member of the batch to which `report` is assigned.
     ///
-    /// 1. the file of its location, if that is a member;
-    /// 2. else the first member among the files of its notes, such as the includer of an
-    ///    include file from an `included from here` note;
-    /// 3. else the first member whose includes found the file of its location;
-    /// 4. else the first member.
+    /// `report_path` is the file in which the report is located.
+    /// The first of these rules that finds a member applies:
     ///
-    /// The diagnostic keeps its own location, such as an include file.
+    /// 1. The member is the file `report_path` itself.
+    /// 2. A note of the report is located in the member. For example, the note `included from here`
+    ///    is in the file that includes an include file.
+    /// 3. An include of the member has found the file `report_path`.
+    /// 4. The member is the first of the batch.
+    ///
+    /// The diagnostic keeps its own location, even if that is in an include file.
     fn member_of(&self, report: &AnalysisReport, report_path: Option<&Utf8Path>) -> usize {
         let member = |path: &Utf8Path| self.files.iter().position(|file| file.path == path);
         let root = &self.shared.context.workspace_root;
@@ -1751,11 +1861,18 @@ impl<'a> BatchOutput<'a> {
             .unwrap_or(0)
     }
 
-    /// Returns the results of the files after the process ended with `result`.
+    /// Returns the results of the files after the process has ended with `result`.
     ///
-    /// A file that depends on a failed or skipped one of the batch is skipped, and its reports
-    /// are dropped. A failure of the process that no report explains, or an exit status other
-    /// than 1, the status of reported errors, such as a crash, fails every file without errors.
+    /// A file with a reported error has failed, and the files of the batch that depend on it are
+    /// skipped, without their reports.
+    ///
+    /// The process as a whole can also fail.
+    /// This is the case if it couldn't be run, or if it exited with an error status that the
+    /// reported errors don't explain.
+    /// `risim analyze` exits with status 1 after it has reported an error, so any other error
+    /// status, such as that of a crash, or status 1 without a reported error, is such a failure.
+    /// All files without errors of their own then fail too, or are skipped if they depend on a
+    /// failed one.
     fn finish(mut self, result: &io::Result<process::Outcome>) -> Vec<FileResult> {
         let first = self.files[0];
         let failure = match result {
@@ -1824,8 +1941,10 @@ impl<'a> BatchOutput<'a> {
     }
 }
 
-/// The beginning of the output of a compile process, which becomes the message of a failure
-/// without a parsable error. The output file has all of it.
+/// The beginning of the output of a compile process, without the reports.
+///
+/// It becomes the message of a failure that no report explains.
+/// The output file contains the complete output.
 #[derive(Debug, Default)]
 struct FailureOutput {
     text: String,
@@ -1834,9 +1953,9 @@ struct FailureOutput {
 }
 
 impl FailureOutput {
-    /// At most this many lines are kept…
+    /// The maximum number of lines that are kept.
     const MAX_LINES: usize = 50;
-    /// …and at most about this many bytes.
+    /// The approximate maximum number of bytes that are kept.
     const MAX_BYTES: usize = 8 * 1024;
 
     fn push(&mut self, line: &str) {
@@ -1854,7 +1973,9 @@ impl FailureOutput {
         self.lines += 1;
     }
 
-    /// The trimmed output, pointing to `output_file` if it was cut off; `None` if it is empty.
+    /// Returns the trimmed output, or `None` if it is empty.
+    ///
+    /// If the output was cut off, the message refers to `output_file`.
     fn message(&self, output_file: &Utf8Path) -> Option<String> {
         let text = self.text.trim();
         if self.truncated {

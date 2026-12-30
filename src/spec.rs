@@ -2,18 +2,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The programmatic description of a project: libraries, features, options and configurations.
+//! The description of a project: its libraries, VUnit features, options, and configurations.
 //!
-//! This replaces the setters of VUnit's Python API (`ui/__init__.py`, `ui/library.py`,
-//! `ui/testbench.py`). A `risim-config.toml` is turned into a [`ProjectSpec`] by the `config`
-//! module; tests and other embedders can build one directly.
+//! The [`config`](crate::config) module creates a [`ProjectSpec`] from a `risim-config.toml`.
+//! Tests and other programs can also build one directly.
+//! The spec replaces the setters of VUnit's Python API (`ui/__init__.py`, `ui/library.py`, and
+//! `ui/testbench.py`).
 //!
-//! [`Options`] are the options of analysis, of the project and of each library: a library's key
-//! replaces the project's, except `defines` and `vhdl_defines`, which merge by name
-//! ([`Options::for_library`]).
-//! The builtin libraries take `relaxed` only ([`Options::for_builtins`]), and a library without
-//! SystemVerilog or Verilog files takes `relaxed`, `max_nesting_depth`, `psl_comments`,
-//! `vhdl_defines`, and `encoding` only ([`Options::without_sv_keys`]).
+//! # Options of analysis
+//!
+//! Both the project and each library can have [`Options`].
+//! [`Options::for_library`] merges them: a key of the library replaces the same key of the project,
+//! except that `defines` and `vhdl_defines` are merged by name.
+//!
+//! Not all options apply to every library:
+//!
+//! - The built-in libraries only have the option `relaxed`; see [`Options::for_builtins`].
+//! - A library without SystemVerilog or Verilog files doesn't have the options that only concern
+//!   these languages; see [`Options::without_sv_keys`].
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -31,19 +37,20 @@ use crate::simulator::RunOptions;
 use crate::simulator::overlay_run_options;
 use crate::vhdl_standard::VhdlStandard;
 
-/// The whole project: libraries and their sources, options and test configurations.
+/// The whole project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectSpec {
-    /// The standard for all files that don't override it.
+    /// The standard of all VHDL files for which neither the library nor a pattern sets another one.
     pub vhdl_standard: VhdlStandard,
-    /// The width of the type `INTEGER` (`integer-bits`), or `None` for that of the standard
-    /// ([`Self::integer_width`]).
+    /// The width of the type `INTEGER` (`integer-bits`), or `None` for the default of the standard.
+    ///
+    /// [`Self::integer_width`] returns the width that applies.
     pub integer_width: Option<IntegerWidth>,
-    /// Optional VUnit features. The VUnit core libraries, com and OSVVM are always added.
+    /// Optional parts of VUnit.
     pub features: BTreeSet<Feature>,
-    /// User libraries, in the order they are added to the project.
+    /// The user's libraries, in the order in which they are added to the project.
     pub libraries: Vec<LibrarySpec>,
-    /// The options of the project (`[options]`), over which each library's own options go.
+    /// The options of the project (`[options]`), which the options of a library can override.
     pub options: Options,
     /// Options for elaboration and simulation.
     pub sim_options: SimOptions,
@@ -57,14 +64,15 @@ impl ProjectSpec {
         Self::default()
     }
 
-    /// The width of the type `INTEGER` in all libraries: the configured one, else the default of
-    /// the project's standard.
+    /// Returns the width of the type `INTEGER` in all libraries.
+    ///
+    /// This is the configured width, or else the default of the project's standard.
     pub fn integer_width(&self) -> IntegerWidth {
         self.integer_width
             .unwrap_or_else(|| IntegerWidth::default_of(self.vhdl_standard))
     }
 
-    /// Adds a library with sources matching `patterns`.
+    /// Adds a library with the source files that match `patterns`.
     pub fn add_library<P: Into<String>>(
         &mut self,
         name: impl Into<String>,
@@ -99,15 +107,17 @@ impl ProjectSpec {
     }
 }
 
-/// An optional part of VUnit, on top of the core libraries, com and OSVVM.
+/// An optional part of VUnit.
 ///
-/// `array_util` and `json4vhdl` don't exist anymore in VUnit 5.
+/// VUnit's core packages, its package `com`, and OSVVM don't need a feature; see
+/// [`builtins::select`](crate::builtins::select).
+/// VUnit 5 no longer has the former features `array_util` and `json4vhdl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Feature {
-    /// The random package (`vunit_lib.random_pkg`), which needs OSVVM.
+    /// The random package (`vunit_lib.random_pkg`), which requires OSVVM.
     Random,
-    /// The verification component library, which needs com and OSVVM.
+    /// The library of verification components, which requires `com` and OSVVM.
     VerificationComponents,
 }
 
@@ -149,20 +159,24 @@ impl FromStr for Feature {
 /// A library of the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibrarySpec {
-    /// A library compiled from source files. For `vunit_lib`, the files are added to the
-    /// VUnit library.
+    /// A library that is compiled from source files.
+    ///
+    /// If its name is `vunit_lib`, the files are added to VUnit's own library.
     Sources {
         /// The library name.
         name: String,
-        /// Patterns of the source files.
+        /// The patterns of the source files.
         files: Vec<FilePattern>,
         /// The standard of the library's files, if it differs from the project's.
         vhdl_standard: Option<VhdlStandard>,
-        /// The library's own options (`[libraries.NAME.options]`), unmerged; those of the
-        /// library's files are [`Options::for_library`] of the project's with them.
+        /// The library's own options (`[libraries.NAME.options]`), not merged with those of the
+        /// project.
+        ///
+        /// [`Options::for_library`] merges them.
         options: Options,
     },
-    /// A precompiled library. It is never compiled, only passed to the simulator with `-L`.
+    /// A precompiled library, which is never compiled and only passed to `risim analyze` and
+    /// risim-runner.
     External {
         /// The library name.
         name: String,
@@ -182,16 +196,18 @@ impl LibrarySpec {
 
 /// A glob pattern for source files.
 ///
-/// Relative patterns are resolved against the workspace root. Supported syntax: `*`, `?`,
-/// `[…]` and `**` for any number of directories.
+/// A relative pattern is resolved against the workspace root.
+/// The syntax consists of `*`, `?`, `[…]`, `{…}`, and `**` for any number of directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePattern {
     /// The pattern as written.
     pub pattern: String,
-    /// The standard of the VHDL files that the pattern matches, if it differs from their library's;
-    /// it also applies to the files that an earlier pattern of the library collects.
+    /// The standard of the VHDL files that match the pattern, if it differs from the standard of
+    /// their library.
+    ///
+    /// It applies even to files that an earlier pattern of the library matches too.
     pub vhdl_standard: Option<VhdlStandard>,
-    /// Where the pattern is written in the configuration file, for diagnostics.
+    /// The location of the pattern in the configuration file, for diagnostics.
     pub location: Option<PatternLocation>,
 }
 
@@ -205,7 +221,8 @@ impl FilePattern {
         }
     }
 
-    /// Returns `diagnostic`, a problem with the pattern, at the pattern's location.
+    /// Returns `diagnostic`, which describes a problem with the pattern, with the pattern's
+    /// location.
     pub(crate) fn locate(&self, diagnostic: Diagnostic) -> Diagnostic {
         match &self.location {
             Some(location) => diagnostic.in_file(&location.file).at(Some(location.range)),
@@ -214,9 +231,9 @@ impl FilePattern {
     }
 }
 
-/// The width of the type `INTEGER` of a project (`integer-bits`, `--integer-bits`).
+/// The width of the type `INTEGER` (`integer-bits`, `--integer-bits`).
 ///
-/// All libraries of a project have the same one, since libraries that were analyzed with
+/// It is the same for all libraries of a project, because libraries that were analyzed with
 /// different widths can't be combined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,7 +246,7 @@ pub enum IntegerWidth {
 }
 
 impl IntegerWidth {
-    /// Returns the default of `standard`, the same as that of `risim analyze`.
+    /// Returns the default width of `standard`, which is the same as in `risim analyze`.
     pub const fn default_of(standard: VhdlStandard) -> Self {
         match standard {
             VhdlStandard::Vhdl1993 | VhdlStandard::Vhdl2002 | VhdlStandard::Vhdl2008 => {
@@ -253,72 +270,86 @@ impl IntegerWidth {
 pub struct PatternLocation {
     /// The configuration file.
     pub file: Utf8PathBuf,
-    /// The range of the pattern string.
+    /// The range of the string that contains the pattern or the directory.
     pub range: Range,
 }
 
-/// The options of the project (`[options]`) or of a library (`[libraries.NAME.options]`).
+/// The options of analysis, for the project (`[options]`) or for a library
+/// (`[libraries.NAME.options]`).
 ///
-/// They hold what analysis needs; the run options of the same table, such as `opt-level`, are
-/// in [`SimOptions::run_options`].
-/// The standard of the VHDL files isn't among them ([`ProjectSpec::vhdl_standard`],
-/// [`LibrarySpec::Sources`], [`FilePattern::vhdl_standard`]), since files can differ in it, and
-/// neither is the width of `INTEGER` ([`ProjectSpec::integer_width`]), which all libraries share.
-/// Apart from `relaxed`, `max_nesting_depth`, `psl_comments`, `vhdl_defines`, and `encoding`, they
-/// are options of SystemVerilog and Verilog files only, which reach `risim analyze` only for
-/// libraries with such files ([`Options::without_sv_keys`]).
+/// Only the keys `relaxed`, `max_nesting_depth`, `psl_comments`, `vhdl_defines`, and `encoding`
+/// concern VHDL files.
+/// All others are only for SystemVerilog and Verilog files, and `risim analyze` gets them only for
+/// libraries with such files; see [`Options::without_sv_keys`].
+///
+/// These options are elsewhere:
+///
+/// - The run options in the same table, such as `opt-level`, are in [`SimOptions::run_options`].
+/// - The standard of the VHDL files can differ between files, so it is in
+///   [`ProjectSpec::vhdl_standard`], [`LibrarySpec::Sources`], and [`FilePattern::vhdl_standard`].
+/// - The width of `INTEGER` is the same in all libraries, so it is in
+///   [`ProjectSpec::integer_width`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
-    /// Relaxed analysis (`--relaxed`); project level only.
+    /// Whether analysis is relaxed (`--relaxed`); only for the project.
     ///
-    /// Elaboration takes the run option `relaxed` instead: a [`ProjectSpec`] built in code sets
-    /// that too for relaxed elaboration, as reading `relaxed = true` from `[options]` does.
+    /// This doesn't affect elaboration, which has the run option `relaxed`.
+    /// The key `relaxed` in `[options]` sets both, but code that builds a [`ProjectSpec`] has to
+    /// set the run option itself.
     pub relaxed: bool,
-    /// The deepest nesting of VHDL constructs that analysis accepts (`max-nesting-depth`,
-    /// `--max-nesting-depth`), from 64 to 10000, or the default of `risim analyze`, 64; project
-    /// level only.
-    pub max_nesting_depth: Option<u32>,
-    /// Whether the PSL text of `-- psl` comments in VHDL files is analyzed (`psl-comments`,
-    /// `--psl-comments`); a library's goes over the project's, so `false` in a library turns the
-    /// project's off.
-    pub psl_comments: Option<bool>,
-    /// The identifiers that the conditional analysis of the VHDL files compares (`vhdl-defines`,
-    /// `--vhdl-define`), by their names in lowercase, since VHDL ignores their case; a library's
-    /// go over the project's by name, where `None` removes the project's.
+    /// The maximum nesting depth of VHDL constructs (`max-nesting-depth`, `--max-nesting-depth`),
+    /// from 64 to 10000; only for the project.
     ///
-    /// [`check_define`](crate::vhdl_conditional::check_define) says which are valid.
+    /// With `None`, the default of `risim analyze` applies, which is 64.
+    pub max_nesting_depth: Option<u32>,
+    /// Whether the PSL text in `-- psl` comments of VHDL files is analyzed (`psl-comments`,
+    /// `--psl-comments`).
+    ///
+    /// A library can also turn the option of the project off, with `false`.
+    pub psl_comments: Option<bool>,
+    /// The identifiers that the conditional analysis of VHDL files can use (`vhdl-defines`,
+    /// `--vhdl-define`), with their values.
+    ///
+    /// The names are in lowercase, because VHDL ignores their case.
+    /// A library can replace an identifier of the project, or remove it with the value `None`.
+    /// [`check_define`](crate::vhdl_conditional::check_define) checks whether an identifier is
+    /// valid.
     pub vhdl_defines: BTreeMap<String, Option<String>>,
-    /// The directories that a quoted `` `include `` searches (`include-dirs`), in order; a
-    /// library's replace the project's.
+    /// The directories that a quoted `` `include `` searches (`include-dirs`), in order.
+    ///
+    /// The list of a library replaces the list of the project.
     pub include_dirs: Option<Vec<IncludeDir>>,
-    /// The macros defined at the start of every compilation unit (`defines`), by their names
-    /// without formal arguments; a library's go over the project's by name.
+    /// The macros that are defined at the start of every compilation unit (`defines`), by their
+    /// names without formal arguments.
+    ///
+    /// A library can replace a macro of the project, or remove it with [`Define::Removed`].
     pub defines: BTreeMap<String, Define>,
     /// How the library's files form compilation units (`compilation-unit`).
     pub compilation_unit: Option<CompilationUnit>,
-    /// The keywords that the files start with (`keywords`), instead of those of their
-    /// extension.
+    /// The keywords with which each file starts (`keywords`).
+    ///
+    /// With `None`, they depend on the extension of the file.
     pub keywords: Option<KeywordVersion>,
-    /// The time unit and precision of the design elements that set none
-    /// (`default-timescale`), instead of 1ns/1ns.
+    /// The time unit and precision of design elements that don't set their own
+    /// (`default-timescale`).
+    ///
+    /// With `None`, they are 1ns/1ns.
     pub default_timescale: Option<TimeScale>,
-    /// The encoding of the library's files of both languages and of their include files
+    /// The encoding of the library's files in all languages, and of their include files
     /// (`encoding`).
     pub encoding: Option<Encoding>,
-    /// The libraries that the library's SystemVerilog files search for packages and
-    /// definitions (`sv-libraries`), in order; library level only.
+    /// The libraries in which the library's SystemVerilog files search for packages and definitions
+    /// (`sv-libraries`), in order; only for a library.
     pub sv_libraries: Option<Vec<String>>,
 }
 
 impl Options {
-    /// The arguments of `risim analyze` for these options, in their single-argument long forms,
-    /// without those of the defaults.
+    /// Returns the arguments of `risim analyze` for these options.
     ///
-    /// The order is fixed, so that equal options give equal arguments: `--relaxed`,
-    /// `--max-nesting-depth`, `--psl-comments`, each identifier of `vhdl_defines` by name,
-    /// `--encoding`, `--keywords`, `--compilation-unit`, `--default-timescale`, each include
-    /// directory, each define by name, and each SystemVerilog library.
-    /// The removed identifiers and defines are left out.
+    /// Options that aren't set are left out.
+    /// The same applies to `psl_comments` with the value `false`, to [`CompilationUnit::File`], and
+    /// to removed identifiers and macros.
+    /// The order of the arguments is fixed, so that equal options have equal arguments.
     pub fn analyze_args(&self) -> Vec<String> {
         let Self {
             relaxed,
@@ -382,13 +413,18 @@ impl Options {
         args
     }
 
-    /// The options of a library whose own options are `library`, with these as the project's.
+    /// Returns the options that apply to a library.
     ///
-    /// A key of the library replaces the project's, also `psl_comments`, except `defines` and
-    /// `vhdl_defines`, which go over the project's by name, where [`Define::Removed`] and `None`
-    /// drop the project's of that name.
-    /// `relaxed` and `max_nesting_depth` are the project's, and `sv_libraries` the library's, since
-    /// each is set at one level only.
+    /// `self` contains the options of the project, and `library` those that the library sets
+    /// itself.
+    ///
+    /// A key of the library replaces the same key of the project.
+    /// There are two kinds of exceptions:
+    ///
+    /// - `defines` and `vhdl_defines` are merged by name. [`Define::Removed`] and `None` remove the
+    ///   project's entry with this name.
+    /// - `relaxed` and `max_nesting_depth` always come from the project, and `sv_libraries` from
+    ///   the library, because they can be set only there.
     #[must_use]
     pub fn for_library(&self, library: &Self) -> Self {
         let Self {
@@ -438,8 +474,9 @@ impl Options {
         }
     }
 
-    /// The options of the builtin libraries (VUnit's and OSVVM) with these as the project's:
-    /// `relaxed` only.
+    /// Returns the options of the built-in libraries (VUnit's and OSVVM).
+    ///
+    /// `self` contains the options of the project, of which only `relaxed` applies.
     #[must_use]
     pub fn for_builtins(&self) -> Self {
         Self {
@@ -448,12 +485,12 @@ impl Options {
         }
     }
 
-    /// These options without the keys of SystemVerilog and Verilog files, such as `keywords`
-    /// and `default-timescale`: `relaxed`, `max_nesting_depth`, `psl_comments`, `vhdl_defines`, and
-    /// `encoding` only.
+    /// Returns these options without the keys that only concern SystemVerilog and Verilog files,
+    /// such as `keywords`.
     ///
-    /// A library without such files is analyzed with these, so that its arguments, and with
-    /// them its compile keys, don't depend on the other keys.
+    /// A library without such files is analyzed with the result.
+    /// Its arguments, and therefore its compile keys, then don't change if one of the other keys
+    /// does.
     #[must_use]
     pub fn without_sv_keys(&self) -> Self {
         Self {
@@ -470,10 +507,12 @@ impl Options {
 /// A directory of `include-dirs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncludeDir {
-    /// The directory, as written, relative to the workspace root, or resolved against it in the
-    /// options of a collected library.
+    /// The path of the directory.
+    ///
+    /// In the spec, it is as written, and may be relative to the workspace root.
+    /// In the options of a [`CollectedLibrary`](crate::sources::CollectedLibrary), it is absolute.
     pub path: Utf8PathBuf,
-    /// Where the directory is written in the configuration file, for diagnostics.
+    /// The location of the directory in the configuration file, for diagnostics.
     pub location: Option<PatternLocation>,
 }
 
@@ -487,17 +526,20 @@ impl IncludeDir {
     }
 }
 
-/// A macro of `defines`.
+/// A macro in `defines`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Define {
-    /// A defined macro: `true` or `""` for an empty one, or its text.
+    /// A macro that is defined.
     Defined {
-        /// The formal arguments in their parentheses, such as `(a,b)`, if the macro has them.
+        /// The formal arguments in parentheses, such as `(a,b)`, if the macro has any.
         formals: Option<String>,
-        /// The text of the macro, empty for an empty one.
+        /// The text of the macro.
+        ///
+        /// It is empty if the configuration file has the value `true` or `""`.
         text: String,
     },
-    /// `false` in a library: the project's macro of the name isn't defined for it.
+    /// The value `false` in a library: the project's macro with this name isn't defined in the
+    /// library.
     Removed,
 }
 
@@ -511,12 +553,14 @@ impl Define {
     }
 }
 
-/// How the SystemVerilog files of a library form compilation units (`compilation-unit`).
+/// How the SystemVerilog and Verilog files of a library form compilation units
+/// (`compilation-unit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompilationUnit {
     /// Each file is a compilation unit of its own; the default.
     File,
-    /// The files of the library form one compilation unit, in the order of collection.
+    /// All files of the library together form one compilation unit, in the order in which they were
+    /// collected.
     Library,
 }
 
@@ -555,7 +599,9 @@ impl Encoding {
     }
 }
 
-/// The version specifiers of `` `begin_keywords `` (IEEE 1800 22.14), the values of `keywords`.
+/// The valid values of the option `keywords`.
+///
+/// These are the version specifiers of `` `begin_keywords `` (IEEE 1800 22.14).
 pub const KEYWORD_VERSIONS: [&str; 9] = [
     "1364-1995",
     "1364-2001",
@@ -568,11 +614,13 @@ pub const KEYWORD_VERSIONS: [&str; 9] = [
     "1800-2023",
 ];
 
-/// The directives of IEEE 1800-2023 clause 22, as 22.1 lists them, without `` ` ``; no macro
-/// of `defines` may be named after one (22.5.1).
+/// The names of the compiler directives without `` ` ``, as listed in IEEE 1800-2023 22.1.
 ///
-/// A copy of hydrolyze's list (`hydrolyze::is_sv_directive`), since this crate builds without
-/// hydrolyze; riSim's tests check that the two agree.
+/// A macro of `defines` can't have one of these names (22.5.1).
+///
+/// The list is a copy, because this crate doesn't depend on hydrolyze.
+/// A test in `risim-lsp` checks that all of them are directives for hydrolyze
+/// (`hydrolyze::is_sv_directive`).
 pub const SV_DIRECTIVES: [&str; 22] = [
     "__FILE__",
     "__LINE__",
@@ -598,7 +646,7 @@ pub const SV_DIRECTIVES: [&str; 22] = [
     "undefineall",
 ];
 
-/// A version of `keywords`, one of [`KEYWORD_VERSIONS`].
+/// A valid value of the option `keywords`, which is one of [`KEYWORD_VERSIONS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeywordVersion(&'static str);
 
@@ -632,17 +680,21 @@ impl FromStr for KeywordVersion {
     }
 }
 
-/// The time units of `` `timescale `` (IEEE 1800 22.7), from the coarsest.
+/// The time units of `` `timescale `` (IEEE 1800 22.7), from the coarsest to the finest.
 pub const TIME_UNITS: [&str; 6] = ["s", "ms", "us", "ns", "ps", "fs"];
 
-/// A time unit and precision of `default-timescale`, such as `1ns/1ps`: each 1, 10, or 100 of
-/// one of [`TIME_UNITS`], the precision not coarser than the unit (IEEE 1800 3.14, 22.7).
+/// A time unit and precision for `default-timescale`, such as `1ns/1ps`.
 ///
-/// [`FromStr`] takes the arguments of `` `timescale ``, also with spaces between number and
-/// unit and around the `/`, as in `1 ns / 1 ps`; [`Display`](fmt::Display) writes the
-/// normalized form without spaces, which `--default-timescale` gets.
-/// It is a copy of hydrolyze's grammar (`hydrolyze::TimeScale`), since this crate builds
-/// without hydrolyze; riSim's tests check that the two agree.
+/// Each of them is 1, 10, or 100 of one of the [`TIME_UNITS`], and the precision can't be coarser
+/// than the unit (IEEE 1800 3.14 and 22.7).
+///
+/// [`FromStr`] accepts what `` `timescale `` accepts.
+/// There may be spaces around each number and unit, as in `1 ns / 1 ps`.
+/// [`Display`](fmt::Display) writes the form without spaces, which `--default-timescale` gets.
+///
+/// The grammar is copied from `hydrolyze::TimeScale`, because this crate doesn't depend on
+/// hydrolyze.
+/// A test in `risim-lsp` checks that they agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TimeScale {
     /// The time unit.
@@ -651,18 +703,19 @@ pub struct TimeScale {
     precision: TimeValue,
 }
 
-/// A time unit or precision: a magnitude of 1, 10, or 100 and a unit.
+/// A time unit or precision, which is a magnitude and a unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TimeValue {
-    /// 1, 10, or 100.
+    /// The magnitude: 1, 10, or 100.
     magnitude: u8,
     /// The index of the unit in [`TIME_UNITS`].
     unit: u8,
 }
 
 impl TimeValue {
-    /// Parses a time value with optional spaces around it and between number and unit, such
-    /// as ` 10 ns`.
+    /// Parses a time value such as `10 ns`.
+    ///
+    /// Spaces are allowed around it, and between the number and the unit.
     fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         let split = text.find(|char: char| char.is_ascii_alphabetic())?;
@@ -680,14 +733,14 @@ impl TimeValue {
         })
     }
 
-    /// The power of ten of the value in seconds, such as -8 for `10ns`.
+    /// Returns the value in seconds as an exponent of ten, for example -8 for `10ns`.
     fn exponent(self) -> i32 {
         let digits = match self.magnitude {
             100 => 2,
             10 => 1,
             _ => 0,
         };
-        // the units are a factor of 1000 apart, from 1 s
+        // Each unit is 1000 times smaller than the previous one, starting with 1 s.
         digits - 3 * i32::from(self.unit)
     }
 }
@@ -709,8 +762,7 @@ impl fmt::Display for TimeScale {
     }
 }
 
-/// A string that isn't a [`TimeScale`]: no time unit and precision as `` `timescale `` takes
-/// them, or a precision coarser than the unit.
+/// A string that isn't a valid [`TimeScale`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid time scale '{0}'")]
 pub struct InvalidTimeScale(pub String);
@@ -730,34 +782,34 @@ impl FromStr for TimeScale {
     }
 }
 
-/// Options for elaboration and simulation (`risim-runner run`).
+/// The options of elaboration and simulation (`risim-runner run`).
 ///
-/// A test configuration overrides the project, and still-unset fields take their defaults when
-/// the command line is built: no run options, assert stop level `error`, IEEE assertions
-/// enabled, and a new seed per run.
+/// A test configuration overrides the options of the project.
+/// A field that neither of them sets gets its default when the command line is built.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SimOptions {
-    /// Extra options of the runner, keys of its JSON object such as `relaxed` or `opt-level`,
-    /// which override the runtime's defaults.
+    /// Run options of risim-runner, such as `relaxed` or `opt-level`.
     ///
-    /// They can't set the keys that every simulation sets
-    /// ([`SIMULATION_KEYS`](crate::simulator::SIMULATION_KEYS)); those of a configuration go
-    /// over those of the project by the layer rule of [`overlay_run_options`].
+    /// They override the defaults of the runtime.
+    /// Those of a configuration are merged with those of the project by [`overlay_run_options`].
+    /// The keys that every simulation sets itself aren't allowed; see
+    /// [`SIMULATION_KEYS`](crate::simulator::SIMULATION_KEYS).
     pub run_options: Option<RunOptions>,
-    /// The lowest assertion severity that stops the simulation; default `error`.
+    /// The lowest assertion severity that stops the simulation; by default [`AssertLevel::Error`].
     pub vhdl_assert_stop_level: Option<AssertLevel>,
-    /// Which failed assertions of library `ieee` are reported, the run option `ieee-asserts`;
-    /// default [`IeeeAsserts::Enable`].
+    /// Which failed assertions of the library `ieee` are reported (the run option `ieee-asserts`);
+    /// by default [`IeeeAsserts::Enable`].
     ///
-    /// VUnit's `disable_ieee_warnings = true` is `Some(WarningsOff)`.
+    /// `Some(WarningsOff)` corresponds to VUnit's `disable_ieee_warnings = true`.
     pub ieee_asserts: Option<IeeeAsserts>,
-    /// The seed; default is a new random seed for every run.
+    /// The seed; by default, every run gets a new random one.
     pub seed: Option<String>,
 }
 
 impl SimOptions {
-    /// Returns these options with every field that `overrides` sets replaced, except the run
-    /// options, where those of `overrides` go over these by [`overlay_run_options`].
+    /// Returns these options with the fields replaced that `overrides` sets.
+    ///
+    /// The run options are merged with [`overlay_run_options`] instead.
     #[must_use]
     pub fn overridden_by(&self, overrides: &Self) -> Self {
         let run_options = match (&self.run_options, &overrides.run_options) {
@@ -779,16 +831,16 @@ impl SimOptions {
     }
 }
 
-/// Which failed assertions of library `ieee` a simulation reports, the run option
-/// `ieee-asserts`.
+/// Which failed assertions of the library `ieee` a simulation reports (the run option
+/// `ieee-asserts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IeeeAsserts {
-    /// All of them.
+    /// All failed assertions.
     Enable,
-    /// Errors and failures; notes and warnings are dropped.
+    /// Only errors and failures, no notes and warnings.
     WarningsOff,
-    /// None.
+    /// No failed assertions.
     Disable,
 }
 
@@ -803,15 +855,15 @@ impl IeeeAsserts {
     }
 }
 
-/// The assertion severity at which a simulation stops.
+/// The lowest assertion severity that stops a simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssertLevel {
-    /// Stop on warnings and above.
+    /// Warnings, errors, and failures stop the simulation.
     Warning,
-    /// Stop on errors and failures.
+    /// Errors and failures stop the simulation.
     Error,
-    /// Stop on failures only.
+    /// Only failures stop the simulation.
     Failure,
 }
 
@@ -832,19 +884,25 @@ impl fmt::Display for AssertLevel {
     }
 }
 
-/// Configurations of a testbench (`lib.tb`) or of one of its tests (`lib.tb.test`).
+/// The settings for a testbench or for one of its tests.
+///
+/// [`discover`](crate::discovery::discover) applies them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TestConfigSpec {
-    /// `lib.tb` or `lib.tb.test`.
+    /// The name of the target: `lib.tb` for a testbench, or `lib.tb.test` for a test.
     pub target: String,
-    /// Named configurations; if there are any, the default configuration isn't run.
+    /// The named configurations that are added to the target.
+    ///
+    /// If there are any, the default configuration doesn't run.
     pub configurations: Vec<ConfigurationSpec>,
-    /// Generics set in all configurations of the target before `configurations` are added, so
-    /// the added configurations inherit them.
+    /// Generics for all configurations of the target.
+    ///
+    /// They are set before `configurations` are added, so the added ones inherit them.
     pub generics: BTreeMap<String, String>,
-    /// Simulation options set in all configurations of the target, like `generics`.
+    /// Simulation options for all configurations of the target; the added ones inherit them too.
     pub sim_options: SimOptions,
-    /// A VHDL configuration to elaborate in all configurations of the target, like `generics`.
+    /// The VHDL configuration that all configurations of the target elaborate; the added ones
+    /// inherit it too.
     pub vhdl_configuration_name: Option<String>,
 }
 
@@ -853,13 +911,18 @@ pub struct TestConfigSpec {
 pub struct ConfigurationSpec {
     /// The configuration name, which becomes part of the testcase names.
     pub name: String,
-    /// Generic values.
+    /// The values of generics by name.
     pub generics: BTreeMap<String, String>,
-    /// Simulation options on top of the project's.
+    /// Simulation options that override those that the configuration inherits.
     pub sim_options: SimOptions,
-    /// User attributes (names starting with `.`) and their values. The builtin attribute
-    /// `fail_on_warning` sets the assert stop level to warning, or to error if its value is
-    /// `false`; `run_all_in_same_sim` is ignored.
+    /// Attributes and their values.
+    ///
+    /// The names of user attributes start with `.`.
+    /// Two other names are allowed:
+    ///
+    /// - `fail_on_warning` sets the assertion severity that stops the simulation to `warning`, or
+    ///   to `error` if its value is `false`.
+    /// - `run_all_in_same_sim` is ignored.
     pub attributes: BTreeMap<String, String>,
     /// A VHDL configuration to elaborate instead of the testbench entity.
     pub vhdl_configuration_name: Option<String>,
@@ -899,7 +962,7 @@ mod tests {
         assert_eq!(merged.ieee_asserts, Some(IeeeAsserts::WarningsOff));
         assert_eq!(merged.vhdl_assert_stop_level, None);
 
-        // A configuration's run options go over the project's by the layer rule: its
+        // The run options of a configuration are merged with those of the project.
         // `opt-level` drops the project's `opt.*` keys.
         let project = SimOptions {
             run_options: Some(RunOptions::from_iter([
@@ -945,7 +1008,7 @@ mod tests {
             .collect()
     }
 
-    /// Options with every key set, `library` level ones included.
+    /// Returns options in which every key is set, also those that only a library can set.
     fn every_key() -> Options {
         Options {
             relaxed: true,
@@ -997,7 +1060,7 @@ mod tests {
                 "--sv-library=a",
             ]
         );
-        // The defaults are omitted.
+        // These values are the defaults, so they have no arguments.
         let defaults = Options {
             psl_comments: Some(false),
             include_dirs: Some(Vec::new()),
@@ -1011,7 +1074,7 @@ mod tests {
     #[test]
     fn libraries_and_builtins_keep_relaxed() {
         assert_eq!(relaxed().for_builtins(), relaxed());
-        // The builtins drop the nesting limit.
+        // The built-in libraries don't have the nesting limit.
         assert_eq!(every_key().for_builtins(), relaxed());
         assert_eq!(relaxed().for_library(&Options::default()), relaxed());
         assert_eq!(
@@ -1044,7 +1107,7 @@ mod tests {
             sv_libraries: None,
         };
 
-        // Without keys of its own, a library takes the project's.
+        // A library without keys of its own has those of the project.
         assert_eq!(project.for_library(&Options::default()), project);
 
         let library = Options {
@@ -1082,7 +1145,7 @@ mod tests {
             }
         );
 
-        // A library's `psl_comments` goes over the project's.
+        // `psl_comments` of a library overrides the project's.
         let off = Options {
             psl_comments: Some(false),
             ..Options::default()
@@ -1093,7 +1156,7 @@ mod tests {
             Some(true)
         );
 
-        // `relaxed` and `max_nesting_depth` stay the project's.
+        // `relaxed` and `max_nesting_depth` always come from the project.
         assert!(!Options::default().for_library(&relaxed()).relaxed);
         assert_eq!(
             Options::default()

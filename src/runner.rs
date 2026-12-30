@@ -2,61 +2,88 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Running testcases: one simulation per test.
+//! Running testcases, each in a simulation of its own.
 //!
-//! A port of `test/suites.py` (`TestRun`, `encode_dict`) and the output paths of
-//! `test/runner.py`, for a single test per simulation:
+//! This module is a port of `test/suites.py` (`TestRun` and `encode_dict`), and of the output paths
+//! in `test/runner.py`.
+//! [`SimulationPlan::new`] finds the testcases that match the requested patterns, and prepares a
+//! [`PlannedTest`] for each of them.
+//! [`simulate`] runs these tests concurrently.
 //!
-//! - **Resolution:** [`SimulationPlan::new`] matches the requested patterns against the
-//!   testcases and prepares a [`PlannedTest`] per match, with the run options and the seed
-//!   choice of the first request that matches it.
-//! - **Run:** each test first takes its testcase lock, so the same testcase never runs twice at
-//!   once, has the lease provider end a simulator of the testcase that it holds
-//!   ([`LeaseProvider::release_held`]), then takes a permit of the simulation limit with its
-//!   threads ([`crate::threads`]), and then the lease of its threads. Tests whose lock is free
-//!   get permits in name order; a test whose lock is held by another simulation waits for it
-//!   without holding up the others. Each test with a lease recreates its output directory, gets
-//!   a seed and its `runner_cfg` generic, and runs the simulator (`risim-runner run`, with the
-//!   lease's run options) with stdout and stderr redirected to `output.txt`.
-//! - **Top and generics:** the top is the testbench's entity and architecture, its VHDL
-//!   configuration, or its module.
-//!   A module's `runner_cfg`, `output_path`, and `tb_path`, and the values of the parameters
-//!   that it declares `parameter string NAME`, are passed as SystemVerilog string literals
-//!   ([`sv_string_literal`]); every other value is passed as written ([`PlannedTest::generics`]).
-//! - **Seed:** the seed of a run is its request's choice ([`SeedChoice`]), else the
-//!   configuration's `seed` simulation option, else a new one ([`generate_seed`]).
-//!   The run option `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the random
-//!   generators of processes and objects, follows from it ([`random_seed`]).
-//! - **Outcome:** an explicit test passed if `vunit_results` records its start and the end of
-//!   the test suite; a testbench without explicit tests passed if the test suite ended.
-//!   A non-zero exit code fails a passed test of a module, and of an entity from VHDL-2008 on
-//!   ([`outcome`]).
-//! - **Held end:** a simulation whose lease holds its simulator at the end
-//!   ([`Lease::with_ended`]) finishes when the lease reports the end, with the reported exit
-//!   status, while the simulator lives on; its results are complete by then. After
-//!   [`SimulationEvent::TestFinished`], the lease provider adopts the simulator, the lease's
-//!   guard and one thread of the budget ([`LeaseProvider::adopt`]); the operation's process
-//!   permit and thread cap are released, and so is the testcase lock.
-//! - **Results:** every finished test is recorded in the [`ResultStore`]. A test cancelled
-//!   before it started keeps its previous result, since its output directory is unchanged.
-//!   The recorded duration is that of the last run that completed (passed or failed), so it can
-//!   predict the next run.
-//!   A result keeps the seed of its run, which the first line of its `output.txt` names; a run
-//!   whose simulator didn't start has none.
-//!   A failed test records a digest (`read_digest_with`) of the run summary that the simulator
-//!   writes at its end into `run_summary.json` (the run option `summary-path`,
-//!   `runner::summary`) and of its `output.txt`, or of `output.txt` alone without a summary,
-//!   with the stop level of its `vhdl_assert_stop_level`.
-//!   A test whose run options have `wave` writes `wave.<format>` into its output directory
-//!   ([`wave_file`]), which a passed or failed result names if the file exists.
+//! A *test* in this module is one testcase of a simulate operation.
+//! An *explicit test* is a test that the testbench names in its code, such as `run("…")`.
+//! A testbench without explicit tests has one *implicit test*.
 //!
-//! Differences from VUnit:
+//! # Running a test
 //!
-//! - A test that never started counts as failed (VUnit: skipped).
-//! - No `pre_config`/`post_check` hooks, no elaborate-only mode.
-//! - The seed `last` (the seed of the testcase's last result) instead of `repeat`.
-//! - Problems that prevent a simulation (unsupported standard, spawn failure, output directory
-//!   errors) fail the test, are written to its `output.txt`, and are reported as diagnostics.
+//! 1. The test takes its testcase lock, so that the same testcase never runs twice at the same
+//!    time. A test whose lock is held by another simulation waits for it without holding up the
+//!    others.
+//! 2. The lease provider ends the held runner that an earlier run of the testcase may have left
+//!    ([`LeaseProvider::release_held`]).
+//! 3. The test gets a permit of the simulation limit, and then the lease of its threads; see
+//!    [`crate::threads`]. The tests that don't have to wait for a testcase lock get their permits
+//!    in the order of their names.
+//! 4. The test recreates its output directory, chooses the seed, and runs the simulator
+//!    (`risim-runner run`). The simulator's stdout and stderr go to `output.txt`.
+//! 5. The test records its result in the [`ResultStore`].
+//!
+//! If the lease asks to hold the simulator ([`Lease::with_ended`]), the test finishes when the
+//! simulation ends, although the simulator keeps running.
+//! Its results are complete at this point.
+//! After [`SimulationEvent::TestFinished`], the lease provider adopts the simulator; see [held
+//! runners](crate::threads#held-runners).
+//!
+//! # Top and generics
+//!
+//! The top is the testbench's entity and architecture, its VHDL configuration, or its module.
+//!
+//! The generics of an entity are passed as written.
+//! Of a module, `runner_cfg`, `output_path`, `tb_path`, and all parameters declared as
+//! `parameter string NAME` are passed as SystemVerilog string literals ([`sv_string_literal`]), and
+//! the other parameters as written.
+//!
+//! # Seeds
+//!
+//! The seed of a run is the one that the request chooses ([`SeedChoice`]), or else the simulation
+//! option `seed` of the configuration, or else a new one ([`generate_seed`]).
+//! It is written to the first line of `output.txt`, and is part of the result.
+//!
+//! [`random_seed`] derives the run option `seed` from it.
+//! This option seeds SystemVerilog's `$random` and `$urandom`, and the random generators of
+//! processes and objects.
+//!
+//! # Outcome and results
+//!
+//! An explicit test has passed if the file `vunit_results` records the start of the test and the
+//! end of the test suite.
+//! An implicit test has passed if the file records the end of the test suite.
+//! A non-zero exit code turns a passed test into a failed one, except for entities in a standard
+//! before VHDL-2008 ([`outcome`]).
+//!
+//! The [`TestResult`] also contains:
+//!
+//! - the duration of the last run that passed or failed, which predicts the duration of the next
+//!   run
+//! - the digest of a failed test, which is taken from the run summary and `output.txt`; see
+//!   [`crate::digest`]. The simulator writes the run summary to `run_summary.json` at its end
+//!   (`runner::summary`).
+//! - the wave file `wave.<format>` in the output directory, if the run options have `wave` and the
+//!   file exists ([`wave_file`])
+//! - the counts of the assertions and of the skipped constructs from the run summary
+//!
+//! A test that is canceled before it starts keeps its previous result, because its output directory
+//! is unchanged.
+//!
+//! # Differences from upstream
+//!
+//! - A test that never started counts as failed, and not as skipped.
+//! - There are no `pre_config` and `post_check` hooks, and there is no elaborate-only mode.
+//! - A request can choose the seed `last`, which is the seed of the testcase's last result. It
+//!   replaces upstream's `repeat`.
+//! - A problem that prevents a simulation fails the test. It is written to the test's `output.txt`,
+//!   and reported as a diagnostic. Examples are an unsupported standard, a simulator that can't be
+//!   started, and an output directory that can't be created.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -138,14 +165,16 @@ mod tests;
 // runner_cfg
 // -------------------------------------------------------------------------------------------------
 
-/// Escapes commas in a test name, so that the VHDL runner doesn't split it
+/// Doubles the commas in a test name, so that the VHDL runner doesn't split the name at them
 /// (`encode_test_case`).
 pub fn encode_test_case(name: &str) -> String {
     name.replace(',', ",,")
 }
 
-/// Encodes a dictionary for VUnit's VHDL dictionary parser (`encode_dict`): entries sorted by
-/// key, `key : value`, separated by commas, with `:` and `,` doubled in keys and values.
+/// Encodes a dictionary for the dictionary parser of VUnit's VHDL code (`encode_dict`).
+///
+/// The entries are sorted by key, written as `key : value`, and separated by commas.
+/// In keys and values, each `:` and `,` is doubled.
 pub fn encode_dict<'entry>(
     entries: impl IntoIterator<Item = (&'entry str, &'entry str)>,
 ) -> String {
@@ -189,15 +218,16 @@ impl RunnerCfg<'_> {
     }
 }
 
-/// A new random seed: 16 hex digits.
+/// Generates a random seed of 16 hex digits.
 pub fn generate_seed() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
-/// The run option `seed`, which seeds SystemVerilog's `$random` and `$urandom` and the random
-/// generators of processes and objects: the low 32 bits of `fnv_1a_64(seed & "$random")`.
+/// Returns the run option `seed` for a run with the seed `seed`.
 ///
-/// That is what `get_seed(runner_cfg, "$random")` of VUnit's `run.vhd` derives from the seed.
+/// It consists of the low 32 bits of `fnv_1a_64(seed & "$random")`.
+/// The integer that `get_seed(runner_cfg, "$random")` of VUnit's `run.vhd` returns has the same
+/// bits.
 pub fn random_seed(seed: &str) -> u32 {
     #[expect(
         clippy::cast_possible_truncation,
@@ -207,10 +237,9 @@ pub fn random_seed(seed: &str) -> u32 {
     low
 }
 
-/// FNV-1a 64 over the Latin-1 codes of `text`'s characters, as `run.vhd`'s `fnv_1a_64`
-/// (`character'pos`).
+/// Returns the 64-bit FNV-1a hash of the Latin-1 codes of `text`, as `fnv_1a_64` in `run.vhd` does.
 ///
-/// A character beyond Latin-1 counts with its low 8 bits; hex seeds are ASCII.
+/// Of a character outside Latin-1, only the low 8 bits of its code count.
 fn fnv_1a_64(text: &str) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -224,12 +253,14 @@ fn fnv_1a_64(text: &str) -> u64 {
 // Results
 // -------------------------------------------------------------------------------------------------
 
-/// Whether `vunit_results` shows that the test passed, ignoring the exit code
-/// (`_read_test_results` for a single enabled test).
+/// Returns `true` if the contents of `vunit_results` show that the test passed
+/// (`_read_test_results`).
 ///
-/// An explicit test passed if it started and the test suite completed; with a single enabled
-/// test, no later test can start. A testbench without explicit tests passed if the test suite
-/// completed.
+/// An explicit test has passed if it started and the test suite completed.
+/// This is sufficient because no other test is enabled in the simulation, so none can start after
+/// it.
+/// A testbench without explicit tests has passed if the test suite completed.
+/// The exit code isn't considered here; see [`outcome`].
 pub fn results_show_pass(results: &str, test: Option<&str>) -> bool {
     let mut started = false;
     let mut suite_done = false;
@@ -243,8 +274,11 @@ pub fn results_show_pass(results: &str, test: Option<&str>) -> bool {
     suite_done && (started || test.is_none())
 }
 
-/// The outcome of a finished simulation (`_check_results`): a non-zero exit code fails a passed
-/// test if the testbench is a module (`standard` is `None`), or VHDL-2008 or later.
+/// Returns the outcome of a finished simulation (`_check_results`).
+///
+/// A non-zero exit code fails a test whose results show a pass, but not if `standard` is older than
+/// VHDL-2008.
+/// `standard` is `None` for a module.
 pub fn outcome(
     results_pass: bool,
     exit_success: bool,
@@ -265,34 +299,35 @@ pub fn outcome(
 /// A request to run the testcases matching `pattern`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SimulationRequest {
-    /// A testcase pattern (`fnmatch`, case-insensitive).
+    /// The testcase pattern (`fnmatch`, case-insensitive).
     pub pattern: String,
     /// Whether to start the simulations paused, for a waveform viewer.
     pub gui: bool,
-    /// The run options of the request, such as a GUI's optimizations, which go over those of the
-    /// configuration by the layer rule of [`overlay_run_options`].
+    /// The run options of the request, such as the optimizations that a GUI chooses.
     ///
-    /// They mustn't set a key of the simulation
-    /// ([`SIMULATION_KEYS`](crate::simulator::SIMULATION_KEYS)); the caller checks them.
+    /// They override the options of the configuration by the layer rule of [`overlay_run_options`].
+    /// The caller must make sure that they don't set a key of
+    /// [`SIMULATION_KEYS`](crate::simulator::SIMULATION_KEYS).
     pub options: RunOptions,
-    /// The seed of every run of the request; `None` for the configuration's `seed` simulation
-    /// option, else a new seed per run.
+    /// How to choose the seed of every run of the request.
+    ///
+    /// With `None`, it is the simulation option `seed` of the configuration, or else a new one for
+    /// each run.
     pub seed: Option<SeedChoice>,
 }
 
-/// How a request chooses the seed of its runs.
-///
-/// A request without one, and `Last` without a stored seed, take the configuration's `seed`
-/// simulation option, else a new seed per run.
+/// The seed that a request chooses for its runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeedChoice {
-    /// The seed of the testcase's last result, if it has one.
+    /// The seed of the testcase's last result.
+    ///
+    /// If there is none, the seed is chosen as for a request without a choice.
     Last,
     /// This seed.
     Value(String),
 }
 
-/// Everything a simulation plan is made from.
+/// The input from which a simulation plan is made.
 #[derive(Debug, Clone, Copy)]
 pub struct SimulationInput<'a> {
     /// The output directory.
@@ -301,7 +336,7 @@ pub struct SimulationInput<'a> {
     pub project: &'a Project,
     /// The testcases of the project.
     pub discovery: &'a Discovery,
-    /// The project's simulation options; configurations override them.
+    /// The project's simulation options, which those of a configuration override.
     pub sim_options: &'a SimOptions,
 }
 
@@ -318,7 +353,7 @@ pub struct PlannedTest {
     test: Option<String>,
     /// The standard of a VHDL testbench; `None` for a module.
     vhdl_standard: Option<VhdlStandard>,
-    /// The parameters of a module that it declares `parameter string NAME`.
+    /// The names of the module's parameters that are declared as `parameter string NAME`.
     string_parameters: Vec<String>,
     library: String,
     library_dir: Utf8PathBuf,
@@ -326,8 +361,7 @@ pub struct PlannedTest {
     top: Top,
     /// The configuration's generics, without `runner_cfg`.
     generics: BTreeMap<String, String>,
-    /// Whether the testbench declares an `output_path` generic that the configuration leaves
-    /// unset.
+    /// Whether the testbench has a generic `output_path` that the configuration doesn't set.
     fill_output_path: bool,
     tb_path: Utf8PathBuf,
     run_options: RunOptions,
@@ -335,7 +369,7 @@ pub struct PlannedTest {
     ieee_asserts: IeeeAsserts,
     /// The configuration's `seed` simulation option.
     seed: Option<String>,
-    /// The seed choice of the request that the test runs for.
+    /// The seed choice of the request to which the test belongs.
     seed_choice: Option<SeedChoice>,
 }
 
@@ -344,17 +378,17 @@ pub struct PlannedTest {
 pub struct DrawnSeed {
     /// The seed.
     pub value: String,
-    /// The request asked for the last result's seed, which had none, so the run fell back to the
-    /// seed without a choice.
+    /// Whether the request chose the seed of the last result, but no such seed is stored.
+    ///
+    /// The seed is then the one that the run gets without a choice.
     pub missing_last: bool,
 }
 
 impl PlannedTest {
-    /// The seed of a run, given the seed of the testcase's last result, which `last` reads.
+    /// Returns the seed of a run by the rules of [`SeedChoice`] and [`SimulationRequest::seed`].
     ///
-    /// A request's [`SeedChoice::Value`] wins; [`SeedChoice::Last`] takes `last()`, if any.
-    /// Otherwise, as without a choice, the seed is the configuration's `seed` simulation option,
-    /// or a new random one; [`DrawnSeed::missing_last`] tells that `Last` fell back.
+    /// `last` reads the seed of the testcase's last result.
+    /// It is called only for [`SeedChoice::Last`].
     pub fn seed(&self, last: impl FnOnce() -> Option<String>) -> DrawnSeed {
         let mut missing_last = false;
         let chosen = match &self.seed_choice {
@@ -375,12 +409,13 @@ impl PlannedTest {
         }
     }
 
-    /// The generics of a run with `seed`, including `runner_cfg` and `output_path`, with the
-    /// values as the command writes them.
+    /// Returns the generics of a run with the seed `seed`, as the command line contains them.
     ///
-    /// Of a module, `runner_cfg`, `output_path`, `tb_path`, and the parameters declared
-    /// `parameter string NAME`, compared case-insensitively, are SystemVerilog string literals
-    /// ([`sv_string_literal`]); every other value is as written.
+    /// They include `runner_cfg` and `output_path`.
+    ///
+    /// For a module, `runner_cfg`, `output_path`, `tb_path`, and the parameters declared as
+    /// `parameter string NAME` are SystemVerilog string literals ([`sv_string_literal`]).
+    /// Their names are compared regardless of case.
     pub fn generics(&self, seed: &str) -> BTreeMap<String, String> {
         let mut generics = self.generics.clone();
         if self.fill_output_path {
@@ -410,13 +445,16 @@ impl PlannedTest {
         generics
     }
 
-    /// The command line of a run with `seed` on `simulator`, with the run options `run_defaults`
-    /// unless the configuration's set them.
+    /// Returns the command line of a run with the seed `seed`.
+    ///
+    /// `run_defaults` are the run options that apply unless the configuration or the request sets
+    /// others.
     ///
     /// # Errors
     ///
-    /// Fails if the simulator doesn't support the testbench's standard, or if the configuration's
-    /// run options set a key of the simulation ([`Simulator::simulate_command`]).
+    /// Fails if the simulator doesn't support the standard of the testbench, or if the run options
+    /// of the configuration or the request set a key of the simulation; see
+    /// [`Simulator::simulate_command`].
     pub fn command(
         &self,
         simulator: &Simulator,
@@ -426,14 +464,14 @@ impl PlannedTest {
         self.command_with(simulator, seed, run_defaults, &RunOptions::new())
     }
 
-    /// The command line of a run with `seed` on `simulator`, with the run options `run_defaults`
-    /// unless the configuration's set them, and the run options `lease_options` of its lease over
-    /// all of them.
+    /// Returns the same command line as [`Self::command`], with the run options of a lease in
+    /// addition.
+    ///
+    /// `lease_options` override all other run options.
     ///
     /// # Errors
     ///
-    /// Fails if the simulator doesn't support the testbench's standard, or if the configuration's
-    /// run options set a key of the simulation ([`Simulator::simulate_command`]).
+    /// Fails for the same reasons as [`Self::command`].
     pub fn command_with(
         &self,
         simulator: &Simulator,
@@ -462,15 +500,19 @@ impl PlannedTest {
         })
     }
 
-    /// The wave file that a run writes with the run options `run_defaults` unless the
-    /// configuration's set them ([`wave_file`]); `None` if the run options have no `wave`.
+    /// Returns the path of the wave file that a run writes, or `None` if the run options have no
+    /// `wave`.
+    ///
+    /// `run_defaults` are the run options that apply unless the configuration or the request sets
+    /// others.
     pub fn wave_file(&self, run_defaults: &RunOptions) -> Option<Utf8PathBuf> {
         let mut options = run_defaults.clone();
         overlay_run_options(&mut options, &self.run_options);
         wave_file(&options, &self.paths.dir)
     }
 
-    /// The outcome of a finished simulation given the contents of `vunit_results`.
+    /// Returns the outcome of a finished simulation, where `results` are the contents of
+    /// `vunit_results`.
     pub fn outcome(&self, results: &str, exit_success: bool) -> TestOutcome {
         outcome(
             results_show_pass(results, self.test.as_deref()),
@@ -480,8 +522,8 @@ impl PlannedTest {
     }
 }
 
-/// The top of a run of `testbench` in `configuration`, the standard of a VHDL testbench, and the
-/// string parameters of a module.
+/// Returns the top of a run, the standard of a VHDL testbench, and the string parameters of a
+/// module.
 fn testbench_top(
     testbench: &Testbench,
     configuration: &Configuration,
@@ -517,17 +559,20 @@ fn testbench_top(
 pub struct SimulationPlan {
     /// The tests, sorted by name.
     pub tests: Vec<PlannedTest>,
-    /// Warnings about patterns that match no testcase, or that ask for GUI mode but match
-    /// several, and about testcases that requests with different run options or seeds match.
+    /// Warnings about the requests.
+    ///
+    /// They report patterns that match no testcase, patterns that ask for GUI mode but match
+    /// several testcases, and testcases that match several requests with different run options or
+    /// seeds.
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl SimulationPlan {
-    /// Matches `requests` against the testcases of `input.discovery`.
+    /// Finds the testcases that match `requests`.
     ///
-    /// A testcase matched by several requests runs once, paused if any of them asks for it, with
-    /// the run options of the first of them over those of its configuration, and with the first's
-    /// seed choice.
+    /// A testcase that matches several requests runs only once.
+    /// Its run options and its seed choice are those of the first of these requests.
+    /// It runs in GUI mode if any of them asks for it and matches no other testcase.
     pub fn new(input: &SimulationInput<'_>, requests: &[SimulationRequest]) -> Self {
         let discovery = input.discovery;
         let names: Vec<&str> = discovery
@@ -630,12 +675,13 @@ impl SimulationPlan {
     }
 }
 
-/// The run options and seed choices of the requests of a plan, by testcase.
+/// The requests of a plan, from which each testcase gets its run options and its seed choice.
 struct RequestOptions<'a> {
     /// The requests, with their compiled patterns.
     requests: Vec<(&'a SimulationRequest, Pattern)>,
-    /// The testcases that requests with different run options or seeds match, with the pattern
-    /// of the first of them, whose options and seed they run with.
+    /// The testcases that match several requests with different run options or seeds.
+    ///
+    /// Each has the pattern of the first of these requests, whose options and seed it gets.
     conflicts: Vec<(String, String)>,
 }
 
@@ -650,9 +696,11 @@ impl<'a> RequestOptions<'a> {
         }
     }
 
-    /// Returns the request whose run options and seed choice the testcase `name` runs with: the
-    /// first that matches it, if any; records a conflict if a later one has other options or
-    /// another seed choice.
+    /// Returns the first request that matches the testcase `name`, which determines its run options
+    /// and its seed choice.
+    ///
+    /// If a later matching request has other options or another seed choice, this is recorded as a
+    /// conflict.
     fn of(&mut self, name: &str) -> Option<&'a SimulationRequest> {
         let mut matching = self
             .requests
@@ -672,7 +720,7 @@ impl<'a> RequestOptions<'a> {
 // Execution
 // -------------------------------------------------------------------------------------------------
 
-/// Progress of a simulation, for live status reporting.
+/// The progress of a simulation, for live status reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimulationEvent {
     /// The testcases to run are known.
@@ -680,17 +728,19 @@ pub enum SimulationEvent {
         /// The testcase names, sorted.
         testcases: Vec<String>,
     },
-    /// A testcase waits for threads, or its simulation's threads changed.
+    /// A testcase waits for threads, or the threads of its simulation have changed.
     ///
-    /// Sent when a test doesn't get a thread of the budget at once ([`WaitReason::Budget`],
-    /// also for the tests queued behind it), and when the [`LeaseProvider`] reports a state.
-    /// A wait before the start ends with [`TestStarted`](Self::TestStarted); one that the
-    /// provider reports while the simulator runs ends with [`ThreadState::Running`].
-    /// Either ends with [`TestFinished`](Self::TestFinished) if the test is cancelled.
+    /// If a test has to wait for a thread of the budget, the event is sent for this test and for
+    /// all tests that are queued behind it, with [`WaitReason::Budget`].
+    /// The [`LeaseProvider`] reports all other states.
+    ///
+    /// A wait before the start ends with [`TestStarted`](Self::TestStarted), and a wait while the
+    /// simulator runs ends with [`ThreadState::Running`].
+    /// If the test is canceled, both end with [`TestFinished`](Self::TestFinished).
     TestThreads {
         /// The testcase name.
         name: String,
-        /// What its simulation does with its threads.
+        /// The state of its threads.
         state: ThreadState,
     },
     /// The simulator of a testcase is about to be spawned.
@@ -702,32 +752,36 @@ pub enum SimulationEvent {
         /// Whether the simulation starts paused ([`PlannedTest::gui`]).
         gui: bool,
     },
-    /// A testcase finished, failed to start, or was cancelled.
+    /// A testcase finished, failed to start, or was canceled.
     TestFinished {
         /// The testcase name.
         name: String,
         /// How it ended.
         outcome: TestOutcome,
-        /// The simulator output file (`output.txt`). For a test cancelled before it started,
-        /// the file belongs to an earlier run, if any.
+        /// The simulator output file (`output.txt`).
+        ///
+        /// If the test was canceled before it started, the file belongs to an earlier run, or
+        /// doesn't exist.
         output_path: Utf8PathBuf,
         /// How long the simulator ran; zero if it didn't start.
         duration: Duration,
-        /// The seed of the run, 16 hex digits; `None` if the simulator didn't start.
+        /// The seed of the run, or `None` if the simulator didn't start.
         seed: Option<String>,
-        /// The digest of `output.txt`, for a failed test whose file could be read.
+        /// The digest, if the test failed and its run summary or `output.txt` could be read.
         digest: Option<TestDigest>,
-        /// The wave file of a passed or failed run that wrote one ([`PlannedTest::wave_file`]).
+        /// The wave file, if the run passed or failed and wrote one ([`PlannedTest::wave_file`]).
         wave_path: Option<Utf8PathBuf>,
-        /// The assertion counts of a passed or failed run of a design with assertions, from its run
-        /// summary.
+        /// The assertion counts from the run summary, if the run passed or failed and its design
+        /// has assertions.
         assertions: Option<Box<AssertionResults>>,
-        /// The counts of the constructs that a passed or failed run skipped, from its run
-        /// summary.
+        /// The counts of the skipped constructs from the run summary, if the run passed or failed
+        /// and skipped any.
         skipped: Option<Box<SkippedResults>>,
     },
-    /// A problem with a simulation: a spawn failure, an unreadable results file, or a pattern
-    /// that matches nothing or can't run in GUI mode.
+    /// A problem with a simulation or with a request.
+    ///
+    /// Examples are a simulator that can't be started, an unreadable results file, and a pattern
+    /// that matches no testcase.
     Diagnostic {
         /// The testcase the problem belongs to; `None` for a problem with a pattern.
         testcase: Option<String>,
@@ -757,17 +811,19 @@ impl SimulationReport {
     }
 }
 
-/// One lock per testcase, shared by all simulations of a workspace, so that the same testcase
-/// never runs twice at once.
+/// The locks of the testcases, which all simulations of a workspace share.
+///
+/// They make sure that the same testcase never runs twice at the same time.
 #[derive(Debug, Default)]
 pub struct TestcaseLocks {
     locks: Mutex<FxHashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl TestcaseLocks {
-    /// The lock of `testcase`.
+    /// Returns the lock of `testcase`.
     fn get(&self, testcase: &str) -> Arc<tokio::sync::Mutex<()>> {
-        // The map stays consistent even if a holder panicked: every change is one insert.
+        // The map stays consistent even if a thread panics while it holds the mutex, because every
+        // change is a single insertion.
         Arc::clone(
             lock_unpoisoned(&self.locks)
                 .entry(testcase.to_owned())
@@ -776,11 +832,12 @@ impl TestcaseLocks {
     }
 }
 
-/// Receives the events of a simulation, synchronously and in emission order.
+/// Receives the events of a simulation, synchronously and in the order in which they occur.
 ///
-/// A callback rather than a channel, so that a listener of several simulations can merge their
-/// events into one ordered stream: with a channel per simulation, the second run of a testcase
-/// could be reported as started before the first run is reported as finished.
+/// This is a callback and not a channel, so that a listener can merge the events of several
+/// simulations into one ordered stream.
+/// With a channel for each simulation, the listener could see the start of a testcase's second run
+/// before the end of its first run.
 #[derive(Clone)]
 pub struct SimulationEvents(Arc<dyn Fn(SimulationEvent) + Send + Sync>);
 
@@ -811,21 +868,25 @@ impl fmt::Debug for SimulationEvents {
     }
 }
 
-/// The shared resources of a simulation.
+/// The resources that the tests of a simulation share.
 #[derive(Debug, Clone)]
 pub struct SimulationContext {
     /// The working directory of the simulator processes.
     pub workspace_root: Utf8PathBuf,
     /// The simulator.
     pub simulator: Simulator,
-    /// The run options of every simulation ([`RuntimeOptions::run_defaults`](crate::RuntimeOptions::run_defaults)).
+    /// The run options of every simulation; see
+    /// [`RuntimeOptions::run_defaults`](crate::RuntimeOptions::run_defaults).
     pub run_defaults: Arc<RunOptions>,
-    /// Limits the concurrent simulations and their threads; a paused GUI simulation holds its
-    /// permit, and a held simulator one thread of the budget.
+    /// Limits the concurrent simulations and their threads.
+    ///
+    /// A simulation in GUI mode keeps its permit while it is paused.
+    /// A held runner keeps one thread of the budget.
     pub limit: SimulationLimit,
-    /// The most threads of the budget that one test takes, which caps its share.
+    /// The maximum number of threads that a test takes from the budget, even if its share is
+    /// larger.
     pub max_threads_per_test: NonZeroU32,
-    /// Grants the leases of the simulations' threads.
+    /// Grants the simulations the permission to use their threads.
     pub leases: Arc<dyn LeaseProvider>,
     /// Receives the results.
     pub results: Arc<ResultStore>,
@@ -843,7 +904,7 @@ impl SimulationContext {
     }
 }
 
-/// Runs all tests of `plan` concurrently, bounded by the limit of `context`.
+/// Runs all tests of `plan` concurrently, within the limits of `context`.
 pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> SimulationReport {
     context.emit(SimulationEvent::Started {
         testcases: plan.testcases(),
@@ -868,14 +929,16 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
     let mut diagnostics = plan.diagnostics;
     let mut tasks = JoinSet::new();
     let mut task_indices = FxHashMap::default();
-    // The tests that have no permit yet, which the free threads are shared among.
+    // The number of tests that have no permit yet. They share the free threads.
     let waiting = Arc::new(AtomicUsize::new(plan.tests.len()));
-    // When a test waits for the budget, the tests queued behind it wait too, and are reported
-    // with it; the tests before this index have been reported.
+    // If a test waits for the budget, all tests behind it in the queue wait too, and are reported
+    // with it.
+    // The tests before the index `reported` have already been reported.
     let names: Vec<String> = plan.tests.iter().map(|test| test.name.clone()).collect();
     let mut reported = 0;
-    // Permits are handed out in plan order, so tests start in the order they were announced.
-    // A test whose testcase runs in another simulation waits in its own task instead, so that it
+    // Permits are handed out in the order of the plan, so the tests start in the order in which
+    // they were announced.
+    // A test whose testcase runs in another simulation waits in a task of its own, so that it
     // doesn't hold up the tests after it.
     let mut pending = plan.tests.into_iter().enumerate();
     while let Some((index, test)) = pending.next() {
@@ -900,7 +963,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
         } else {
             None
         };
-        // Cancellation wins over a free permit, so no test starts after a cancel.
+        // A cancellation takes precedence over a free permit, so no test starts after it.
         let Some(permit) = permit else {
             drop(guard);
             for (skipped_index, skipped) in std::iter::once((index, test)).chain(pending.by_ref()) {
@@ -919,7 +982,8 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
                 }
                 diagnostics.extend(test_diagnostics);
             },
-            // A panicked test keeps the outcome `Failed`; listeners still see it finish.
+            // A test whose task panicked keeps the outcome `Failed`. Listeners still have to see
+            // that it finished.
             Err(error) => {
                 tracing::error!(%error, "simulation task failed");
                 if let Some(&index) = task_indices.get(&error.id()) {
@@ -949,11 +1013,11 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
     report
 }
 
-/// Spawns the task of `tasks` that runs `test` once it gets its testcase lock `lock`, which
-/// another simulation holds, and returns the id of the task.
+/// Spawns a task that waits for the testcase lock of `test` and then runs the test.
 ///
-/// The test is one of the `waiting` tests; `reported` tells whether its wait for the budget was
-/// reported.
+/// Another simulation holds the lock.
+/// `waiting` is the number of tests without a permit, which includes this one.
+/// `reported` tells whether the test has already been reported as waiting for the budget.
 fn spawn_after_lock(
     tasks: &mut JoinSet<(TestOutcome, Vec<Diagnostic>)>,
     test: PlannedTest,
@@ -989,9 +1053,11 @@ fn spawn_after_lock(
     handle.id()
 }
 
-/// Has the lease provider end its held simulator of the testcase of `test`, if any, so that
-/// preparing the output directory doesn't delete it from under the simulator; returns `false`
-/// if the simulation is cancelled first.
+/// Lets the lease provider end the held runner of the testcase, if there is one.
+///
+/// This must happen before the output directory is prepared, because the held runner still uses the
+/// directory.
+/// Returns `false` if the simulation is canceled first.
 async fn release_held(test: &PlannedTest, context: &SimulationContext) -> bool {
     tokio::select! {
         biased;
@@ -1000,22 +1066,26 @@ async fn release_held(test: &PlannedTest, context: &SimulationContext) -> bool {
     }
 }
 
-/// Where a test that waits for its permit is in the queue of its simulation.
+/// The position of a test in the queue of its simulation for permits.
 struct Queue<'a> {
-    /// Whether the test was reported as waiting for the budget already, behind another test.
+    /// Whether the test has already been reported as waiting for the budget, together with a test
+    /// before it.
     reported: bool,
-    /// The tests queued behind it that haven't been reported as waiting.
+    /// The names of the tests behind it that haven't been reported as waiting.
     behind: &'a [String],
 }
 
-/// A permit of the simulation limit for `test`, one of the `waiting` tests without a permit, or
-/// `None` if the simulation is cancelled first; and whether it waited for the budget.
+/// Waits for a permit of the simulation limit.
 ///
-/// A test takes at most [`SimulationContext::max_threads_per_test`] threads, and a GUI test one,
-/// since it starts paused.
-/// A test that waits for the budget reports it, unless `queue` says that it was reported, and
-/// the tests behind it in `queue`.
-/// Either way, the test no longer counts as waiting afterwards.
+/// Returns the permit, or `None` if the simulation is canceled first, and whether the test had to
+/// wait for the budget.
+/// If the test has to wait for the budget, the function reports this for the test and for the tests
+/// behind it, except for those that `queue` marks as already reported.
+///
+/// `waiting` is the number of tests without a permit.
+/// The function always removes this test from it, even if the test gets no permit.
+///
+/// A test in GUI mode takes only one thread, because its simulation starts paused.
 async fn acquire_permit(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1054,8 +1124,8 @@ async fn acquire_permit(
 
 /// Runs a test that holds its testcase lock and a permit, and releases both afterwards.
 ///
-/// A simulator held at the end passes to the lease provider, with one thread of the permit,
-/// before the lock is released.
+/// If the simulator is held at its end, the lease provider adopts it, together with one thread of
+/// the permit, before the lock is released.
 async fn run_locked(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1079,7 +1149,7 @@ async fn run_locked(
     (outcome, diagnostics)
 }
 
-/// Reports a test that was cancelled before it started; its previous result is kept.
+/// Reports a test that was canceled before it started, whose previous result is kept.
 fn cancelled_before_start(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1098,7 +1168,7 @@ fn cancelled_before_start(
     (TestOutcome::Cancelled, Vec::new())
 }
 
-/// The severity from which reports stop a simulation with the assertion stop level `level`.
+/// Returns the lowest severity at which a report stops the simulation.
 const fn stop_level(level: AssertLevel) -> ReportSeverity {
     match level {
         AssertLevel::Warning => ReportSeverity::Warning,
@@ -1107,19 +1177,15 @@ const fn stop_level(level: AssertLevel) -> ReportSeverity {
     }
 }
 
-/// Runs one test that holds a simulation permit of `threads` threads; returns its outcome, the
-/// problems found, and its simulator if it ended held.
+/// Runs a test that holds a permit for `threads` threads, and records its result.
 ///
-/// The test first gets the lease of its threads; a cancel while it waits for the lease counts
-/// as a cancel before the start.
-/// Its result and [`SimulationEvent::TestFinished`] carry the seed of the run once the simulator
-/// was spawned, also if it is cancelled afterwards; a run that failed before has none.
-/// A failed test's result and event carry the digest of its `output.txt`, which also holds the
-/// message of a failure without an outcome.
-/// A passed or failed run's result and event carry its wave file, if it wrote one, and from its
-/// run summary the counts of its assertions, if its design has any, and those of its skipped
-/// constructs, if it has any.
-/// A run that asked for the last result's seed, which had none, adds a note to its diagnostics.
+/// Returns the outcome, the problems found, and the simulator if it is held at its end.
+///
+/// The test first waits for the lease of its threads.
+/// If it is canceled during this wait, it counts as canceled before the start.
+///
+/// If the simulator was spawned, the result and [`SimulationEvent::TestFinished`] contain the seed,
+/// even if the test is canceled afterwards.
 async fn run_test(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1144,13 +1210,14 @@ async fn run_test(
     });
     let started = Instant::now();
     let mut diagnostics = Vec::new();
-    // Only a simulator that ran to an outcome measures the duration of the test.
+    // The duration of the test counts only if the simulator ran until there was an outcome.
     let Executed {
         outcome,
         seed,
         handover,
     } = execute(test, context, lease).await;
-    // A simulator that didn't run wrote no summary; the file would be an earlier run's.
+    // A simulator that didn't run hasn't written a summary, so an existing file would be from an
+    // earlier run.
     let ran = outcome.is_ok();
     let (outcome, completed) = match outcome {
         Ok(outcome) => (outcome, outcome != TestOutcome::Cancelled),
@@ -1218,22 +1285,23 @@ async fn run_test(
     (outcome, diagnostics, handover)
 }
 
-/// Completes `result` of a run of `test` with the digest of a failed run, and the wave file, the
-/// assertion counts, and the counts of the skipped constructs of a run that `ran` to a passed or
-/// failed outcome, records it, and returns how recording went and what it added.
+/// Completes and records the result of a run of `test`.
+///
+/// `ran` is `false` if a problem prevented the simulation.
+/// Returns whether recording succeeded, and what the function added to the result.
 async fn record_result(
     test: &PlannedTest,
     context: &SimulationContext,
     mut result: TestResult,
     ran: bool,
 ) -> (io::Result<()>, Recorded) {
-    // Reading `output.txt` and recording, which writes and syncs `results.json`, mustn't block
-    // the runtime.
+    // This work must not block the runtime: it reads `output.txt`, and it writes and syncs
+    // `results.json`.
     let results = Arc::clone(&context.results);
     let name = test.name.clone();
     let outcome = result.outcome;
-    // A run that the simulator didn't finish, or that was cancelled, may have left a partial file
-    // and wrote no summary.
+    // A run that was canceled, or that the simulator didn't finish, may have left a partial file
+    // and no summary.
     let finished = ran && matches!(outcome, TestOutcome::Passed | TestOutcome::Failed);
     let summary_path = finished.then(|| test.paths.summary_file.clone());
     let digest_of = (outcome == TestOutcome::Failed).then(|| {
@@ -1271,7 +1339,7 @@ async fn record_result(
     }
 }
 
-/// What [`record_result`] added to a result, for [`SimulationEvent::TestFinished`].
+/// The parts that [`record_result`] added to a result, for [`SimulationEvent::TestFinished`].
 #[derive(Default)]
 struct Recorded {
     /// The digest of a failed run.
@@ -1284,12 +1352,10 @@ struct Recorded {
     skipped: Option<Box<SkippedResults>>,
 }
 
-/// Prepares the output directory, runs the simulator with the run options of `lease`, and reads
-/// the results; returns the outcome, the seed once the simulator was spawned, and the simulator
-/// if it ended held.
+/// Runs the simulator of a test, and reads the results.
 ///
-/// The lease is kept until the simulator exits or is handed over; a lease that wasn't granted
-/// fails the test.
+/// If the lease wasn't granted, the test fails.
+/// Otherwise, the lease is kept until the simulator exits, or is handed over with it.
 async fn execute(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1323,40 +1389,44 @@ async fn execute(
     }
 }
 
-/// What [`execute`] learned about a run.
+/// The result of [`execute`].
 struct Executed {
-    /// The outcome, or why the test failed without one.
+    /// The outcome, or the message of the problem that prevented one.
     outcome: Result<TestOutcome, String>,
-    /// The seed, once the simulator was spawned.
+    /// The seed, if the simulator was spawned.
     seed: Option<DrawnSeed>,
-    /// The simulator, if it ended held.
+    /// The simulator, if it is held at its end.
     handover: Option<Handover>,
 }
 
 /// How the simulator of a test ended.
 enum SimulatorEnd {
-    /// It exited, successfully or not.
+    /// The simulator has exited.
     Exited { success: bool },
-    /// Its simulation ended while it was held, successfully or not; it lives on.
+    /// The simulation has ended, but the simulator is held and keeps running.
     Held {
         success: bool,
         handover: Box<Handover>,
     },
-    /// It was cancelled.
+    /// The run was canceled.
     Cancelled,
 }
 
-/// The simulator of a test that ended held, with the guard of its lease.
+/// A simulator that is held at its end, with the guard of its lease.
 struct Handover {
     process: Process,
     guard: Box<dyn Any + Send>,
 }
 
-/// Prepares the output directory and runs the simulator with the run options of `lease`, until
-/// it exits, is cancelled, or ends held; returns how it ended, with the seed of the run.
+/// Prepares the output directory, and runs the simulator until it exits, is canceled, or is held at
+/// its end.
 ///
-/// A failure to prepare, lease, build the command line, or spawn the simulator is an error, and
-/// the run has no seed.
+/// Returns how it ended, and the seed of the run.
+///
+/// # Errors
+///
+/// Fails with a message if the output directory can't be prepared, the lease wasn't granted, the
+/// command line can't be built, or the simulator can't be spawned.
 async fn run_simulator(
     test: &PlannedTest,
     context: &SimulationContext,
@@ -1371,7 +1441,7 @@ async fn run_simulator(
     let mut lease =
         lease.map_err(|error| format!("failed to lease the simulation threads: {error}"))?;
     let ended = lease.take_ended();
-    // Read at the start, so that it is the seed of the result that this run replaces.
+    // The seed is read before the run, so it is that of the result that this run replaces.
     let seed = test.seed(|| context.results.seed_of(&test.name));
     let command = test
         .command_with(
@@ -1409,8 +1479,7 @@ async fn run_simulator(
     Ok((end, seed))
 }
 
-/// The outcome of a simulation of `test` that ended, given whether its exit status was a
-/// success, from its `vunit_results`.
+/// Reads the outcome of a finished simulation from its `vunit_results`.
 fn read_outcome(test: &PlannedTest, exit_success: bool) -> Result<TestOutcome, String> {
     let results = match fs::read(&test.paths.results_file) {
         Ok(contents) => latin1(&contents),
@@ -1425,7 +1494,7 @@ fn read_outcome(test: &PlannedTest, exit_success: bool) -> Result<TestOutcome, S
     Ok(test.outcome(&results, exit_success))
 }
 
-/// Appends a message to the output file, so that clients showing the output see it.
+/// Appends a message to the output file, so that users see it when they look at the output.
 fn append_to_output(path: &Utf8Path, message: &str) {
     let result = fs::File::options()
         .create(true)

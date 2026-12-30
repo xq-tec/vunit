@@ -4,10 +4,11 @@
 
 //! The task that owns the state of a workspace.
 //!
-//! The actor processes commands from the [`Workspace`](super::Workspace) handles, progress
-//! reports of its compile and simulation tasks, and file system events. After every change it
-//! publishes a new [`Snapshot`] and sends the events, flushing diagnostic changes before every
-//! operation event so that clients see them in order.
+//! The [`Actor`] handles the commands of the [`Workspace`](super::Workspace) handles, the progress
+//! reports of its compile and simulation tasks, and file system events.
+//! After every change, it publishes a new [`Snapshot`] and sends the events.
+//! Before each event of an operation, it sends the diagnostics that have changed, so that clients
+//! see both in the right order.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -103,32 +104,35 @@ pub(super) enum Command {
 #[derive(Debug)]
 enum Internal {
     Compile(CompileEvent),
-    /// The compile task ended; `None` if it panicked.
+    /// The compile task has ended; `None` if it panicked.
     CompileDone(Option<Box<(CompileState, CompileReport)>>),
     Simulation {
         id: u64,
         event: SimulationEvent,
     },
-    /// The simulation task ended, also after a panic.
+    /// The simulation task has ended, normally or with a panic.
     SimulationDone {
         id: u64,
     },
 }
 
-/// The running compile, of a compile operation or of the compile phase of a simulate.
+/// The running compile, which belongs to a compile operation or to a simulate operation.
 #[derive(Debug)]
 struct RunningCompile {
     operation: Operation,
-    /// The project being compiled; a simulate runs the testcases of this project, even if the
-    /// project changes during the compile.
+    /// The project that is compiled.
+    ///
+    /// A simulate operation runs the testcases of this project, even if the project changes during
+    /// the compile.
     model: Arc<Model>,
-    /// Limits the processes of the operation, if it has its own limit; the simulations of a
-    /// simulate use it too.
+    /// Limits the processes of the operation, if it has a limit of its own.
+    ///
+    /// If it is a simulate operation, its simulations use the same semaphore.
     operation_semaphore: Option<Arc<Semaphore>>,
     cancel: CancellationToken,
 }
 
-/// A simulate operation running its tests.
+/// A simulate operation that runs its tests.
 #[derive(Debug)]
 struct RunningSimulation {
     tags: Vec<RequestTag>,
@@ -139,7 +143,7 @@ struct RunningSimulation {
     cancel: CancellationToken,
 }
 
-/// How the actor is shutting down.
+/// The state of an actor that is shutting down.
 #[derive(Debug, Default)]
 struct Closing {
     replies: Vec<oneshot::Sender<()>>,
@@ -150,9 +154,9 @@ struct Closing {
 enum Reopen {
     /// `risim-out/` is open again.
     Done,
-    /// It couldn't be set up; an output diagnostic says why.
+    /// The directory couldn't be set up; an output diagnostic says why.
     Failed,
-    /// Another process holds its lock.
+    /// Another process holds the lock of the directory.
     Taken {
         /// The lock file.
         lock: Utf8PathBuf,
@@ -174,33 +178,42 @@ pub(super) struct Actor {
 
     /// `None` if `risim-out/` couldn't be locked again after it was lost.
     lock: Option<OutputLock>,
-    /// `risim-out/` was deleted or replaced; the next operation opens it again.
+    /// Whether `risim-out/` was deleted or replaced, so that the next operation has to open it
+    /// again.
     output_lost: bool,
-    /// Running operations were cancelled because `risim-out/` was lost.
+    /// Whether the loss of `risim-out/` canceled running operations.
     output_cancelled: bool,
-    /// The builtins are missing from `risim-out/`; the next operation extracts them.
+    /// Whether the builtins are missing from `risim-out/`, so that the next operation has to
+    /// extract them.
     builtins_missing: bool,
-    /// When `risim-out/` will have been quiet for [`OUTPUT_QUIET`] after an event that may have
-    /// removed it; no operation repairs it before.
+    /// The time before which no operation may repair `risim-out/`.
+    ///
+    /// It is [`OUTPUT_QUIET`] after the last event that may have been part of a deletion, or after
+    /// an operation has noticed the loss without such an event.
+    /// It is `None` if neither has happened recently.
     output_quiet_at: Option<Instant>,
-    /// The first queued operation waits to repair `risim-out/` (see [`Self::start`]).
+    /// Whether the first queued operation waits to repair `risim-out/`; see [`start`](Self::start).
     deferred: bool,
     loader: Arc<Mutex<Loader>>,
     model: Option<Arc<Model>>,
     testcases: Vec<Testcase>,
-    /// `None` while a compile runs; the compile task owns it.
+    /// The state of the last compile, or `None` while a compile runs, because the compile task then
+    /// owns it.
     compile_state: Option<CompileState>,
     results: Arc<ResultStore>,
     testcase_locks: Arc<TestcaseLocks>,
 
     /// Cancels everything when the workspace closes.
     cancel: CancellationToken,
-    /// Cancels the current operations; replaced by a new child of `cancel` on every cancel.
+    /// Cancels the current operations.
+    ///
+    /// Once it is canceled, a new child of `cancel` replaces it.
     operations_cancel: CancellationToken,
     running_compile: Option<RunningCompile>,
-    /// The operations waiting for the running compile, in request order.
+    /// The operations that wait for the running compile or for the repair of `risim-out/`, in
+    /// request order.
     queued: VecDeque<Operation>,
-    /// The running simulations by ID, so in the order of their starts.
+    /// The running simulate operations by ID, and therefore in the order in which they started.
     simulations: BTreeMap<u64, RunningSimulation>,
     next_simulation_id: u64,
     closing: Option<Closing>,
@@ -208,26 +221,29 @@ pub(super) struct Actor {
     watcher: Option<DirectoryWatcher>,
     watch_events: mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
     debouncer: Debouncer,
-    /// The watcher failed and reported it in `watcher_diagnostics`.
+    /// Whether the watcher has failed, which is then reported in `watcher_diagnostics`.
     watch_failed: bool,
 
     config_diagnostics: Vec<Diagnostic>,
     project_diagnostics: Vec<Diagnostic>,
-    /// The planning errors and warnings of the last compile; part of the project set.
+    /// The errors and warnings of the last compile that belong to [`DiagnosticSource::Project`],
+    /// such as those of its plan.
     plan_diagnostics: Vec<Diagnostic>,
     watcher_diagnostics: Vec<Diagnostic>,
-    /// Why `risim-out/` can't be opened again, or the builtins can't be extracted; part of the
-    /// project set.
+    /// Why `risim-out/` can't be opened again, or why the builtins can't be extracted.
+    ///
+    /// These diagnostics also belong to [`DiagnosticSource::Project`].
     output_diagnostics: Vec<Diagnostic>,
     compile_diagnostics: BTreeMap<FileKey, Vec<Diagnostic>>,
-    /// Per testcase; `None` holds the problems with the patterns of the last simulation.
+    /// The problems per testcase; `None` has the problems with the patterns of the last simulate
+    /// operation.
     simulation_diagnostics: BTreeMap<Option<String>, Vec<Diagnostic>>,
 
-    /// The sets that changed since the last publish.
+    /// The diagnostic sets that have changed since the last [`publish`](Self::publish).
     dirty: BTreeSet<DiagnosticSource>,
     results_dirty: bool,
     testcases_dirty: bool,
-    /// What was published last.
+    /// The snapshot that was published last.
     published: Snapshot,
     testcases_sent: bool,
 }
@@ -314,7 +330,7 @@ impl Actor {
             testcases_sent: false,
         };
         actor.apply_loaded(loaded);
-        // The snapshot is complete before the workspace handle is returned.
+        // The caller gets the workspace handle with a complete snapshot.
         actor.publish();
         (actor, snapshot_receiver)
     }
@@ -334,7 +350,7 @@ impl Actor {
                 biased;
                 Some(first) = self.internal.recv() => {
                     self.handle_internal(first).await;
-                    // Handle a burst of progress reports before publishing.
+                    // Handle a burst of progress reports before publishing the next snapshot.
                     for _ in 0..256 {
                         let Ok(next) = self.internal.try_recv() else {
                             break;
@@ -346,7 +362,8 @@ impl Actor {
                     if let Some(command) = command {
                         self.handle_command(command).await;
                     } else {
-                        // All handles are gone: finish the operations, then close.
+                        // All handles are gone, so the workspace closes once its operations have
+                        // finished.
                         self.commands_closed = true;
                         self.closing.get_or_insert_default();
                     }
@@ -404,10 +421,9 @@ impl Actor {
         }
     }
 
-    /// Starts `operation`, or queues it if a compile is running.
+    /// Starts `operation`, or queues it if another operation compiles or waits.
     ///
-    /// A queued operation merges into the last queued one, unless both simulate with different
-    /// run options; then it queues behind it.
+    /// A queued operation merges into the last queued one if [`Operation::merges_with`] allows it.
     async fn request(&mut self, operation: Operation) {
         if self.closing.is_some() {
             tracing::debug!(root = %self.root, "ignoring a request to a closing workspace");
@@ -435,7 +451,7 @@ impl Actor {
         self.drop_queued();
     }
 
-    /// Cancels what the request with `tag` asked for (see [`Workspace::cancel`]).
+    /// Cancels what the request with `tag` asked for; see [`Workspace::cancel`].
     ///
     /// [`Workspace::cancel`]: super::Workspace::cancel
     fn cancel_request(&mut self, tag: &RequestTag) {
@@ -445,7 +461,7 @@ impl Actor {
         let mut kept = VecDeque::with_capacity(self.queued.len());
         for mut queued in std::mem::take(&mut self.queued) {
             if queued.tags().contains(tag) {
-                // An operation of this request alone is dropped.
+                // If no other request needs the operation, it is dropped.
                 let alone = only_tag(queued.tags());
                 queued.remove_tag(tag);
                 ended.push(WorkspaceEventKind::CompileFinished {
@@ -464,7 +480,7 @@ impl Actor {
             && running.operation.tags().contains(tag)
         {
             if only_tag(running.operation.tags()) {
-                // The compile reports its end with this tag.
+                // When the compile ends, its `CompileFinished` has this tag.
                 running.cancel.cancel();
             } else {
                 running.operation.remove_tag(tag);
@@ -480,7 +496,7 @@ impl Actor {
                 continue;
             }
             if only_tag(&simulation.tags) {
-                // The simulation reports its end with this tag.
+                // When the simulation ends, its `SimulationFinished` has this tag.
                 simulation.cancel.cancel();
             } else {
                 simulation.tags.retain(|other| other != tag);
@@ -505,7 +521,7 @@ impl Actor {
         }
     }
 
-    /// Drops the queued operations; their requests end without success.
+    /// Drops the queued operations, so that their requests end without success.
     fn drop_queued(&mut self) {
         for queued in std::mem::take(&mut self.queued) {
             self.emit(WorkspaceEventKind::CompileFinished {
@@ -522,12 +538,14 @@ impl Actor {
 
     /// Starts the compile of `operation`; no compile may be running.
     ///
-    /// First it repairs `risim-out/`, if it was lost or misses its builtins.
-    /// While events show that it may still be being deleted, or the simulations that its loss
-    /// cancelled still run, the operation waits at the front of the queue instead, and
+    /// If `risim-out/` was lost or its builtins are missing, the function repairs the directory
+    /// first.
+    /// The repair has to wait as long as events show that the directory may still be being deleted.
+    /// After a loss, it also waits for the end of the simulations that the loss has canceled.
+    /// In the meantime, the operation is at the front of the queue, and
     /// [`resume_deferred`](Self::resume_deferred) starts it again.
     async fn start(&mut self, operation: Operation) {
-        // The watcher may not have reported a deleted `risim-out/` yet, or it failed.
+        // The watcher may have failed, or may not have reported yet that `risim-out/` was deleted.
         self.check_output();
         let reopen = self.output_lost || self.lock.is_none();
         if (reopen || self.builtins_missing)
@@ -554,12 +572,12 @@ impl Actor {
         } else if self.builtins_missing {
             self.extract_builtins().await;
         }
-        // The watcher may not have reported a file saved right before the request yet. Loading
-        // the project again only reads changed files, so every operation does it.
+        // The watcher may not have reported a file yet that was saved right before the request.
+        // Every operation can load the project again, because this reads only the changed files.
         self.debouncer.take();
         self.reload(Change::Config).await;
         let Some(model) = self.model.clone() else {
-            // The configuration never had a valid specification; its diagnostics explain why.
+            // There has never been a valid configuration; its diagnostics explain why.
             self.fail(&operation);
             return;
         };
@@ -612,7 +630,7 @@ impl Actor {
                     simulator: runtime.simulator(),
                 };
                 let report = compile::compile(&input, &mut state, &context).await;
-                // Ends the forwarding below.
+                // This drops the sender of the events, which ends the forwarding below.
                 drop(context);
                 report
             };
@@ -632,7 +650,7 @@ impl Actor {
         });
     }
 
-    /// Ends `operation` without compiling.
+    /// Ends `operation` as a failed compile, without compiling anything.
     fn fail(&mut self, operation: &Operation) {
         self.emit(WorkspaceEventKind::CompileStarted {
             tags: operation.tags().to_vec(),
@@ -706,15 +724,16 @@ impl Actor {
             report.status == CompileStatus::Succeeded && !running.cancel.is_cancelled()
         } else {
             tracing::error!(root = %self.root, "the compile task panicked");
-            // The stored state may predate files the compile already analysed, which made their
-            // dependents obsolete; only an empty state is safe, and recompiles everything.
+            // The compile may already have analyzed files that the stored state doesn't know about,
+            // and may have made their dependents obsolete.
+            // Only an empty state is safe; it causes everything to be compiled again.
             self.compile_state = Some(CompileState::default());
             self.plan_diagnostics = vec![Diagnostic::error("the compile failed unexpectedly")];
             false
         };
         self.dirty.insert(DiagnosticSource::Compile);
         self.dirty.insert(DiagnosticSource::Project);
-        // Closing saves the parse cache too, but a crash would lose it.
+        // The parse cache is also saved when the workspace closes, but a crash would lose it.
         let loader = Arc::clone(&self.loader);
         tokio::task::spawn_blocking(move || lock_loader(&loader).save_cache());
         self.emit(WorkspaceEventKind::CompileFinished {
@@ -741,9 +760,10 @@ impl Actor {
         self.start_queued().await;
     }
 
-    /// Starts the queued operations until one compiles or waits to repair `risim-out/`.
+    /// Starts the queued operations one after the other, until one compiles or waits to repair
+    /// `risim-out/`.
     ///
-    /// An operation that can't compile ends right away, without starting a compile.
+    /// An operation that can't compile ends right away, and the next one is started.
     async fn start_queued(&mut self) {
         while self.running_compile.is_none()
             && !self.deferred
@@ -755,8 +775,10 @@ impl Actor {
 
     /// Replaces the compile diagnostics with those of `report`.
     ///
-    /// Files that weren't compiled keep their diagnostics: all files if the compile couldn't be
-    /// planned, and the files that a cancel kept from starting. Their problems are still there.
+    /// Files that the compile didn't reach keep their diagnostics, because their problems still
+    /// exist.
+    /// These are all files if the compile couldn't be planned, and the files that weren't started
+    /// if it was canceled.
     fn update_compile_diagnostics(&mut self, report: &CompileReport) {
         if report.files.is_empty() && report.status != CompileStatus::Succeeded {
             return;
@@ -776,8 +798,10 @@ impl Actor {
     // Simulation
     // ---------------------------------------------------------------------------------------------
 
-    /// Runs the testcases of `model` that match `requests`, limited by the runtime and, if
-    /// given, by `operation_semaphore` and to `threads` threads at once.
+    /// Runs the testcases of `model` that match `requests`.
+    ///
+    /// In addition to the limits of the runtime, `operation_semaphore` limits the processes of the
+    /// operation, and `threads` its simulation threads.
     fn start_simulation(
         &mut self,
         model: &Model,
@@ -809,8 +833,8 @@ impl Actor {
             },
         );
         let internal = self.internal_sender.clone();
-        // The events go straight into the actor's channel, so that the events of all
-        // simulations stay in emission order.
+        // The events go directly into the channel of the actor, so that the events of all
+        // simulations stay in the order in which they were sent.
         let events = SimulationEvents::new({
             let internal = internal.clone();
             move |event| send_internal(&internal, Internal::Simulation { id, event })
@@ -960,7 +984,8 @@ impl Actor {
                     self.output_quiet_at = Some(Instant::now() + OUTPUT_QUIET);
                 }
                 if removes_output {
-                    // Cancels the operations right away; the repair waits for quiet.
+                    // If the directory is lost, this cancels the operations right away.
+                    // Only the repair waits until the directory is quiet.
                     self.check_output();
                 }
                 if let Some(watcher) = &mut self.watcher {
@@ -971,7 +996,7 @@ impl Actor {
                     }
                 }
                 let change = if event.need_rescan() {
-                    // Events were lost.
+                    // Events were lost, so anything may have changed.
                     Some(Change::Config)
                 } else {
                     let loader = self.loader();
@@ -991,7 +1016,9 @@ impl Actor {
         }
     }
 
-    /// Loads the project again, reading the configuration file only for [`Change::Config`].
+    /// Loads the project again.
+    ///
+    /// The configuration file is read only for [`Change::Config`].
     async fn reload(&mut self, change: Change) {
         let project_loader = Arc::clone(&self.loader);
         let read_config = change == Change::Config;
@@ -1029,13 +1056,16 @@ impl Actor {
         if let Some(watcher) = &mut self.watcher {
             let update = watcher.update(&loaded.watch_targets);
             if update.added {
-                // Files created in a newly watched directory after it was scanned, but before its
-                // watch started, are reported neither by the load nor by the watcher.
+                // A file may have been created in a newly watched directory after the load scanned
+                // it, but before its watch started.
+                // Neither the load nor the watcher reports such a file, so the sources are loaded
+                // once more.
                 self.debouncer.add(Change::Sources, Instant::now());
             }
             for (dir, error) in update.errors {
                 if matches!(error.kind, notify::ErrorKind::PathNotFound) {
-                    // Deleted in the meantime; its parent reports the deletion.
+                    // The directory was deleted in the meantime; the watch of its parent reports
+                    // the deletion.
                     tracing::debug!(%dir, "the directory to watch is gone");
                     continue;
                 }
@@ -1052,9 +1082,11 @@ impl Actor {
     // Output directory
     // ---------------------------------------------------------------------------------------------
 
-    /// Checks that `risim-out/` is still the locked one, with its builtins.
+    /// Checks whether `risim-out/` is still the directory that the workspace has locked, and
+    /// whether it has its builtins.
     ///
-    /// Without a lock, there is nothing to check: the next operation tries to lock it again.
+    /// Without a lock, there is nothing to check, because the next operation tries to lock the
+    /// directory again.
     fn check_output(&mut self) {
         let Some(lock) = &self.lock else {
             return;
@@ -1066,15 +1098,17 @@ impl Actor {
         }
     }
 
-    /// Marks `risim-out/` as lost, and cancels the running compile and simulations.
+    /// Marks `risim-out/` as lost, and cancels the running compile and simulations, because their
+    /// files are gone.
     ///
-    /// They work with files that are gone.
-    /// The layout is [detached](OutputLayout::detach), so that they don't write their state into
-    /// a directory that is being deleted, that they would create again, or that another process
-    /// may own.
-    /// Nothing else is written until an operation opens the directory again: the whole
+    /// The function [detaches](OutputLayout::detach) the layout, so that the canceled operations
+    /// don't write their state.
+    /// They could otherwise write into a directory that is still being deleted or that belongs to
+    /// another process, or they could create the directory again.
+    /// Nothing else is written until an operation opens the directory again, because the whole
     /// workspace may have been deleted.
-    /// That operation waits until the directory is quiet, also if it found the loss itself.
+    ///
+    /// That operation waits until the directory is quiet, even if it has noticed the loss itself.
     fn lose_output(&mut self) {
         if self.output_lost {
             return;
@@ -1085,7 +1119,8 @@ impl Actor {
         );
         self.output_lost = true;
         self.layout.detach();
-        // Found by an operation, the deletion may still run: the operation waits for quiet.
+        // If an operation has noticed the loss, the deletion may still be running although no event
+        // has been handled yet.
         self.output_quiet_at
             .get_or_insert_with(|| Instant::now() + OUTPUT_QUIET);
         if self.running_compile.is_some() || !self.simulations.is_empty() {
@@ -1095,10 +1130,11 @@ impl Actor {
         }
     }
 
-    /// Starts the queued operations again if the first one waits to repair `risim-out/`, once
-    /// the directory is quiet.
+    /// Starts the queued operations if the first one waits to repair `risim-out/` and the directory
+    /// is quiet now.
     ///
-    /// The operation waits again while the simulations that the loss cancelled still run.
+    /// If simulations that the loss has canceled are still running, the operation goes back to
+    /// waiting.
     async fn resume_deferred(&mut self) {
         if self.deferred && self.output_quiet_at.is_none() && self.running_compile.is_none() {
             self.deferred = false;
@@ -1106,14 +1142,14 @@ impl Actor {
         }
     }
 
-    /// Opens `risim-out/` again (see [`reopen_output`]), and loads the project with the
-    /// extracted builtins; no compile may be running.
+    /// Opens `risim-out/` again with [`reopen_output`], and loads the project with the extracted
+    /// builtins; no compile may be running.
     ///
-    /// The workspace starts over like a newly opened one: the next compile compiles everything,
-    /// the results are those that the directory has, and the compile and simulation diagnostics
-    /// are dropped.
-    /// If the directory can't be set up, an output diagnostic says why, and
-    /// [`lock`](Self::lock) stays `None`.
+    /// Afterwards, the workspace starts over: the next compile compiles everything, the results are
+    /// those that the directory has, and the old compile and simulation diagnostics are gone.
+    ///
+    /// If the directory can't be set up, an output diagnostic says why, and [`lock`](Self::lock)
+    /// stays `None`.
     async fn reopen_output(&mut self) -> Reopen {
         self.output_lost = false;
         self.builtins_missing = false;
@@ -1173,17 +1209,18 @@ impl Actor {
         self.results = Arc::new(results);
         self.results_dirty = true;
         if let Some(watcher) = &mut self.watcher {
-            // Its watch ended with the directory, even if no event said so.
+            // The watch of the directory ended when it was deleted, even if no event said so.
             watcher.forget(&path);
         }
         self.reload(Change::Sources).await;
         Reopen::Done
     }
 
-    /// Closes the workspace, whose `risim-out/` another process locked after it was lost.
+    /// Closes the workspace, because another process locked `risim-out/` after it was lost.
     ///
-    /// Its requests end, and [`WorkspaceEventKind::OutputTaken`] is its last event, so that
-    /// the embedder can open the workspace again, or ask the owner to release it.
+    /// The requests of the workspace end, and [`WorkspaceEventKind::OutputTaken`] is its last
+    /// event.
+    /// The embedder can then open the workspace again, or ask the owner to release it.
     fn close_taken(&mut self, lock: Utf8PathBuf, owner: Option<String>) {
         self.cancel.cancel();
         self.drop_queued();
@@ -1247,8 +1284,8 @@ impl Actor {
 
     /// Publishes a new snapshot if anything changed, and sends the events for the changes.
     ///
-    /// The snapshot is updated before the events are sent, so that a client reading it after an
-    /// event never sees an older state.
+    /// The snapshot is updated first, so that a client that reads it after an event never sees an
+    /// older state.
     fn publish(&mut self) {
         let mut events = Vec::new();
         if self.testcases_dirty {
@@ -1310,8 +1347,9 @@ impl Actor {
         self.publish();
         self.watcher = None;
         match self.lock.take() {
-            // A detached layout saved nothing since the loss: the state may be that of a
-            // cancelled compile.
+            // Nothing has been saved since the layout was detached, and the state may be that of a
+            // canceled compile.
+            // So it is saved only if the layout isn't detached.
             Some(lock) if lock.is_current() && !self.layout.is_detached() => {
                 if let Some(state) = &self.compile_state
                     && let Err(error) = state.save(&self.layout)
@@ -1322,9 +1360,9 @@ impl Actor {
                 lock.release();
             },
             Some(lock) => {
-                // The directory and its files may be another owner's by now. An abandoned lock
-                // keeps its PID, so that the next owner of the same directory checks the state
-                // like after a crash.
+                // The directory and its files may belong to another owner by now.
+                // An abandoned lock file keeps its PID, so that the next owner of the same
+                // directory checks the state as after a crash.
                 tracing::warn!(
                     path = %self.layout.root(),
                     "the output directory was deleted or replaced; saving nothing"
@@ -1344,7 +1382,7 @@ impl Actor {
 }
 
 fn lock_loader(loader: &Mutex<Loader>) -> MutexGuard<'_, Loader> {
-    // A panic while loading leaves the loader usable: every load starts over.
+    // A panic during a load leaves the loader usable, because every load starts over.
     lock_unpoisoned(loader)
 }
 
@@ -1360,7 +1398,7 @@ fn watch_failure(error: &notify::Error) -> Diagnostic {
     ))
 }
 
-/// Sends its message when dropped, also when the task panics.
+/// Sends its message when it is dropped, even if the task panics.
 struct DoneGuard {
     sender: mpsc::UnboundedSender<Internal>,
     message: Option<Internal>,

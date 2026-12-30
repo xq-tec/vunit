@@ -2,12 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Integration tests of compile and simulation operations.
+//! Integration tests of compiles and simulations.
 //!
-//! The binary doubles as a fake risim-runner and analyzer (see `fake_risim.rs`), so the tests run
-//! everywhere without a simulator. The trial `real_risim_compiles_uart` uses the risim-runner
-//! named by `RISIM_RUNNER` and the analyzer named by `RISIM_ANALYZER`, and is ignored without
-//! either; the end-to-end tests with risim-runner are in the `acceptance` target.
+//! The tests don't need a simulator, because the test binary also acts as risim-runner and as the
+//! analyzer when it is started with `RISIM_FAKE` set; see `fake_risim.rs`.
+//!
+//! Only the trial `real_risim_compiles_uart` uses the real programs.
+//! The variables `RISIM_RUNNER` and `RISIM_ANALYZER` name them, and the trial is ignored unless
+//! both are set.
+//! The end-to-end tests with risim-runner are in the target `acceptance`.
 
 mod fake_risim;
 #[path = "../common/trial.rs"]
@@ -98,8 +101,8 @@ fn main() -> ExitCode {
     if env::var_os(fake_risim::ENV).is_some() {
         return fake_risim::main();
     }
-    // SAFETY: No other threads exist yet. Child processes inherit the variable and act as the
-    // fake simulator.
+    // SAFETY: No other threads exist yet.
+    // Child processes inherit the variable, and therefore act as the fake simulator.
     unsafe {
         env::set_var(fake_risim::ENV, "1");
     }
@@ -259,7 +262,7 @@ fn sv_trials() -> Vec<Trial> {
     ]
 }
 
-/// The trials of simulators held at the end.
+/// The trials of held simulators, which keep running after the end of their simulation.
 fn held_trials() -> Vec<Trial> {
     vec![
         trial(
@@ -289,7 +292,7 @@ fn held_trials() -> Vec<Trial> {
 // Fixture
 // -------------------------------------------------------------------------------------------------
 
-/// The builtins, extracted and parsed once for all trials.
+/// The directory with the builtins, which are extracted once for all trials.
 static BUILTINS: LazyLock<Utf8PathBuf> = LazyLock::new(|| {
     let root = Utf8PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("operations-builtins");
     builtins::extract(&root).expect("extract the builtins")
@@ -306,17 +309,17 @@ struct Workspace {
     simulator: Simulator,
     /// Limits the compile processes.
     semaphore: Arc<Semaphore>,
-    /// The simulation threads.
+    /// The budget of simulation threads.
     threads: ThreadBudget,
-    /// The most threads that one test takes.
+    /// The maximum number of threads that one test takes.
     max_threads_per_test: NonZeroU32,
-    /// Grants the simulations' leases.
+    /// Grants the leases of the simulations.
     leases: Arc<dyn LeaseProvider>,
-    /// The number of processes of a simulation operation, if limited.
+    /// The maximum number of processes of a simulate operation, or `None` for no limit.
     max_parallel: Option<usize>,
 }
 
-/// The result of a compile, with the events and when they arrived.
+/// The result of a compile, and its events with the times at which they arrived.
 struct Run {
     report: CompileReport,
     events: Vec<(Instant, CompileEvent)>,
@@ -340,7 +343,7 @@ impl Run {
     }
 }
 
-/// The result of a simulation, with its events.
+/// The result of a simulation, and its events.
 struct SimRun {
     report: SimulationReport,
     events: Vec<SimulationEvent>,
@@ -355,7 +358,7 @@ impl SimRun {
             .collect()
     }
 
-    /// The events without diagnostics and thread states, as `(kind, testcase)`.
+    /// Returns the events except diagnostics and thread states, as `(kind, testcase)`.
     fn event_names(&self) -> Vec<(&'static str, String)> {
         self.events
             .iter()
@@ -369,7 +372,7 @@ impl SimRun {
             .collect()
     }
 
-    /// The thread states of the testcases, in the order they were reported.
+    /// Returns the thread states of the testcases, in the order in which they were reported.
     fn thread_states(&self) -> Vec<(&str, &ThreadState)> {
         self.events
             .iter()
@@ -417,7 +420,8 @@ impl Workspace {
         path
     }
 
-    /// `lib`: a package, an entity using it, an unused entity, and a testbench.
+    /// Adds the library `lib` with a package, an entity that uses it, an unused entity, and a
+    /// testbench.
     fn standard_project(&mut self) {
         self.write("src/pkg.vhd", "package pkg is end package;\n");
         self.write(
@@ -433,7 +437,8 @@ impl Workspace {
         self.spec.add_library("lib", ["src/*.vhd"]);
     }
 
-    /// Libraries `a` and `b` with one package each, and a testbench in `tb` using both.
+    /// Adds the libraries `a` and `b` with one package each, and `tb` with a testbench that uses
+    /// both.
     fn diamond_project(&mut self, a_code: &str, b_code: &str) {
         self.write(
             "a/a_pkg.vhd",
@@ -469,8 +474,8 @@ impl Workspace {
         });
     }
 
-    /// Returns and clears the arguments of the `analyze` calls of the fake simulator, by
-    /// library.
+    /// Returns and clears the logged arguments of the `analyze` calls, each with the library of the
+    /// call.
     fn take_args(&self) -> Vec<(String, Vec<String>)> {
         let path = self.root.join(fake_risim::ARGS);
         let log = fs::read_to_string(&path).unwrap_or_default();
@@ -492,7 +497,7 @@ impl Workspace {
         self.compile_until(state, |_| false).await
     }
 
-    /// Compiles, cancelling as soon as an event satisfies `cancel_on`.
+    /// Compiles, and cancels the compile as soon as an event satisfies `cancel_on`.
     async fn compile_until(
         &self,
         state: &mut CompileState,
@@ -548,8 +553,10 @@ impl Workspace {
         }
     }
 
-    /// Discovers the testcases and simulates those matching `requests` (`(pattern, gui)`),
-    /// cancelling as soon as an event satisfies `cancel_on`.
+    /// Discovers the testcases, and simulates those that match `requests`, which are pairs of a
+    /// pattern and the GUI mode.
+    ///
+    /// The simulation is canceled as soon as an event satisfies `cancel_on`.
     async fn simulate_until(
         &self,
         requests: &[(&str, bool)],
@@ -568,8 +575,9 @@ impl Workspace {
             .await
     }
 
-    /// Discovers the testcases and simulates those matching `requests`, cancelling as soon as an
-    /// event satisfies `cancel_on`.
+    /// Discovers the testcases, and simulates those that match `requests`.
+    ///
+    /// The simulation is canceled as soon as an event satisfies `cancel_on`.
     async fn simulate_requests_until(
         &self,
         requests: Vec<SimulationRequest>,
@@ -642,7 +650,7 @@ impl Workspace {
         self.simulate_until(requests, results, |_| false).await
     }
 
-    /// Discovers the testcases and simulates those matching `requests`.
+    /// Discovers the testcases, and simulates those that match `requests`.
     async fn simulate_requests(
         &self,
         requests: Vec<SimulationRequest>,
@@ -662,7 +670,8 @@ impl Workspace {
         fs::write(&path, directives).expect("write the directives");
     }
 
-    /// Returns and clears the log of the `analyze` calls of the fake simulator.
+    /// Returns and clears the log of the `analyze` calls, which has the library and the files of
+    /// each call.
     fn take_calls(&self) -> Vec<String> {
         let path = self.root.join(fake_risim::CALLS);
         let log = fs::read_to_string(&path).unwrap_or_default();
@@ -670,7 +679,8 @@ impl Workspace {
         log.lines().map(str::to_owned).collect()
     }
 
-    /// Returns and clears the log of the fake simulator.
+    /// Returns and clears the log of what the fake simulator did, such as the start and end of each
+    /// file and simulation.
     fn take_log(&self) -> Vec<String> {
         let path = self.root.join(fake_risim::LOG);
         let log = fs::read_to_string(&path).unwrap_or_default();
@@ -679,13 +689,12 @@ impl Workspace {
     }
 }
 
-/// A thread count.
+/// Converts a thread count, which must not be 0.
 const fn threads(count: u32) -> NonZeroU32 {
     NonZeroU32::new(count).expect("non-zero")
 }
 
-/// The run options of the last simulation of `testcase` by the fake simulator, from its
-/// `options.json`.
+/// Returns the run options that the fake simulator got for the last simulation of `testcase`.
 fn run_options(layout: &OutputLayout, testcase: &str) -> Value {
     let paths = TestOutputPaths::new(layout, testcase);
     let options = fs::read_to_string(paths.dir.join("options.json")).expect("read options.json");
@@ -846,7 +855,7 @@ async fn files_of_a_library_compile_in_one_batch() {
         ]
     );
     assert_eq!(workspace.take_calls(), ["lib pkg.vhd ent.vhd tb_top.vhd"]);
-    // The reports go to their files; those of skipped files are dropped.
+    // Each report is assigned to its file, and the reports of skipped files are dropped.
     let messages: Vec<(&str, &str)> = failed
         .report
         .diagnostics
@@ -894,14 +903,17 @@ async fn files_of_a_library_compile_in_one_batch() {
     assert_eq!(workspace.take_calls(), ["lib tb_top.vhd"]);
 }
 
-/// A report that a batch made a design unit of a file outside the batch obsolete is dropped,
-/// and that file loses its stored key, so that it is compiled again.
+/// If a batch makes a design unit of a file outside the batch obsolete, the state loses the key of
+/// the file, so that a later compile compiles it again.
+///
+/// The report about this isn't a diagnostic of the compile.
 async fn obsolete_reports_recompile_their_files() {
     let mut workspace = Workspace::new().await;
     workspace.standard_project();
     let mut state = CompileState::default();
     workspace.compile(&mut state).await;
-    // `unused.vhd` is outside the compile set; it was compiled by an earlier compile set.
+    // `unused.vhd` is outside the compile set, but the state says that an earlier compile has
+    // compiled it.
     let unused = FileKey::new("lib", &workspace.root.join("src/unused.vhd"));
     let stored = state.files.values().next().expect("a stored file").clone();
     state.files.insert(unused.clone(), stored);
@@ -923,9 +935,11 @@ package pkg is end package;
     assert_eq!(state.files.len(), 3);
 }
 
-/// A compiled file that was deleted is pruned from its library archive before the plan, with
-/// `--prune` and its path, while a file that left the project but still exists isn't; the state
-/// keeps neither.
+/// A deleted file is pruned from the archive of its library.
+///
+/// The call has `--prune` and the path of the file.
+/// A file that has left the project but still exists isn't pruned.
+/// The state keeps neither of them.
 async fn deleted_files_are_pruned() {
     let mut workspace = Workspace::new().await;
     workspace.standard_project();
@@ -933,7 +947,7 @@ async fn deleted_files_are_pruned() {
     let mut state = CompileState::default();
     workspace.compile(&mut state).await;
     let stored = state.files.values().next().expect("a stored file").clone();
-    // `unused.vhd` and `kept.vhd` were compiled by an earlier compile set, or project
+    // The state says that an earlier compile has compiled `unused.vhd` and `kept.vhd`.
     let unused_path = workspace.root.join("src/unused.vhd");
     let kept_path = workspace.root.join("other/kept.vhd");
     let unused = FileKey::new("lib", &unused_path);
@@ -962,8 +976,8 @@ async fn deleted_files_are_pruned() {
     assert!(!state.files.contains_key(&kept));
 }
 
-/// A batch whose process ends with another status than that of reported errors, such as a crash,
-/// fails its files without errors too.
+/// If `risim analyze` ends with another status than that of reported errors, for example after a
+/// crash, the files without errors fail, too.
 async fn crash_fails_the_files_without_errors() {
     let mut workspace = Workspace::new().await;
     workspace.write(
@@ -1070,7 +1084,7 @@ async fn diagnostics_are_live_and_persisted() {
         finished_time.duration_since(diagnostic_time)
     );
 
-    // Warnings of compiled files survive in the state, also across a reload.
+    // The state keeps the warnings of compiled files, even after it was saved and loaded.
     let mut reloaded = CompileState::load(&workspace.layout);
     let second = workspace.compile(&mut reloaded).await;
     assert_eq!(
@@ -1111,8 +1125,9 @@ async fn unparsable_failure_output() {
     assert_eq!(diagnostics[1].range, None);
 }
 
-/// Compile diagnostics keep the analyzer's code and relaxability, and a report in an include file
-/// has its includer in `related`.
+/// Compile diagnostics keep the code of the analyzer, and whether they can be relaxed.
+///
+/// A diagnostic in an include file has the file that includes it in `related`.
 async fn compile_diagnostics_carry_their_code_and_notes() {
     let mut workspace = Workspace::new().await;
     workspace.write(
@@ -1167,8 +1182,8 @@ async fn cancel_terminates_the_process_tree() {
         &format!("-- fake: spawn-sleeper {pid_file}\n-- fake: hang\npackage pkg is end package;\n"),
     );
     let mut state = CompileState::default();
-    // Times the cancellation alone, not the loading and planning before it, which can be slow
-    // when many tests run at once.
+    // Only the cancellation is timed, because the loading and planning before it can be slow when
+    // many tests run at once.
     let cancelled_at = Arc::new(OnceLock::new());
     let run = workspace
         .compile_until(&mut state, {
@@ -1301,8 +1316,10 @@ async fn detect_rejects_other_programs() {
     }
 }
 
-/// The SystemVerilog files compile with the arguments of their library, after `vunit_lib`,
-/// whose `vunit_pkg.sv` the project gets; a VHDL-only library gets no SystemVerilog arguments.
+/// SystemVerilog files are compiled with the arguments of their library, after `vunit_lib`.
+///
+/// The project gets `vunit_lib` with `vunit_pkg.sv` because it has SystemVerilog files.
+/// A library with only VHDL files gets no SystemVerilog arguments.
 async fn sv_files_compile_with_their_library_options() {
     let mut workspace = Workspace::new().await;
     workspace.write("inc/defs.svh", "");
@@ -1357,7 +1374,7 @@ async fn sv_files_compile_with_their_library_options() {
     assert_eq!(sv_args("vunit_lib"), Vec::<&str>::new());
 }
 
-/// Editing an include file recompiles the files that include it, and no other.
+/// If an include file is edited, only the files that include it are compiled again.
 async fn editing_an_include_recompiles_its_includers() {
     let mut workspace = Workspace::new().await;
     workspace.write("rtl/defs.svh", "`define W 8\n");
@@ -1378,8 +1395,10 @@ async fn editing_an_include_recompiles_its_includers() {
     assert_eq!(workspace.take_calls(), ["rtl a.sv"]);
 }
 
-/// In `library` mode, a change of one file compiles all SystemVerilog files of the library in
-/// one call, and a failed dependency of one of them skips all of them.
+/// If a library is a single compilation unit, a change of one file causes all its SystemVerilog
+/// files to be compiled in one call.
+///
+/// If a dependency of one of them fails, all of them are skipped.
 async fn library_mode_compiles_every_sv_file_of_the_library_in_one_call() {
     let mut workspace = Workspace::new().await;
     workspace.write("pkgs/p.sv", "package p;\nendpackage\n");
@@ -1424,8 +1443,10 @@ async fn library_mode_compiles_every_sv_file_of_the_library_in_one_call() {
     assert_eq!(workspace.take_calls(), ["pkgs p.sv"]);
 }
 
-/// A report in an include file goes to the batch member that includes it, also when that isn't
-/// the first one, and keeps its location in the include file.
+/// A report in an include file is assigned to the file of the batch that includes it, even if this
+/// isn't the first one.
+///
+/// The report keeps its location in the include file.
 async fn a_report_in_an_include_goes_to_its_includer() {
     let mut workspace = Workspace::new().await;
     workspace.write("rtl/defs.svh", "`define W 8\n");
@@ -1496,9 +1517,11 @@ async fn up_to_date_sv_files_are_not_compiled() {
     assert_eq!(workspace.take_calls(), Vec::<String>::new());
 }
 
-/// A VHDL testbench whose component binds to an SV module of another library, which
-/// instantiates a module of a third library: `rtl` searches `ip`, and editing either SV file
-/// compiles it again before the testbench runs.
+/// An edited SystemVerilog module is compiled again before the VHDL testbench that uses it runs.
+///
+/// The component of the testbench binds to a module of the library `rtl`, which instantiates a
+/// module of the library `ip`.
+/// Therefore, `rtl` searches `ip`, and the test edits both modules, one after the other.
 async fn editing_an_sv_module_recompiles_it_before_its_vhdl_testbench() {
     let mut workspace = Workspace::new().await;
     workspace.write("ip/leaf.sv", "module leaf;\nendmodule\n");
@@ -1579,7 +1602,8 @@ async fn editing_an_sv_module_recompiles_it_before_its_vhdl_testbench() {
     }
 }
 
-/// `lib` with a testbench with three explicit tests and one without explicit tests.
+/// Adds the library `lib` with a testbench with three explicit tests, and one without explicit
+/// tests.
 fn simulation_project(workspace: &mut Workspace) {
     workspace.write(
         "tb/tb_tests.vhd",
@@ -1626,7 +1650,8 @@ async fn simulates_and_records_results() {
         "no testcase matches 'missing'"
     );
 
-    // Every test starts before it finishes; the whole run is bracketed.
+    // Every test starts before it finishes, and the events `started` and `finished` enclose the
+    // whole run.
     let names = run.event_names();
     assert_eq!(names.first().map(|(kind, _)| *kind), Some("started"));
     assert_eq!(names.last().map(|(kind, _)| *kind), Some("finished"));
@@ -1657,7 +1682,7 @@ async fn simulates_and_records_results() {
         SimulationEvent::Started { testcases } if testcases.len() == 4
     ));
 
-    // The output file starts with the seed and holds the simulator output.
+    // The output file starts with the seed, and then has the output of the simulator.
     let fail_paths = TestOutputPaths::new(&workspace.layout, "lib.tb_tests.fail, really");
     let output = fs::read_to_string(&fail_paths.output_file).expect("output.txt");
     assert!(
@@ -1670,7 +1695,8 @@ async fn simulates_and_records_results() {
         "test_start:fail, really\n"
     );
 
-    // The run options: `runner_cfg`, the filled `output_path` generic, and GUI mode.
+    // The run options have `runner_cfg`, the generic `output_path` that the frontend fills in, and
+    // GUI mode.
     let options = |testcase: &str| run_options(&workspace.layout, testcase);
     let generics = |run_options: &Value| run_options["generics"].to_string();
     let pass_options = options("lib.tb_tests.pass");
@@ -1701,16 +1727,16 @@ async fn simulates_and_records_results() {
         "{implicit_options}"
     );
 
-    // The results are persisted.
+    // The results are saved.
     let saved = TestResults::load(&workspace.layout).results;
     assert_eq!(saved.len(), 4);
     let failed = &saved["lib.tb_tests.fail, really"];
     assert_eq!(failed.outcome, TestOutcome::Failed);
     assert_eq!(failed.output_path, fail_paths.output_file);
     assert!(failed.started_at <= failed.finished_at);
-    // A failed run completed, so it measured the duration.
+    // The run of the failed test completed, so its result has a duration.
     assert!(failed.duration_ms.is_some());
-    // Every result and its event keep the seed of the run.
+    // Every result and its event have the seed of the run.
     assert!(
         saved
             .values()
@@ -1733,9 +1759,11 @@ async fn simulates_and_records_results() {
     assert!(!stale.exists());
 }
 
-/// A request's seed choice picks the seed of its runs: `last` repeats the seed of the testcase's
-/// last result, a value is taken as is, and `last` without a stored seed runs with a new one and
-/// a note.
+/// The seed choice of a request determines the seed of its runs.
+///
+/// `last` repeats the seed of the testcase's last result.
+/// If there is none, the test runs with a new seed, and a note says so.
+/// A value is used as it is.
 async fn a_seed_choice_picks_the_seed() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
@@ -1747,7 +1775,8 @@ async fn a_seed_choice_picks_the_seed() {
         seed,
         ..SimulationRequest::default()
     };
-    // The seed in the header of the output, and the `$random` seed of the run options.
+    // Returns the seed in the header of the output, and the run option `seed`, which is derived
+    // from it.
     let seeds_of_the_run = |testcase: &str| {
         let paths = TestOutputPaths::new(&workspace.layout, testcase);
         let output = fs::read_to_string(&paths.output_file).expect("output.txt");
@@ -1789,7 +1818,7 @@ async fn a_seed_choice_picks_the_seed() {
     );
     assert_eq!(results.seed_of(failing).as_deref(), Some(chosen));
 
-    // `last` on a testcase without a result runs with a new seed, and says so.
+    // The testcase has no result yet, so `last` runs it with a new seed.
     let fresh = workspace
         .simulate_requests(vec![request("*.pass", Some(SeedChoice::Last))], &results)
         .await;
@@ -1819,8 +1848,11 @@ async fn a_seed_choice_picks_the_seed() {
     )));
 }
 
-/// A failed test's result and event carry the digest of its `output.txt`, with VUnit's log
-/// entry behind the stop; a passed test has none.
+/// The result and the event of a failed test have the digest of its `output.txt`.
+///
+/// The digest contains the report that stopped the simulation, and the log entry of VUnit that
+/// caused it.
+/// A passed test has no digest.
 async fn a_failed_test_records_its_digest() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
@@ -1879,9 +1911,10 @@ async fn a_failed_test_records_its_digest() {
     );
 }
 
-/// A run whose options have `wave` writes `wave.<format>` into its output directory, which the
-/// result and the event of a passed or failed test name, if the file exists; a run without
-/// `wave` names none.
+/// With the run option `wave`, a run writes `wave.<format>` into its output directory.
+///
+/// The result and the event name the file if the test passed or failed and the file exists.
+/// Without `wave`, they name no file.
 async fn a_run_with_wave_records_its_wave_file() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
@@ -1934,11 +1967,11 @@ async fn a_run_with_wave_records_its_wave_file() {
             Some(&expected)
         );
     }
-    // The simulator didn't write its file.
+    // The simulator didn't write the wave file of this test.
     assert_eq!(wave_of(&run, without), None);
     assert_eq!(results.snapshot()[without].wave_path, None);
 
-    // Without `wave`, no `wave-path` and no file.
+    // Without `wave`, the run options have no `wave-path`, and there is no file.
     let again = workspace.simulate(&[("*.pass", false)], &results).await;
     assert_eq!(again.outcomes(), [(passing, TestOutcome::Passed)]);
     assert_eq!(
@@ -1949,8 +1982,10 @@ async fn a_run_with_wave_records_its_wave_file() {
     assert_eq!(results.snapshot()[passing].wave_path, None);
 }
 
-/// The assertion counts and the skipped constructs of a run summary go into the result and the
-/// event of a passed or failed test; a run without them, or without a summary, has none.
+/// The result and the event of a passed or failed test have the assertion counts and the skipped
+/// constructs of the run summary.
+///
+/// If the run summary doesn't contain them, the result and the event have none.
 async fn a_run_records_its_assertion_counts_and_skipped_constructs() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
@@ -2090,32 +2125,36 @@ async fn semaphore_limits_simulations() {
     assert_eq!(max_running, 2);
 }
 
-/// Grants leases with the run option `{"lease": <threads>}`, or fails them with `fail`,
-/// records the threads of every test, and reports them as running.
+/// A lease provider that records its calls, the threads of every test, and the tests whose lease
+/// guards were dropped.
 ///
-/// With `hold`, the leases hold their simulators at the end, which the fake simulator reports
-/// in its log (its directive `hold`); the provider adopts them.
-/// It records the calls of `lease` and `release_held`, and the tests whose lease guards were
-/// dropped.
+/// It reports every test as running, and grants its lease with the run option
+/// `{"lease": <threads>}`.
+/// If `fail` is set, it refuses every lease with this message instead.
+///
+/// If `hold` is set, the leases ask for simulators that are held at the end of the simulation, and
+/// the provider adopts these.
+/// A simulator with the directive `hold` reports in the log of the fake simulator that it is held.
 #[derive(Debug, Default)]
 struct RecordingLeases {
     granted: Mutex<Vec<(String, u32)>>,
     fail: Option<String>,
     hold: bool,
-    /// `lease <test>` and `release <test> <whether the output directory has options.json>`.
+    /// The calls of `lease` and `release_held`, as `lease <test>` and
+    /// `release <test> <whether the output directory has options.json>`.
     calls: Mutex<Vec<String>>,
     adopted: Mutex<Vec<HeldRunner>>,
     dropped: Arc<Mutex<Vec<String>>>,
 }
 
 impl RecordingLeases {
-    /// The threads of the granted leases, in the order they were asked for.
+    /// Returns the threads of the requested leases, in the order of the requests.
     fn threads(&self) -> Vec<u32> {
         let granted = self.granted.lock().expect("lock");
         granted.iter().map(|&(_, threads)| threads).collect()
     }
 
-    /// The calls of `lease` and `release_held`, in order.
+    /// Returns the calls of `lease` and `release_held`, in order.
     fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("lock").clone()
     }
@@ -2127,7 +2166,7 @@ impl RecordingLeases {
         adopted
     }
 
-    /// The tests whose lease guards were dropped.
+    /// Returns the tests whose lease guards were dropped.
     fn dropped(&self) -> Vec<String> {
         self.dropped.lock().expect("lock").clone()
     }
@@ -2193,7 +2232,7 @@ impl LeaseProvider for RecordingLeases {
     }
 }
 
-/// The guard of a lease of [`RecordingLeases`], which records its test when dropped.
+/// The guard of a lease of [`RecordingLeases`], which records its test when it is dropped.
 #[derive(Debug)]
 struct LeaseGuard {
     test: String,
@@ -2206,7 +2245,7 @@ impl Drop for LeaseGuard {
     }
 }
 
-/// Sends the exit code of `test` once the fake simulator logs to `log` that it holds it.
+/// Sends the exit code of `test` once `log` says that the fake simulator is held.
 async fn report_held_end(log: Utf8PathBuf, test: String, sender: oneshot::Sender<i32>) {
     let prefix = format!("held {test} ");
     while !sender.is_closed() {
@@ -2219,7 +2258,7 @@ async fn report_held_end(log: Utf8PathBuf, test: String, sender: oneshot::Sender
     }
 }
 
-/// A [`RecordingLeases`] without its own `adopt`, which leaves adoption to the default.
+/// A [`RecordingLeases`] without its own `adopt`, so that the default of [`LeaseProvider`] applies.
 #[derive(Debug)]
 struct WithoutAdoption(Arc<RecordingLeases>);
 
@@ -2234,7 +2273,7 @@ impl LeaseProvider for WithoutAdoption {
     }
 }
 
-/// A [`RecordingLeases`] whose held simulators never end, so that `release_held` waits forever.
+/// A [`RecordingLeases`] whose `release_held` waits forever, as if the held simulators never ended.
 #[derive(Debug)]
 struct NeverReleased(Arc<RecordingLeases>);
 
@@ -2257,14 +2296,14 @@ impl LeaseProvider for NeverReleased {
     }
 }
 
-/// Awaits `future`, failing if it takes longer than 30 s.
+/// Awaits `future`, and fails if it takes longer than 30 s.
 async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("in time")
 }
 
-/// Waits until `condition` holds, failing after 30 s.
+/// Waits until `condition` holds, and fails after 30 s.
 async fn eventually(mut condition: impl FnMut() -> bool) {
     within(async {
         while !condition() {
@@ -2274,7 +2313,8 @@ async fn eventually(mut condition: impl FnMut() -> bool) {
     .await;
 }
 
-/// `lib`: a testbench `tb_many` with the tests `t0`, `t1`, …, `count` in all.
+/// Adds the library `lib` with the testbench `tb_many`, which has `count` tests: `t0`, `t1`, and so
+/// on.
 fn many_tests_project(workspace: &mut Workspace, count: usize) {
     let runs: Vec<String> = (0..count)
         .map(|index| format!("run(\"t{index}\")"))
@@ -2292,8 +2332,10 @@ fn many_tests_project(workspace: &mut Workspace, count: usize) {
     workspace.spec.add_library("lib", ["tb/*.vhd"]);
 }
 
-/// The tests of an operation share the free threads, if they can use them: 5 tests on 10
-/// threads get 2 each, which their leases get, and the simulator their run options.
+/// The tests of an operation share the free threads, if they can use them.
+///
+/// Here, 5 tests on 10 threads get 2 threads each.
+/// Each test asks for a lease of 2 threads, and the run options of the lease reach the simulator.
 async fn tests_share_the_threads() {
     let mut workspace = Workspace::new().await;
     workspace.threads = ThreadBudget::new(threads(10));
@@ -2310,7 +2352,7 @@ async fn tests_share_the_threads() {
         .await;
     assert_eq!(run.report.counts().passed, 5);
     assert_eq!(leases.threads(), [2; 5]);
-    // The provider's reports reach the listeners.
+    // The events contain the thread states that the provider reports.
     let states = run.thread_states();
     assert_eq!(states.len(), 5, "{states:?}");
     assert!(
@@ -2323,8 +2365,9 @@ async fn tests_share_the_threads() {
     assert_eq!(options["lease"], 2, "{options}");
 }
 
-/// 100 tests on 10 threads get one each while more tests wait than there are threads; at most
-/// 10 run at once.
+/// While more tests wait than there are threads, each test gets one thread.
+///
+/// Here, 100 tests share 10 threads, so at most 10 of them run at once.
 async fn many_tests_get_one_thread_each() {
     let mut workspace = Workspace::new().await;
     workspace.threads = ThreadBudget::new(threads(10));
@@ -2339,7 +2382,8 @@ async fn many_tests_get_one_thread_each() {
     assert_eq!(run.report.counts().passed, 100);
     let granted = leases.threads();
     assert_eq!(granted.len(), 100);
-    // Up to the 90th test, at least 11 tests wait, which share at most 10 threads.
+    // Until the 90th test starts, at least 11 tests wait, including the test itself, for at most 10
+    // threads.
     assert_eq!(granted[..90], [1; 90]);
     let mut running: i32 = 0;
     let mut max_running = 0;
@@ -2354,7 +2398,7 @@ async fn many_tests_get_one_thread_each() {
     assert!(max_running <= 10, "{max_running}");
 }
 
-/// A test takes no more threads than it can use, even when it is alone with a free budget.
+/// A test takes no more threads than it can use, even if the budget has more free threads.
 async fn a_test_takes_at_most_its_threads() {
     let mut workspace = Workspace::new().await;
     workspace.threads = ThreadBudget::new(threads(10));
@@ -2369,7 +2413,7 @@ async fn a_test_takes_at_most_its_threads() {
     assert_eq!(run.report.counts().passed, 2);
     assert_eq!(leases.threads(), [3, 3]);
 
-    // One thread each, as the hub's tests take until the multi-threaded kernel.
+    // A maximum of one thread per test.
     workspace.max_threads_per_test = NonZeroU32::MIN;
     let single_leases = Arc::new(RecordingLeases::default());
     workspace.leases = Arc::clone(&single_leases) as Arc<dyn LeaseProvider>;
@@ -2380,8 +2424,10 @@ async fn a_test_takes_at_most_its_threads() {
     assert_eq!(single_leases.threads(), [1]);
 }
 
-/// A test that finds no free thread of the budget reports the wait, with the tests queued behind
-/// it, once each; a GUI test takes one thread.
+/// If the budget has no free thread, the test at the front and those queued behind it report once
+/// each that they wait.
+///
+/// A test in GUI mode takes only one thread.
 async fn a_full_budget_reports_waits() {
     let mut workspace = Workspace::new().await;
     workspace.threads = ThreadBudget::new(threads(1));
@@ -2421,13 +2467,15 @@ async fn a_full_budget_reports_waits() {
     assert_eq!(leases.threads(), [1]);
 }
 
-/// Growing the budget starts waiting tests at once; shrinking it lets running tests finish and
-/// starts no test until the threads in use fit.
+/// If the budget grows, waiting tests start immediately.
+///
+/// If it shrinks, the running tests finish, and no test starts until the threads in use fit into
+/// the budget.
 async fn the_budget_resizes() {
     let grown = resized_run(1, 3).await;
     let grown_starts = positions(&grown, "simstart");
     let first_end = grown.iter().position(|line| line.starts_with("simend"));
-    // All three started before the first one ended.
+    // All three tests started before the first one ended.
     assert!(
         grown_starts.iter().all(|&start| Some(start) < first_end),
         "{grown:#?}"
@@ -2436,13 +2484,14 @@ async fn the_budget_resizes() {
     let shrunk = resized_run(2, 1).await;
     let shrunk_starts = positions(&shrunk, "simstart");
     let ends = positions(&shrunk, "simend");
-    // The third test starts only after both running ones ended.
+    // The third test started only after both running ones had ended.
     assert_eq!(shrunk_starts.len(), 3, "{shrunk:#?}");
     assert!(shrunk_starts[2] > ends[1], "{shrunk:#?}");
 }
 
-/// Simulates three tests of 400 ms with a budget of `initial` threads, which is resized to
-/// `resized` when the first test starts; returns the log of the simulator.
+/// Simulates three tests of 400 ms, and returns the log of the simulator.
+///
+/// The budget has `initial` threads, and is resized to `resized` when a test starts.
 async fn resized_run(initial: u32, resized: u32) -> Vec<String> {
     let mut workspace = Workspace::new().await;
     workspace.threads = ThreadBudget::new(threads(initial));
@@ -2465,7 +2514,7 @@ async fn resized_run(initial: u32, resized: u32) -> Vec<String> {
     workspace.take_log()
 }
 
-/// The positions of the lines of `log` that start with `prefix`.
+/// Returns the indices of the lines of `log` that start with `prefix`.
 fn positions(log: &[String], prefix: &str) -> Vec<usize> {
     log.iter()
         .enumerate()
@@ -2474,8 +2523,10 @@ fn positions(log: &[String], prefix: &str) -> Vec<usize> {
         .collect()
 }
 
-/// A simulation that ends held finishes its test with the reported status and its results, and
-/// hands over its simulator, the lease's guard and one thread of the budget.
+/// If a simulator is held at the end of its simulation, the test finishes with the reported exit
+/// code and its results.
+///
+/// The provider then gets the simulator, the guard of the lease, and one thread of the budget.
 async fn a_held_end_hands_over_the_simulator() {
     let mut workspace = Workspace::new().await;
     workspace.threads = ThreadBudget::new(threads(4));
@@ -2495,7 +2546,8 @@ async fn a_held_end_hands_over_the_simulator() {
         &results,
     ))
     .await;
-    // The results pass both; the status fails the second.
+    // The result files say that both tests passed, but the exit code of the second one makes it
+    // fail.
     let expected = [
         ("lib.tb_tests.pass", TestOutcome::Passed),
         ("lib.tb_tests.slow", TestOutcome::Failed),
@@ -2514,7 +2566,7 @@ async fn a_held_end_hands_over_the_simulator() {
         "{log:#?}"
     );
 
-    // Each test had more than one thread; its simulator keeps one.
+    // Each test had more than one thread, but its held simulator keeps only one.
     assert!(
         leases.threads().iter().all(|&threads| threads > 1),
         "{:?}",
@@ -2536,7 +2588,7 @@ async fn a_held_end_hands_over_the_simulator() {
             .downcast_ref::<LeaseGuard>()
             .expect("the lease's guard");
         assert_eq!(guard.test, held.test);
-        // The simulator lives on.
+        // The simulator is still running.
         tokio::time::timeout(Duration::from_millis(100), held.process.wait())
             .await
             .expect_err("the simulator lives on");
@@ -2549,8 +2601,8 @@ async fn a_held_end_hands_over_the_simulator() {
     assert_eq!(leases.dropped().len(), 2);
 }
 
-/// A held simulator doesn't keep the process permit of its operation, so that the operation's
-/// other tests run.
+/// A held simulator returns the process permit of its operation, so that the other tests of the
+/// operation can run.
 async fn a_held_simulator_frees_the_process_permit() {
     let mut workspace = Workspace::new().await;
     workspace.max_parallel = Some(1);
@@ -2582,8 +2634,8 @@ async fn a_held_simulator_frees_the_process_permit() {
     }
 }
 
-/// A test has its testcase's held simulator ended before it prepares its output directory, and
-/// before it asks for its lease.
+/// The held simulator of a testcase is ended before its next run prepares the output directory and
+/// asks for a lease.
 async fn release_held_comes_before_prepare() {
     let mut workspace = Workspace::new().await;
     let leases = Arc::new(RecordingLeases::default());
@@ -2596,7 +2648,8 @@ async fn release_held_comes_before_prepare() {
             .await;
         assert_eq!(run.outcomes(), [("lib.tb_tests.pass", TestOutcome::Passed)]);
     }
-    // At the second release, the output of the first run is still there.
+    // At the second release, the output of the first run is still there, because the directory
+    // hasn't been prepared yet.
     assert_eq!(
         leases.calls(),
         [
@@ -2608,8 +2661,9 @@ async fn release_held_comes_before_prepare() {
     );
 }
 
-/// A cancel interrupts a test that waits for the end of its testcase's held simulator, which
-/// then doesn't start.
+/// A cancellation interrupts a test that waits for the end of its testcase's held simulator.
+///
+/// The simulator of the test then doesn't start.
 async fn a_cancel_interrupts_release_held() {
     let mut workspace = Workspace::new().await;
     let leases = Arc::new(RecordingLeases::default());
@@ -2630,8 +2684,9 @@ async fn a_cancel_interrupts_release_held() {
     assert!(workspace.take_log().is_empty());
 }
 
-/// A provider that doesn't adopt held simulators has them terminated, and then drops their
-/// lease guards and threads.
+/// If a provider doesn't adopt held simulators, they are terminated.
+///
+/// Afterwards, their lease guards and threads are dropped.
 async fn a_provider_without_adoption_terminates_the_simulator() {
     let mut workspace = Workspace::new().await;
     let leases = Arc::new(RecordingLeases {
@@ -2657,7 +2712,7 @@ async fn a_provider_without_adoption_terminates_the_simulator() {
     );
 }
 
-/// A lease that isn't granted fails the test with the provider's message.
+/// If a lease isn't granted, the test fails with the message of the provider.
 async fn a_refused_lease_fails_the_test() {
     let mut workspace = Workspace::new().await;
     workspace.leases = Arc::new(RecordingLeases {
@@ -2692,8 +2747,8 @@ async fn cancel_terminates_and_skips_simulations() {
     let previous = results.snapshot()["lib.tb_tests.slow"].clone();
     workspace.take_log();
 
-    // Times the cancellation alone, not the loading and planning before it, which can be slow
-    // when many tests run at once.
+    // Only the cancellation is timed, because the loading and planning before it can be slow when
+    // many tests run at once.
     let cancelled_at = Arc::new(OnceLock::new());
     let run = workspace
         .simulate_until(
@@ -2749,7 +2804,7 @@ async fn cancel_terminates_and_skips_simulations() {
         saved["lib.tb_tests.fail, really"].outcome,
         TestOutcome::Cancelled
     );
-    // A cancelled run doesn't measure the duration.
+    // The result of a canceled run has no duration.
     assert_eq!(saved["lib.tb_tests.fail, really"].duration_ms, None);
     // The hanging simulation may be killed before it logs its start, but never ends by itself.
     let log = workspace.take_log();
@@ -2779,7 +2834,7 @@ async fn simulation_spawn_failure_fails_the_test() {
     let paths = TestOutputPaths::new(&workspace.layout, "lib.tb_tests.pass");
     let output = fs::read_to_string(&paths.output_file).expect("output.txt");
     assert!(output.contains(&failed_to_run), "{output}");
-    // A simulator that didn't run doesn't measure the duration and has no seed.
+    // If the simulator didn't run, the result has neither a duration nor a seed.
     assert_eq!(results.snapshot()["lib.tb_tests.pass"].duration_ms, None);
     assert_eq!(results.snapshot()["lib.tb_tests.pass"].seed, None);
     assert!(
@@ -2789,8 +2844,8 @@ async fn simulation_spawn_failure_fails_the_test() {
     );
 }
 
-/// Run options of the configuration that set a key of the simulation fail the test with the
-/// error of its command line, and nothing runs.
+/// If the run options of the configuration set a key that every simulation sets itself, the test
+/// fails, and nothing runs.
 async fn run_options_that_set_a_simulation_key_fail_the_test() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
@@ -2809,8 +2864,8 @@ async fn run_options_that_set_a_simulation_key_fail_the_test() {
     assert_eq!(results.snapshot()["lib.tb_tests.pass"].seed, None);
 }
 
-/// Compiles the UART example of VUnit (`tests/operations/uart`) with the real analyzer and
-/// risim-runner, then recompiles after edits.
+/// Compiles VUnit's UART example (`tests/operations/uart`) with the real analyzer, and then again
+/// after edits.
 #[expect(clippy::print_stderr, reason = "reports timings")]
 async fn real_risim_compiles_uart() {
     let fixtures = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/operations");
@@ -2823,7 +2878,7 @@ async fn real_risim_compiles_uart() {
     let parallelism = thread::available_parallelism().map_or(4, NonZeroUsize::get);
     workspace.semaphore = Arc::new(Semaphore::new(parallelism));
 
-    // The example is copied so that it can be edited.
+    // The test edits the example, so it uses a copy.
     for entry in walkdir::WalkDir::new(fixtures.join("uart")) {
         let entry = entry.expect("walk");
         let path = Utf8Path::from_path(entry.path()).expect("UTF-8 path");
@@ -2907,8 +2962,8 @@ async fn real_risim_compiles_uart() {
         ["uart_tx.vhd", "tb_uart_tx.vhd"]
     );
 
-    // a deleted file that the archive doesn't know, such as one whose design units another file
-    // replaced, is pruned without an error
+    // Pruning a deleted file that the archive doesn't know causes no error.
+    // Such a file is, for example, one whose design units another file has replaced.
     let unknown = workspace.root.join("uart/unknown.vhd");
     let unknown_key = FileKey::new("uart_lib", &unknown);
     let stored = state.files.values().next().expect("a stored file").clone();

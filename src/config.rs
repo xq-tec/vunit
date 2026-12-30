@@ -5,12 +5,8 @@
 //! Reading `risim-config.toml` into a [`ProjectSpec`].
 //!
 //! ```toml
-//! # The options of the project: relaxed analysis and elaboration, the IEEE assertions that
-//! # simulations report, the optimization preset, and rows or groups of optimizations over it,
-//! # where dotted names are quoted, the snapshots, the budgets of every run, and its wave file;
-//! # then the options of SystemVerilog and Verilog files, the encoding of all files, and PSL in
-//! # the comments and identifiers for the conditional analysis of VHDL files.
-//! # Only tables follow, since bare keys after the header would belong to `[options]`.
+//! # The options of the project.
+//! # After this header, only tables can follow, because other keys would belong to `[options]`.
 //! [options]
 //! relaxed = true
 //! ieee-asserts = "warnings-off"
@@ -32,6 +28,7 @@
 //! psl-comments = true
 //! vhdl-defines = { BOARD = "arty", DEBUG_LEVEL = "2" }
 //!
+//! # The modes of single optimizations and groups of them. Dotted names must be quoted.
 //! [options.opt]
 //! wake-guards = "off"
 //! "mir.cse" = "off"
@@ -40,11 +37,12 @@
 //! [vunit]
 //! features = ["random", "verification_components"]
 //!
-//! # One table per library, with source globs relative to the workspace root, and the library's
-//! # own options over the project's. A glob can also be a table with the standard of its files.
+//! # One table per library. The globs are relative to the workspace root.
+//! # A glob can also be a table that sets the standard of its files.
 //! [libraries.my_lib]
 //! files = ["src/**/*.vhd", "tb/*.vhd", { path = "ip/*.vhd", vhdl-standard = "2008" }]
 //!
+//! # The library's own options, which override those of the project.
 //! [libraries.my_lib.options]
 //! defines = { DEBUG = false }
 //! keywords = "1364-2005"
@@ -57,79 +55,85 @@
 //! version = "1.4"
 //! ```
 //!
-//! `[options]` can also be written inline, `options = { relaxed = true }`, which stays correct
-//! anywhere above the tables.
-//! It becomes [`ProjectSpec::options`] for analysis, and the run options `relaxed`, `opt-level`,
-//! `snapshots`, `snapshot-interval`, `snapshot-keep`, `snapshot-memory`, `unbuffered-reads`,
-//! `skipped-constructs`, `program-finish`, `sv-assertions`, `sv-evaluation-limits` (a table of
-//! limits, which a later layer replaces as a whole), `vunits` (a list of PSL verification units
-//! `[LIBRARY.]NAME`), `no-vunits`, `timeout`, `max-time`, `max-deltas`, `max-stack-size`,
-//! `max-call-depth`, `max-solver-steps`, `wave`, `wave-signals`, `wave-depth`, and `opt.<name>` of
-//! every simulation ([`SimOptions::run_options`]); the run options of a configuration go over them
-//! ([`SimOptions::overridden_by`]).
-//! The snapshot keys, the budgets, `max-stack-size`, `max-call-depth`, `max-solver-steps`, and the
-//! wave keys have the JSON types of their run options: `timeout` is a number of seconds,
-//! `max-time` a time as a string, `max-deltas`, `max-stack-size`, `max-call-depth`,
-//! `max-solver-steps`, and `wave-depth` integers, and `wave` a format, such as `"vcd"`.
-//! `wave-signals` is a string of comma-separated globs, or a list of globs, which becomes that
-//! string.
-//! `wave-path` is no key: every simulation with `wave` writes `wave.<format>` into its output
-//! directory ([`crate::simulator::wave_file`]).
-//! `relaxed = false`, `unbuffered-reads = false`, and `no-vunits = false` are the same as no key.
-//! `max-nesting-depth`, an integer from 64 to 10000, is the nesting limit of VHDL analysis
-//! ([`Options::max_nesting_depth`]), and no run option.
-//! `ieee-asserts`, `"enable"`, `"warnings-off"`, or `"disable"`, sets which IEEE assertions every
-//! simulation reports ([`SimOptions::ieee_asserts`]), and is no run option either, since every
-//! simulation sets the run option of that name.
+//! [`load`] reads the file.
+//! Problems become diagnostics with ranges in the file.
+//! Only syntax errors and some type errors prevent a [`ProjectSpec`]; otherwise, invalid libraries,
+//! features, and options are left out of it.
+//! In the options tables, unknown keys and wrong types are errors.
+//! Elsewhere, an unknown key is only a warning.
 //!
-//! `include-dirs`, `defines`, `compilation-unit`, `keywords`, `default-timescale`, `encoding`,
-//! `psl-comments`, `vhdl-standard`, and `vhdl-defines` can be set in `[libraries.NAME.options]`
-//! too, where they go over the project's ([`Options::for_library`]):
-//! - `include-dirs` is a list of directories relative to the workspace root;
-//! - `defines` is a table of macros by name, optionally with formal arguments (`"MAX(a,b)"`),
-//!   whose values are their texts, or `true` for an empty one; `false` in a library removes the
-//!   project's macro, and is an error in `[options]`;
-//! - `compilation-unit` is `"file"` or `"library"`, `keywords` one of [`KEYWORD_VERSIONS`], and
-//!   `encoding` `"utf-8"` or `"latin-1"`;
-//! - `default-timescale` is a time unit and precision as `` `timescale `` takes them, such as
-//!   `"1ns/1ps"` ([`TimeScale`]);
-//! - `psl-comments`, `true` or `false`, is `--psl-comments` for the VHDL files: a line comment that
-//!   starts with the word `psl` contributes the rest of its line as source
-//!   ([`Options::psl_comments`]); `false` in a library turns the project's off; verification
-//!   units in such comments don't add their files to the compile set, since
-//!   [`crate::vhdl_parser`] doesn't read comments;
-//! - `vhdl-standard`, `"2008"` or `"2019"`, is the standard of the VHDL files
-//!   ([`ProjectSpec::vhdl_standard`], [`LibrarySpec::Sources`]); any other value is an error;
-//! - `integer-bits`, 32 or 64, is the number of bits of the type `INTEGER` in all libraries
-//!   ([`ProjectSpec::integer_width`]), project level only, by default that of the project's
-//!   `vhdl-standard`;
-//! - `vhdl-defines` is a table of the identifiers that the conditional analysis of the VHDL files
-//!   compares, whose values are strings ([`Options::vhdl_defines`], [`crate::vhdl_conditional`]);
-//!   `false` in a library removes the project's identifier, and is an error in `[options]`; names
-//!   ignore case, and the standard identifiers, such as `TOOL_NAME`, can't be defined.
+//! # Options of the project
 //!
-//! An element of `files` is a glob or a table `{ path = "…", vhdl-standard = "…" }`, whose standard
-//! goes over the library's for the VHDL files that match, also for those that another glob of the
-//! list collects ([`FilePattern::vhdl_standard`]).
+//! `[options]` can also be written inline, as in `options = { relaxed = true }`.
+//! The inline form can be followed by other keys at the top level.
 //!
-//! `sv-libraries`, a list of the project's libraries, is library level only, and the other keys
-//! of `[options]` are project level only.
-//! `sv-libraries` can't name the library itself, and accepts `vunit_lib`, a library of every
-//! project.
-//! Invalid names are errors and left out; a list without any valid name is left out as a whole,
-//! so that the library keeps the libraries derived from its files.
-//! `[libraries.vunit_lib.options]` has no valid keys, since the files of `vunit_lib` take the
-//! options of VUnit's library.
+//! The keys end up in different places:
 //!
-//! Unknown keys and wrong types in the options tables are errors at their spans, also a table
-//! in `[options.opt]`, which names the quoted form.
-//! The former list `options = ["-frelaxed"]` and the former `[run]` table are errors that give
-//! the new spelling, and nothing of them is applied.
-//! Unknown keys elsewhere are warnings.
+//! - `vhdl-standard` is [`ProjectSpec::vhdl_standard`].
+//! - `integer-bits`, 32 or 64, is [`ProjectSpec::integer_width`]. The default depends on the
+//!   project's `vhdl-standard`.
+//! - `ieee-asserts` is [`SimOptions::ieee_asserts`]. It isn't passed on as a run option, because
+//!   every simulation sets the run option of this name itself.
+//! - `max-nesting-depth` and the keys that a library can set too, except `vhdl-standard`, are
+//!   options of the analysis ([`ProjectSpec::options`]).
+//! - All other keys are run options of every simulation, with the same names
+//!   ([`SimOptions::run_options`]). The run options of a configuration override them
+//!   ([`SimOptions::overridden_by`]).
+//! - `relaxed` is both an analysis option and a run option.
 //!
-//! Problems become diagnostics with ranges in the file. Only syntax and type errors prevent a
-//! [`ProjectSpec`]; invalid libraries, features, and options are left out of it, also the run
-//! options that the check of [`load`] rejects.
+//! The values of run options have the same types as in the JSON object for risim-runner.
+//! For example, `timeout` is a number of seconds, and `max-time` is a string.
+//! Some run options are special:
+//!
+//! - `wave-signals` can be a list of globs, which becomes a string of comma-separated globs.
+//! - A key `NAME` of `[options.opt]` becomes the run option `opt.NAME`.
+//! - `sv-evaluation-limits` is a table, which a later layer of run options replaces as a whole.
+//! - `false` is the same as no key for `relaxed`, `unbuffered-reads`, and `no-vunits`.
+//! - `wave-path` is an error, because every simulation with `wave` writes `wave.<format>` into its
+//!   output directory ([`crate::simulator::wave_file`]).
+//!
+//! # Options of a library
+//!
+//! `[libraries.NAME.options]` can set the following keys, which override those of the project
+//! ([`Options::for_library`]):
+//!
+//! - `include-dirs` is a list of directories, which can be relative to the workspace root.
+//! - `defines` is a table of macros. A name can have formal arguments, as in `"MAX(a,b)"`. The
+//!   value is the text of the macro, or `true` for an empty text. In a library, `false` removes a
+//!   macro of the project.
+//! - `compilation-unit` is `"file"` or `"library"`.
+//! - `keywords` is one of [`KEYWORD_VERSIONS`].
+//! - `default-timescale` is a time unit and a precision, as `` `timescale `` takes them, such as
+//!   `"1ns/1ps"` ([`TimeScale`]).
+//! - `encoding` is `"utf-8"` or `"latin-1"`.
+//! - `psl-comments` is `true` if VHDL comments that start with the word `psl` contain PSL source
+//!   ([`Options::psl_comments`]). Verification units in such comments don't add their files to the
+//!   compile set, because [`crate::vhdl_parser`] doesn't read comments.
+//! - `vhdl-standard` is `"2008"` or `"2019"`.
+//! - `vhdl-defines` is a table of the identifiers for the conditional analysis of the VHDL files,
+//!   whose values are strings ([`crate::vhdl_conditional`]). The case of the names doesn't matter,
+//!   and the standard identifiers, such as `TOOL_NAME`, can't be defined. In a library, `false`
+//!   removes an identifier of the project.
+//!
+//! `sv-libraries` is a list of libraries of the project, and can only be set for a library.
+//! It can contain `vunit_lib`, which every project has, but not the library itself.
+//! If it has names, but none of them is valid, the whole list is left out.
+//! The library then searches the libraries that are derived from its files.
+//!
+//! The table of `vunit_lib` has no valid keys, because the files of `vunit_lib` use the options of
+//! VUnit's library.
+//!
+//! # Files of a library
+//!
+//! An element of `files` is a glob, or a table `{ path = "…", vhdl-standard = "…" }`.
+//! The standard in such a table overrides that of the library for all VHDL files that match the
+//! glob, even if another glob of the list matches them too ([`FilePattern::vhdl_standard`]).
+//!
+//! # Former syntax
+//!
+//! A list of options, as in `options = ["-frelaxed"]`, and a table `[run]` are errors that explain
+//! the new syntax.
+//! Their contents aren't applied.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -174,7 +178,8 @@ use crate::vhdl_standard::VhdlStandard;
 /// The result of reading a configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// The project, unless the file has syntax or type errors.
+    /// The project, or `None` if the file isn't valid UTF-8, or has a syntax error or a type error
+    /// that prevents reading it.
     pub spec: Option<ProjectSpec>,
     /// Errors and warnings about the file.
     pub diagnostics: Vec<Diagnostic>,
@@ -193,10 +198,8 @@ pub struct ReadError {
 
 /// Reads and parses the configuration file at `path`.
 ///
-/// `check_run_options` checks the run options of its `[options]` table (`relaxed`,
-/// `opt-level`, `opt`, the snapshot keys, `unbuffered-reads`, `skipped-constructs`,
-/// `program-finish`, `sv-assertions`, `sv-evaluation-limits`, `vunits`, `no-vunits`, the budgets,
-/// and the wave keys), one key at a time; a key that it rejects is an error and isn't applied.
+/// `check_run_options` checks the run options in `[options]`, one key at a time.
+/// A key that it rejects is an error and isn't applied.
 ///
 /// # Errors
 ///
@@ -242,8 +245,11 @@ pub fn parse(path: &Utf8Path, content: &str, check_run_options: Option<CheckRunO
     }
 }
 
-/// The keys of `[options]` that are project level only: the run options, `max-nesting-depth`,
-/// and `integer-bits`, which only analysis takes, and `ieee-asserts`, which every simulation sets.
+/// The keys of `[options]` that a library can't set.
+///
+/// Most of them are run options.
+/// The exceptions are `max-nesting-depth` and `integer-bits`, which only the analysis uses, and
+/// `ieee-asserts`, which has a field of its own ([`SimOptions::ieee_asserts`]).
 const PROJECT_KEYS: [&str; 26] = [
     "relaxed",
     MAX_NESTING_DEPTH,
@@ -273,48 +279,57 @@ const PROJECT_KEYS: [&str; 26] = [
     IEEE_ASSERTS,
 ];
 
-/// The simulation option of the IEEE assertions that a simulation reports
-/// ([`SimOptions::ieee_asserts`]): `"enable"`, `"warnings-off"`, or `"disable"`.
+/// The key for the IEEE assertions that a simulation reports ([`SimOptions::ieee_asserts`]).
+///
+/// Its values are `"enable"`, `"warnings-off"`, and `"disable"`.
 const IEEE_ASSERTS: &str = "ieee-asserts";
 
-/// The analysis option of the deepest nesting of VHDL constructs, an integer from 64 to 10000.
+/// The analysis option for the maximum nesting depth of VHDL constructs.
+///
+/// It is an integer from 64 to 10000.
 const MAX_NESTING_DEPTH: &str = "max-nesting-depth";
 
-/// The analysis option of the number of bits of the type `INTEGER`, 32 or 64.
+/// The analysis option for the number of bits of the type `INTEGER`, 32 or 64.
 const INTEGER_BITS: &str = "integer-bits";
 
-/// The lowest value of [`MAX_NESTING_DEPTH`], that of hydrolyze's `AnalysisOptions`.
+/// The lowest value of [`MAX_NESTING_DEPTH`], the same as in hydrolyze's `AnalysisOptions`.
 const LOWEST_MAX_NESTING_DEPTH: i64 = 64;
 
-/// The highest value of [`MAX_NESTING_DEPTH`], that of hydrolyze's `AnalysisOptions`.
+/// The highest value of [`MAX_NESTING_DEPTH`], the same as in hydrolyze's `AnalysisOptions`.
 const HIGHEST_MAX_NESTING_DEPTH: i64 = 10_000;
 
-/// The run option of the globs of the signals in the wave file, a string of comma-separated
-/// globs.
+/// The run option for the signals in the wave file, a string of comma-separated globs.
 const WAVE_SIGNALS: &str = "wave-signals";
 
-/// The run option of the wave file's path, which every simulation sets itself.
+/// The run option for the path of the wave file, which every simulation sets itself.
 const WAVE_PATH: &str = "wave-path";
 
-/// The run option of what riSim does with the SystemVerilog verification constructs that it
-/// skips, `"warn"`, `"error"`, or `"strict"`, which also rejects specify blocks,
-/// `$sdf_annotate`, and dump tasks.
+/// The run option that says what riSim does with the SystemVerilog verification constructs that it
+/// skips.
+///
+/// Its values are `"warn"`, `"error"`, and `"strict"`.
+/// `"strict"` also rejects specify blocks, `$sdf_annotate`, and dump tasks.
 const SKIPPED_CONSTRUCTS: &str = "skipped-constructs";
 
-/// The run option of whether the end of all SystemVerilog programs ends a simulation, `"always"`
-/// or `"sv-tops"`, only one whose tops are all SystemVerilog.
+/// The run option that says whether a simulation ends when all SystemVerilog programs have ended.
+///
+/// Its values are `"always"` and `"sv-tops"`.
+/// With `"sv-tops"`, the simulation ends only if all of its tops are SystemVerilog.
 const PROGRAM_FINISH: &str = "program-finish";
 
-/// The run option of whether every simulation checks concurrent SystemVerilog assertions, `"on"` or
-/// `"off"`.
+/// The run option that says whether simulations check concurrent SystemVerilog assertions, `"on"`
+/// or `"off"`.
 const SV_ASSERTIONS: &str = "sv-assertions";
 
-/// The run option of the limits of riSim's constant evaluation of SystemVerilog elaboration, a
-/// table of [`SV_EVALUATION_LIMIT_NAMES`].
+/// The run option for the limits of constant evaluation during the elaboration of SystemVerilog.
+///
+/// It is a table with the keys [`SV_EVALUATION_LIMIT_NAMES`].
 const SV_EVALUATION_LIMITS: &str = "sv-evaluation-limits";
 
-/// The run option of the PSL verification units that every simulation binds besides the bound
-/// ones, a list of names `[LIBRARY.]NAME`.
+/// The run option for the PSL verification units that every simulation binds in addition to those
+/// that are bound anyway.
+///
+/// It is a list of names of the form `[LIBRARY.]NAME`.
 const VUNITS: &str = "vunits";
 
 /// The limits of [`SV_EVALUATION_LIMITS`].
@@ -333,20 +348,25 @@ const SHARED_KEYS: [&str; 9] = [
     VHDL_DEFINES,
 ];
 
-/// The standard of the VHDL files, `"2008"` or `"2019"`, also a key of the tables in `files`.
+/// The key for the standard of the VHDL files, `"2008"` or `"2019"`.
+///
+/// It is also a key of the tables in `files`.
 const VHDL_STANDARD: &str = "vhdl-standard";
 
-/// The identifiers of the conditional analysis of the VHDL files, a table of strings.
+/// The key for the identifiers of the conditional analysis of the VHDL files, a table of strings.
 const VHDL_DEFINES: &str = "vhdl-defines";
 
-/// The key of `[libraries.NAME.options]` that is library level only.
+/// The key of `[libraries.NAME.options]` that `[options]` can't have.
 const SV_LIBRARIES: &str = "sv-libraries";
 
-/// The elements of the former list `options` that make the project relaxed.
+/// The elements of the former list `options` that made the project relaxed.
 const LEGACY_RELAXED: [&str; 3] = ["--relaxed", "-frelaxed", "-frelaxed-rules"];
 
-/// The fields of the options tables and of the former `[run]` take any value, so that a wrong
-/// type is a diagnostic of ours and not a serde error that drops the spec.
+/// The configuration file as serde reads it.
+///
+/// The options tables and the former `[run]` accept any value.
+/// A wrong type in them is then a diagnostic of this module, and not an error of serde, which would
+/// leave no [`ProjectSpec`] at all.
 #[derive(Deserialize)]
 struct RawConfig {
     /// `[options]`.
@@ -357,8 +377,9 @@ struct RawConfig {
     libraries: BTreeMap<String, RawLibrary>,
     /// The former `[run]` table, which is an error.
     run: Option<Spanned<toml::Value>>,
-    /// Read by the riSim launcher, which selects the toolchain by it; accepted here so that it
-    /// isn't an unknown key.
+    /// The table for the riSim launcher, which selects the toolchain.
+    ///
+    /// This module doesn't use it, but it must not count as an unknown key.
     #[serde(default)]
     #[expect(dead_code, reason = "only the launcher uses the toolchain version")]
     toolchain: Option<RawToolchain>,
@@ -367,7 +388,7 @@ struct RawConfig {
 /// The `[toolchain]` table.
 #[derive(Deserialize)]
 struct RawToolchain {
-    /// The toolchain's version, version prefix or `latest`.
+    /// The version of the toolchain, the beginning of a version, or `latest`.
     #[expect(dead_code, reason = "only the launcher uses the toolchain version")]
     version: Option<String>,
 }
@@ -378,8 +399,8 @@ struct RawVunit {
     features: Vec<Spanned<String>>,
 }
 
-/// The type of the value of a typed run option key of `[options]`: a snapshot key, a budget, or
-/// a wave key.
+/// The type of a run option that [`Parser::typed_option`] reads: a snapshot key, a limit such as
+/// `timeout`, or a wave key.
 #[derive(Clone, Copy)]
 enum RunValue {
     /// A string, such as `"on"`.
@@ -388,16 +409,15 @@ enum RunValue {
     Format,
     /// A time as a string, such as `"1 ms"`.
     Time,
-    /// A number of seconds, integer or not, such as `10` or `0.5`.
+    /// A number of seconds, which needn't be an integer, such as `10` or `0.5`.
     Seconds,
     /// An integer.
     Integer,
 }
 
 impl RunValue {
-    /// The type of the key `key`, one of `snapshots`, `snapshot-interval`, `snapshot-keep`,
-    /// `snapshot-memory`, `timeout`, `max-time`, `max-deltas`, `max-stack-size`,
-    /// `max-call-depth`, `max-solver-steps`, `wave`, and `wave-depth`.
+    /// Returns the type of `key`, which must be one of the keys that [`Parser::options`] passes to
+    /// [`Parser::typed_option`].
     fn of(key: &str) -> Self {
         match key {
             "snapshots" => Self::Text,
@@ -424,7 +444,7 @@ impl RunValue {
         }
     }
 
-    /// Describes the type, for the error of a value of another one.
+    /// Describes the type, for the error about a value of another type.
     const fn description(self) -> &'static str {
         match self {
             Self::Text => "a string, such as \"on\"",
@@ -444,21 +464,21 @@ struct RawLibrary {
     options: Option<Spanned<toml::Value>>,
 }
 
-/// A library of `sv-libraries`, with the span of its name.
+/// A library in the list `sv-libraries`, with the span of its name.
 type ListedLibrary = (String, Option<ops::Range<usize>>);
 
 /// What the options table of a library sets.
 #[derive(Default)]
 struct LibraryOptions {
-    /// The options of analysis, without `sv-libraries`.
+    /// The analysis options, without `sv-libraries`.
     options: Options,
     /// `vhdl-standard`.
     vhdl_standard: Option<VhdlStandard>,
-    /// `sv-libraries`, unchecked.
+    /// `sv-libraries`, whose names haven't been checked yet.
     sv_libraries: Option<Vec<ListedLibrary>>,
 }
 
-/// A step in the path of an ignored key.
+/// A step in the path of a key or an array element in the configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PathSegment {
     Key(String),
@@ -501,7 +521,7 @@ impl Parser<'_> {
                     return None;
                 },
             };
-        // The table iterates keys by name; report them in file order.
+        // The table iterates over its keys by name, but the warnings should be in file order.
         let mut ignored: Vec<_> = ignored
             .into_iter()
             .map(|path| (key_span(table.get_ref(), &path), path))
@@ -561,8 +581,8 @@ impl Parser<'_> {
             .collect();
         libraries.sort_by_key(|(span, _, _)| span.as_ref().map(|span| span.start));
         let mut names = LibraryNames::new();
-        // The libraries of `sv-libraries`, checked once every name is known: the index of the
-        // library in the spec, and each name with its span.
+        // Each list `sv-libraries`, with the index of its library in the spec.
+        // The lists are checked below, once the names of all libraries are known.
         let mut sv_libraries = Vec::new();
         for (span, name, library) in libraries {
             if let Err(error) = names.insert(&name) {
@@ -632,10 +652,11 @@ impl Parser<'_> {
         spec
     }
 
-    /// Reads the element `index` of `files` of the library `library`, a glob, or a table with a
-    /// glob and the standard of its files; reports an invalid one and returns `None`.
+    /// Reads the element `index` of the list `files` of `library`.
     ///
-    /// An invalid standard is an error too, but the glob still counts.
+    /// The element is a glob, or a table with a glob and the standard of its files.
+    /// If it has no valid glob, this is reported, and the result is `None`.
+    /// An invalid standard is reported too, but the glob still counts.
     fn file_pattern(
         &mut self,
         library: &str,
@@ -709,9 +730,10 @@ impl Parser<'_> {
         })
     }
 
-    /// Reads `[options]` from `value`: its analysis options, its run options into `run_options`,
-    /// those that the check accepts, `ieee-asserts` into `ieee_asserts`, `vhdl-standard` into
-    /// `vhdl_standard`, and `integer-bits` into `integer_width`.
+    /// Reads `[options]` from `value`, and returns the analysis options.
+    ///
+    /// The other options are written to the parameters.
+    /// `run_options` only receives the run options that the check accepts.
     fn options(
         &mut self,
         value: Spanned<toml::Value>,
@@ -762,7 +784,7 @@ impl Parser<'_> {
                 "opt-level" => {
                     let level = match entry {
                         toml::Value::String(level) => Some(level),
-                        // `-O 2` is a preset too.
+                        // A number is a preset too, as in `-O 2`.
                         toml::Value::Integer(level) => Some(level.to_string()),
                         other => {
                             let message = format!(
@@ -845,11 +867,11 @@ impl Parser<'_> {
         options
     }
 
-    /// Adds the boolean key `key` of `[options]` with the value `entry` at `span` to
-    /// `run_options` as the run option of the same name if it is `true` and the check accepts it,
-    /// and returns whether it did.
+    /// Reads the boolean run option `key` of `[options]`, and returns whether it was added to
+    /// `run_options`.
     ///
-    /// `false` is the same as no key, so that it can't mask the key of a configuration.
+    /// `false` is the same as no key.
+    /// It therefore doesn't override a `true` in the default run options of the runtime.
     fn flag_option(
         &mut self,
         key: String,
@@ -871,8 +893,7 @@ impl Parser<'_> {
         }
     }
 
-    /// Returns the value `entry` of `ieee-asserts` in `[options]` at `span` if it is one of its
-    /// modes, or reports it.
+    /// Returns the mode that `entry`, the value of `ieee-asserts`, names, or reports an error.
     fn ieee_asserts_option(
         &mut self,
         entry: &toml::Value,
@@ -897,8 +918,10 @@ impl Parser<'_> {
         mode
     }
 
-    /// Returns the standard that `entry`, the value of `what`, a key `vhdl-standard`, at `span`
-    /// names, or reports it if it is none that riSim supports.
+    /// Returns the standard that `entry`, the value of a key `vhdl-standard`, names, or reports an
+    /// error if riSim doesn't support it.
+    ///
+    /// `what` describes the key in the error message.
     fn vhdl_standard_option(
         &mut self,
         entry: &toml::Value,
@@ -916,8 +939,8 @@ impl Parser<'_> {
         }
     }
 
-    /// Returns the width that the value `entry` of `integer-bits` in `[options]` at `span` gives,
-    /// or reports it if it is none that riSim supports.
+    /// Returns the width that `entry`, the value of `integer-bits`, specifies, or reports an error
+    /// if riSim doesn't support it.
     fn integer_bits_option(
         &mut self,
         entry: &toml::Value,
@@ -933,8 +956,8 @@ impl Parser<'_> {
         width
     }
 
-    /// Returns the value `entry` of `max-nesting-depth` in `[options]` at `span` if it is an
-    /// integer in its range, or reports it.
+    /// Returns `entry`, the value of `max-nesting-depth`, or reports an error if it isn't an
+    /// integer in the valid range.
     fn nesting_depth_option(
         &mut self,
         entry: &toml::Value,
@@ -958,9 +981,10 @@ impl Parser<'_> {
         depth
     }
 
-    /// Adds the snapshot, budget, `max-stack-size`, `max-call-depth`, `max-solver-steps`, or wave
-    /// key `key` of `[options]` with the value `entry` at `span` to `run_options` as the run
-    /// option of the same name, if it has the key's type ([`RunValue`]) and the check accepts it.
+    /// Adds the run option `key` to `run_options` if `entry` has the right type and the check
+    /// accepts it.
+    ///
+    /// [`RunValue::of`] returns the type for the key.
     fn typed_option(
         &mut self,
         key: String,
@@ -978,9 +1002,11 @@ impl Parser<'_> {
         }
     }
 
-    /// Adds the key `key`, `wave-signals`, of `[options]` with the value `entry` at `span` to
-    /// `run_options` as the run option of the same name, if it is a string or a list of strings,
-    /// which become one string of comma-separated globs, and the check accepts it.
+    /// Adds the run option `wave-signals` to `run_options` if `entry` is valid and the check
+    /// accepts it.
+    ///
+    /// `entry` is a string of comma-separated globs, or a list of globs, which is joined to such a
+    /// string.
     fn wave_signals_option(
         &mut self,
         key: String,
@@ -1009,8 +1035,7 @@ impl Parser<'_> {
         self.run_option(key, globs.into(), &what, span, run_options);
     }
 
-    /// Adds the key `key`, `vunits`, of `[options]` with the value `entry` at `span` to
-    /// `run_options` as the run option of the same name, if it is a list of strings and the check
+    /// Adds the run option `vunits` to `run_options` if `entry` is a list of strings and the check
     /// accepts it.
     fn vunits_option(
         &mut self,
@@ -1035,9 +1060,11 @@ impl Parser<'_> {
         self.run_option(key, names.into(), &what, span, run_options);
     }
 
-    /// Adds the key `key` of `[options]` with the value `entry` at `span` to `run_options` as the
-    /// run option of the same name, if it is one of `modes`, two or more, and the check accepts
-    /// it.
+    /// Adds the run option `key` to `run_options` if `entry` is one of `modes` and the check
+    /// accepts it.
+    ///
+    /// `modes` should have at least two elements, because the error message lists them as
+    /// alternatives.
     fn mode_option(
         &mut self,
         key: String,
@@ -1064,12 +1091,13 @@ impl Parser<'_> {
         }
     }
 
-    /// Adds the key `key`, `sv-evaluation-limits`, of `[options]` with the value `entry` at
-    /// `span` to `run_options` as the run option of the same name, a table of the limits of
-    /// [`SV_EVALUATION_LIMIT_NAMES`] whose values are integers from 1 to `u32::MAX`, if the check
-    /// accepts it.
+    /// Adds the run option `sv-evaluation-limits` to `run_options` if `entry` is a table and the
+    /// check accepts it.
     ///
-    /// An unknown limit or a value out of range is an error, and is left out of the table.
+    /// The keys of the table are [`SV_EVALUATION_LIMIT_NAMES`], and the values are integers from 1
+    /// to `u32::MAX`.
+    /// An unknown limit or an invalid value is reported and left out, but the other limits still
+    /// apply.
     fn sv_evaluation_limits_option(
         &mut self,
         key: String,
@@ -1129,8 +1157,11 @@ impl Parser<'_> {
         );
     }
 
-    /// Adds the run options `opt.<name>` of the modes `modes` of `[options.opt]` to
-    /// `run_options`, those that the check accepts.
+    /// Adds the run options `opt.<name>` for the entries `modes` of `[options.opt]` that the check
+    /// accepts.
+    ///
+    /// A dotted name that isn't quoted creates a nested table.
+    /// This is an error, whose message shows the quoted form.
     fn opt_modes(&mut self, modes: toml::Table, table: &DeTable<'_>, run_options: &mut RunOptions) {
         let path = |keys: &[&str]| -> Vec<PathSegment> {
             ["options", "opt"]
@@ -1153,7 +1184,7 @@ impl Parser<'_> {
                         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
                         let leaf_span = key_span(table, &path(&keys));
                         let dotted = keys.join(".");
-                        // An empty table has no leaf to quote.
+                        // An empty table has no value that the message could show.
                         let message = match leaf {
                             toml::Value::Table(_) => format!(
                                 "a dotted name in [options.opt] is quoted, such as \
@@ -1177,12 +1208,12 @@ impl Parser<'_> {
         }
     }
 
-    /// Reads `[libraries.NAME.options]` of the library `library` from `value`.
+    /// Reads `[libraries.NAME.options]` of `library` from `value`.
     ///
-    /// Returns the options without `sv_libraries`, and the names of `sv-libraries` with their
-    /// spans, if the table has that key, for [`Parser::sv_libraries`].
-    /// The files of `vunit_lib` take the options of VUnit's library, so its table has no valid
-    /// keys.
+    /// The names in `sv-libraries` aren't checked yet, because this requires the names of all
+    /// libraries; [`Parser::sv_libraries`] checks them later.
+    /// The table of `vunit_lib` has no valid keys, because its files use the options of VUnit's
+    /// library.
     fn library_options(
         &mut self,
         library: &str,
@@ -1242,9 +1273,11 @@ impl Parser<'_> {
         result
     }
 
-    /// Reads the key `key` of [`SHARED_KEYS`], except `vhdl-standard`, which is no field of
-    /// [`Options`], with the value `entry` of the options table at
-    /// the key path `base` into `options`; an invalid value is an error and isn't applied.
+    /// Reads the key `key`, one of [`SHARED_KEYS`], into `options`.
+    ///
+    /// `base` is the key path of the options table.
+    /// Invalid values are reported and not applied.
+    /// The caller must handle `vhdl-standard` itself, because it isn't a field of [`Options`].
     fn shared_option(
         &mut self,
         key: &str,
@@ -1361,10 +1394,11 @@ impl Parser<'_> {
         }
     }
 
-    /// Reads the macros `defines` of the options table at the key path `base` into `options`.
+    /// Reads the table `defines` of macros into `options`.
     ///
-    /// `false` removes the project's macro of the name from a library, and is an error in
-    /// `[options]`; an integer is an error that names the string form.
+    /// `base` is the key path of the options table.
+    /// `false` removes a macro of the project from a library, so it is an error in `[options]`.
+    /// An integer is an error too, and the message shows the string to write instead.
     fn defines(
         &mut self,
         defines: toml::Table,
@@ -1426,10 +1460,10 @@ impl Parser<'_> {
         }
     }
 
-    /// Reads the conditional analysis identifiers `vhdl-defines` of the options table at the key
-    /// path `base` into `options`.
+    /// Reads the table `vhdl-defines` of identifiers for the conditional analysis into `options`.
     ///
-    /// `false` removes the project's identifier of the name from a library, and is an error in
+    /// `base` is the key path of the options table.
+    /// `false` removes an identifier of the project from a library, so it is an error in
     /// `[options]`.
     fn vhdl_defines(
         &mut self,
@@ -1493,8 +1527,10 @@ impl Parser<'_> {
         }
     }
 
-    /// Reads the list `sv-libraries` of the library `library` from `entry`: the names with their
-    /// spans, or `None` if it isn't a list, or if none of its elements is a string.
+    /// Reads the list `sv-libraries` of `library`, without checking whether the libraries exist.
+    ///
+    /// The result is `None` if `entry` isn't a list, or if it has elements but none of them is a
+    /// string.
     fn library_list(
         &mut self,
         library: &str,
@@ -1528,12 +1564,15 @@ impl Parser<'_> {
         Some(listed)
     }
 
-    /// Checks the names of `sv-libraries` of the library `library` against the libraries of the
-    /// project, `names`, and returns the valid ones.
+    /// Returns the valid names of the list `sv-libraries` of `library`, and reports the others.
     ///
-    /// `vunit_lib` is a library of every project, also when the configuration doesn't name it.
-    /// A list whose names are all invalid gives `None`, so that the library keeps the libraries
-    /// derived from its files rather than searching none.
+    /// `names` has the libraries that the configuration defines.
+    /// `vunit_lib` is valid even if the configuration doesn't define it, because every project has
+    /// it.
+    ///
+    /// If the list has names, but none of them is valid, the result is `None`.
+    /// The library then searches the libraries that are derived from its files, and not just
+    /// itself.
     fn sv_libraries(
         &mut self,
         library: &str,
@@ -1543,7 +1582,7 @@ impl Parser<'_> {
         let had_names = !listed.is_empty();
         let what = format!("'{SV_LIBRARIES}' in [libraries.{library}.options]");
         let mut valid: Vec<String> = Vec::new();
-        // library names compare by their keys
+        // Two names mean the same library if their keys are equal.
         let key = |name: &str| {
             library_name::parse(name)
                 .ok()
@@ -1569,8 +1608,10 @@ impl Parser<'_> {
         }
     }
 
-    /// Reports the former list `options`, with the table that replaces it; nothing of it is
-    /// applied.
+    /// Reports an error for a list `options`, the former syntax, and shows the table that replaces
+    /// it.
+    ///
+    /// Nothing in the list is applied.
     fn legacy_options(&mut self, list: &[toml::Value], table: &DeTable<'_>) {
         let text = |element: &toml::Value| match element {
             toml::Value::String(text) => text.clone(),
@@ -1606,8 +1647,11 @@ impl Parser<'_> {
         );
     }
 
-    /// Adds the run option `key` with `value` to `run_options` if the check accepts it, and
-    /// reports it as `what` at `span` otherwise; returns whether it was added.
+    /// Adds the run option `key` to `run_options` if the check accepts it, and returns whether it
+    /// did.
+    ///
+    /// If the check rejects the option, this is reported, and `what` describes the option in the
+    /// error message.
     fn run_option(
         &mut self,
         key: String,
@@ -1628,8 +1672,10 @@ impl Parser<'_> {
     }
 }
 
-/// Collects the values in `value` at the key path `keys`, with their key paths, by name: the
-/// values in its tables, nested or not, where an empty table counts as a value.
+/// Adds the values in `value` to `leaves`, each with its key path.
+///
+/// Tables are searched recursively, but an empty table counts as a value.
+/// `keys` is the key path of `value` itself.
 fn nested_leaves<'value>(
     keys: Vec<String>,
     value: &'value toml::Value,
@@ -1680,13 +1726,16 @@ fn table_name(base: &[&str]) -> String {
     format!("[{}]", base.join("."))
 }
 
-/// Splits the key `written` of `defines` into the macro name and its formal arguments in their
-/// parentheses, if it has them, such as `MAX` and `(a,b)` for `MAX(a,b)`.
+/// Splits a key of `defines` into the macro name and the formal arguments, if there are any.
+///
+/// For example, `MAX(a,b)` consists of the name `MAX` and the formal arguments `(a,b)`.
 ///
 /// # Errors
 ///
-/// Fails with a message if the name isn't a simple identifier of IEEE 1800 5.6, names a
-/// directive, or anything but formal arguments in balanced parentheses follows it.
+/// Fails with a message if the name isn't a simple identifier (IEEE 1800 5.6) or is the name of a
+/// directive.
+/// It also fails if the name is followed by anything other than formal arguments in balanced
+/// parentheses.
 fn split_define(written: &str) -> Result<(String, Option<String>), String> {
     let name_end = written
         .char_indices()
@@ -1754,9 +1803,10 @@ fn path_segments(path: &serde_ignored::Path<'_>) -> Vec<PathSegment> {
     segments
 }
 
-/// Returns the entries of `keys`, a table at the key paths `path(key)` of `table`, in file order.
+/// Returns the entries of `keys` in the order in which they are written in the file.
 ///
-/// A table iterates its entries by name.
+/// `keys` is a table within `table`, and `path` returns the key path of an entry.
+/// The function is needed because `keys` iterates over its entries by name.
 fn in_file_order(
     table: &DeTable<'_>,
     keys: toml::Table,
@@ -1773,7 +1823,7 @@ fn in_file_order(
         .collect()
 }
 
-/// Finds the span of the last key in `path`, or of the array element if it ends with an index.
+/// Finds the span of the last key in `path`, or of the array element if `path` ends with an index.
 fn key_span(table: &DeTable<'_>, path: &[PathSegment]) -> Option<ops::Range<usize>> {
     spans(table, path).map(|(key, _)| key)
 }
@@ -1783,8 +1833,9 @@ fn value_span(table: &DeTable<'_>, path: &[PathSegment]) -> Option<ops::Range<us
     spans(table, path).map(|(_, value)| value)
 }
 
-/// Finds the spans of the last key in `path` and of its value, or of the array element twice if
-/// it ends with an index.
+/// Finds the spans of the last key in `path` and of its value.
+///
+/// If `path` ends with an index, both spans are that of the array element.
 fn spans(
     table: &DeTable<'_>,
     path: &[PathSegment],
@@ -1869,7 +1920,7 @@ files = ["sim/model/*.vhd", "tb/*.vhd"]
         );
     }
 
-    /// The former list `options` is one error that gives the table, and nothing of it is
+    /// The error for the former list `options` shows the new table, and nothing in the list is
     /// applied.
     #[test]
     fn list_options_name_the_table() {
@@ -1937,7 +1988,7 @@ wake-guards = "off"
         assert!(spec.options.relaxed);
         assert_eq!(spec.sim_options.run_options, Some(expected));
 
-        // The inline form stays correct before dotted top-level keys.
+        // The inline form can be followed by dotted keys at the top level.
         let inline = parse_str(
             r#"
 options = { relaxed = true, opt = { wake-guards = "off" } }
@@ -1964,8 +2015,8 @@ libraries.lib.files = ["*.vhd"]
         assert_eq!(config.spec, parse_str("").spec);
     }
 
-    /// Each wrong key or value of `[options]` is an error at the key or value; the valid keys and
-    /// the libraries still load.
+    /// Errors in `[options]` are located at the key or the value, and don't affect the valid keys
+    /// and the libraries.
     #[test]
     fn options_errors_have_ranges() {
         let config = parse_str(
@@ -2047,8 +2098,8 @@ files = []
         );
     }
 
-    /// The errors of `[options]` in the inline and dotted forms, and of a scalar `options`, are at
-    /// their keys or values, and a key after the `[options]` header names the pitfall.
+    /// Errors also have the right location if the options are inline, dotted, or not a table at
+    /// all.
     #[test]
     fn options_errors_in_other_forms() {
         let inline = parse_str("options = { relaxed = true, opt = \"off\" }\noptions2 = 1\n");
@@ -2098,7 +2149,7 @@ files = []
         );
         assert_eq!(library_names(&scalar.spec.unwrap()), ["lib"]);
 
-        // Keys after the header belong to the table.
+        // A key after the header belongs to the table, and the error explains this.
         let after_header = parse_str("[options]\nrelaxed = true\nlibraries.lib.files = []\n");
         assert_eq!(
             messages(&after_header),
@@ -2145,8 +2196,9 @@ files = []
         );
     }
 
-    /// The project options are errors in `[libraries.NAME.options]`, and so are unknown keys and an
-    /// `options` that isn't a table; the library loads with the default options.
+    /// In a library, project options, unknown keys, and an `options` that isn't a table are errors.
+    ///
+    /// The library is loaded with the default options.
     #[test]
     fn library_options() {
         let config = parse_str(
@@ -2208,7 +2260,7 @@ options = 1
         assert_eq!(spec.sim_options.run_options, Some(RunOptions::new()));
     }
 
-    /// The own options of the library `name` of `spec`.
+    /// Returns the library's own options, without those of the project.
     fn own_options<'spec>(spec: &'spec ProjectSpec, name: &str) -> &'spec Options {
         let Some(LibrarySpec::Sources { options, .. }) =
             spec.libraries.iter().find(|library| library.name() == name)
@@ -2319,12 +2371,12 @@ sv-libraries = ["A", "vunit_lib"]
                 sv_libraries: Some(vec!["A".to_owned(), "vunit_lib".to_owned()]),
             }
         );
-        // `vunit_lib` is known, also when the configuration doesn't name it.
+        // `sv-libraries` accepts `vunit_lib`, although the configuration doesn't define it.
         assert!(!library_names(&spec).contains(&"vunit_lib"));
     }
 
-    /// `vhdl-defines` is valid in both tables, ignores the case of names, and `false` removes a
-    /// name from a library.
+    /// Both tables accept `vhdl-defines`, the case of names doesn't matter, and `false` removes an
+    /// identifier of the project from a library.
     #[test]
     fn vhdl_defines_are_valid_in_both_tables() {
         let config = parse_str(
@@ -2444,7 +2496,8 @@ options = { vhdl-defines = "A=1" }
         );
     }
 
-    /// The standard at each level: the project, a library, and a pattern in both table forms.
+    /// The project, a library, and a glob can set the standard; the last is tested in both table
+    /// forms.
     #[test]
     fn vhdl_standard_at_each_level() {
         let content = r#"
@@ -2500,7 +2553,7 @@ vhdl-standard = "2019"
         );
     }
 
-    /// `integer-bits` takes 32 and 64, and is a project option.
+    /// Only 32 and 64 are valid for `integer-bits`, and only the project can set it.
     #[test]
     fn integer_bits() {
         let width = |options: &str| {
@@ -2613,7 +2666,7 @@ options = { vhdl-standard = "2008a" }
                 ),
             ]
         );
-        // the valid patterns stay
+        // The valid globs are kept, even if their standard is invalid.
         let spec = config.spec.unwrap();
         let LibrarySpec::Sources { files, .. } = &spec.libraries[0] else {
             unreachable!();
@@ -2781,7 +2834,7 @@ sv-libraries = "other"
                 ),
             ]
         );
-        // Nothing invalid is applied; the valid directory is.
+        // Only the valid directory is applied.
         let mut options = own_options(&config.spec.unwrap(), "lib").clone();
         let directories = options.include_dirs.take().unwrap();
         assert_eq!(directories.len(), 1);
@@ -2878,7 +2931,7 @@ defines = { "MAX(a,b)" = "a", MAX = "b", DEBUG = false, DEPTH = 4 }
         );
     }
 
-    /// `defines` as header tables, whose keys and values have their spans too.
+    /// The spans are also correct if `defines` is written as a table with a header.
     #[test]
     fn defines_in_header_tables() {
         let config = parse_str(
@@ -2989,7 +3042,8 @@ files = []
                 "later".to_owned()
             ])
         );
-        // A list without a valid name keeps the derived libraries; an empty one searches none.
+        // Without a valid name, the library searches the derived libraries, but an empty list is
+        // kept.
         let fallback = parse_str(
             r#"
 [libraries.a]
@@ -3246,7 +3300,7 @@ files = []
         );
     }
 
-    /// The diagnostics of `config` as severity, message and start position.
+    /// Returns the severity, the message, and the start position of each diagnostic.
     fn messages(config: &Config) -> Vec<(Severity, &str, Option<Position>)> {
         config
             .diagnostics
@@ -3285,8 +3339,9 @@ wake-guards = "off"
         );
     }
 
-    /// An integer `opt-level` is the preset of that number, as with `-O 2`; another type is an
-    /// error at the value, and the other keys still count.
+    /// An integer `opt-level` is the preset with this number, as in `-O 2`.
+    ///
+    /// A value of another type is an error, but the other keys still apply.
     #[test]
     fn options_table_takes_an_integer_level() {
         let integer = parse_str("[options]\nopt-level = 2\n");
@@ -3317,8 +3372,9 @@ wake-guards = "off"
         );
     }
 
-    /// The snapshot keys of `[options]` become the run options of the same name, with their
-    /// JSON types: a string, a number of seconds, also an integer one, and integers.
+    /// The snapshot keys become run options of the same names and types.
+    ///
+    /// A number of seconds can also be an integer.
     #[test]
     fn options_table_takes_the_snapshot_keys() {
         let config = parse_str(
@@ -3345,7 +3401,7 @@ wake-guards = "off"
         );
     }
 
-    /// A snapshot key of another type is an error at the value, in file order, and is left out.
+    /// A snapshot key with a value of the wrong type is an error and isn't applied.
     #[test]
     fn options_table_snapshot_errors() {
         let config = parse_str(
@@ -3384,8 +3440,9 @@ wake-guards = "off"
         );
     }
 
-    /// The budget keys of `[options]` become the run options of the same name, with their JSON
-    /// types: a number of seconds, also an integer one, a time as a string, and an integer.
+    /// The keys for time and delta limits become run options of the same names and types.
+    ///
+    /// A number of seconds can also be an integer.
     #[test]
     fn options_table_takes_the_budget_keys() {
         let config =
@@ -3406,8 +3463,9 @@ wake-guards = "off"
         );
     }
 
-    /// A budget key of another type is an error at the value, in file order, and is left out;
-    /// in a library's options, it is a project option.
+    /// A limit with a value of the wrong type is an error and isn't applied.
+    ///
+    /// A library can't set these keys.
     #[test]
     fn options_table_budget_errors() {
         let config =
@@ -3464,9 +3522,7 @@ wake-guards = "off"
         );
     }
 
-    /// `max-stack-size` of `[options]` becomes the run option of the same name, an integer; a
-    /// value of another type is an error at the value, and in a library's options, the key is a
-    /// project option.
+    /// `max-stack-size` becomes a run option if it is an integer, and a library can't set it.
     #[test]
     fn options_table_takes_the_stack_size() {
         let config = parse_str("[options]\nmax-stack-size = 64\n");
@@ -3498,9 +3554,7 @@ wake-guards = "off"
         );
     }
 
-    /// `max-call-depth` of `[options]` becomes the run option of the same name, an integer; a
-    /// value of another type is an error at the value, and in a library's options, the key is a
-    /// project option.
+    /// `max-call-depth` becomes a run option if it is an integer, and a library can't set it.
     #[test]
     fn options_table_takes_the_call_depth() {
         let config = parse_str("[options]\nmax-call-depth = 1000000\n");
@@ -3532,8 +3586,7 @@ wake-guards = "off"
         );
     }
 
-    /// `max-solver-steps` of `[options]` becomes the run option of the same name, an integer, as
-    /// `max-call-depth` does.
+    /// `max-solver-steps` becomes a run option if it is an integer.
     #[test]
     fn options_table_takes_the_solver_steps() {
         let config = parse_str("[options]\nmax-solver-steps = 50000000\n");
@@ -3556,8 +3609,7 @@ wake-guards = "off"
         );
     }
 
-    /// `psl-comments` is a boolean of `[options]` and of a library's options, where it goes over
-    /// the project's, and becomes `--psl-comments`; another value is an error at the value.
+    /// The value of `psl-comments` in a library overrides that of the project.
     #[test]
     fn psl_comments_are_valid_in_both_tables() {
         let config = parse_str(
@@ -3587,7 +3639,7 @@ options = { psl-comments = true }
         assert_eq!(merged("b").psl_comments, Some(false));
         assert_eq!(merged("b").analyze_args(), Vec::<String>::new());
         assert_eq!(merged("c").analyze_args(), ["--psl-comments"]);
-        // The builtin libraries don't take it.
+        // The built-in libraries don't take this option.
         assert_eq!(spec.options.for_builtins().psl_comments, None);
 
         let library = parse_str("[libraries.lib]\nfiles = []\noptions = { psl-comments = true }\n");
@@ -3614,9 +3666,8 @@ options = { psl-comments = true }
         assert_eq!(invalid.spec.unwrap().options.psl_comments, None);
     }
 
-    /// `max-nesting-depth` of `[options]` becomes the analysis option, an integer from 64 to
-    /// 10000, and no run option; another value is an error at the value, and in a library's
-    /// options, the key is a project option.
+    /// `max-nesting-depth` is an analysis option from 64 to 10000, not a run option, and a library
+    /// can't set it.
     #[test]
     fn options_table_takes_the_nesting_depth() {
         let config = parse_str("[options]\nmax-nesting-depth = 1000\n");
@@ -3654,9 +3705,7 @@ options = { psl-comments = true }
         );
     }
 
-    /// `ieee-asserts` of `[options]` sets the simulation option of every simulation, and no run
-    /// option; another value is an error at the value, and in a library's options, the key is a
-    /// project option.
+    /// `ieee-asserts` sets a field of [`SimOptions`], not a run option, and a library can't set it.
     #[test]
     fn options_table_takes_ieee_asserts() {
         for (mode, expected) in [
@@ -3701,8 +3750,9 @@ options = { psl-comments = true }
         );
     }
 
-    /// The wave keys of `[options]` become the run options of the same name: `wave` a string,
-    /// `wave-depth` an integer, and `wave-signals` a string, also from a list of strings.
+    /// The wave keys become run options of the same names.
+    ///
+    /// A list of strings in `wave-signals` becomes a single string.
     #[test]
     fn options_table_takes_the_wave_keys() {
         let config = parse_str(
@@ -3728,9 +3778,9 @@ options = { psl-comments = true }
         );
     }
 
-    /// A wave key of another type is an error at the value and is left out; `wave-path` is an
-    /// error at the key, since every simulation sets it; in a library's options, the wave keys
-    /// are project options.
+    /// A wave key with a value of the wrong type is an error and isn't applied.
+    ///
+    /// `wave-path` is always an error, and a library can't set the wave keys.
     #[test]
     fn options_table_wave_errors() {
         let config = parse_str(
@@ -3795,8 +3845,7 @@ options = { psl-comments = true }
         );
     }
 
-    /// `skipped-constructs` becomes the run option of the same name; another value or type is an
-    /// error at the value, and is left out.
+    /// `skipped-constructs` becomes a run option if its value is one of the modes.
     #[test]
     fn options_table_takes_skipped_constructs() {
         for mode in ["error", "strict"] {
@@ -3838,7 +3887,7 @@ options = { psl-comments = true }
                 Some(RunOptions::new())
             );
         }
-        // A project-level key, as the other run options.
+        // Like the other run options, this key can only be set for the project.
         let library = parse_str(
             "[libraries.lib]\nfiles = []\noptions = { skipped-constructs = \"error\" }\n",
         );
@@ -3852,8 +3901,7 @@ options = { psl-comments = true }
         );
     }
 
-    /// `program-finish` becomes the run option of the same name; another value or type is an error
-    /// at the value, and is left out.
+    /// `program-finish` becomes a run option if its value is one of the modes.
     #[test]
     fn options_table_takes_program_finish() {
         for mode in ["always", "sv-tops"] {
@@ -3885,7 +3933,7 @@ options = { psl-comments = true }
                 Some(RunOptions::new())
             );
         }
-        // A project-level key, as the other run options.
+        // Like the other run options, this key can only be set for the project.
         let library =
             parse_str("[libraries.lib]\nfiles = []\noptions = { program-finish = \"sv-tops\" }\n");
         assert_eq!(
@@ -3898,8 +3946,7 @@ options = { psl-comments = true }
         );
     }
 
-    /// `sv-assertions` becomes the run option of the same name; another value or type is an error
-    /// at the value, and is left out.
+    /// `sv-assertions` becomes a run option if its value is one of the modes.
     #[test]
     fn options_table_takes_sv_assertions() {
         for mode in ["on", "off"] {
@@ -3931,8 +3978,7 @@ options = { psl-comments = true }
         }
     }
 
-    /// `vunits`, a list of names, and `no-vunits`, a flag, become the run options of the same
-    /// names; a `vunits` that isn't a list of strings is an error at the value, and is left out.
+    /// `vunits`, a list of strings, and the flag `no-vunits` become run options.
     #[test]
     fn options_table_takes_vunits() {
         let config =
@@ -3975,9 +4021,9 @@ options = { psl-comments = true }
         );
     }
 
-    /// `sv-evaluation-limits` is a table of limits, inline or as `[options.sv-evaluation-limits]`,
-    /// which becomes the run option of the same name; a value that isn't a table, an unknown
-    /// limit, and a value that isn't an integer from 1 to 4294967295 are errors and are left out.
+    /// `sv-evaluation-limits` becomes a run option, whether it is written inline or with a header.
+    ///
+    /// Unknown limits and invalid values are errors, but the valid limits still apply.
     #[test]
     fn options_table_takes_sv_evaluation_limits() {
         let limits = |config: Config| {
@@ -4052,7 +4098,7 @@ options = { psl-comments = true }
             serde_json::json!({"sv-evaluation-limits": {"statements": 4_000_000}})
         );
 
-        // A project-level key, as the other run options.
+        // Like the other run options, this key can only be set for the project.
         let library = parse_str(
             "[libraries.lib]\nfiles = []\noptions = { sv-evaluation-limits = { calls = 8 } }\n",
         );
@@ -4066,8 +4112,7 @@ options = { psl-comments = true }
         );
     }
 
-    /// A later layer of run options, such as those of a configuration, replaces the table of
-    /// `sv-evaluation-limits` of `[options]` as a whole, as any other key.
+    /// A later layer of run options, such as that of a configuration, replaces the whole table.
     #[test]
     fn later_layer_replaces_sv_evaluation_limits() {
         let config = parse_str(
@@ -4087,9 +4132,10 @@ options = { psl-comments = true }
         );
     }
 
-    /// A table in `[options.opt]` is an error that names the quoted form, also an empty one, and
-    /// a mode that isn't a string is an error at the mode; other keys of `[options]` are unknown,
-    /// also those of other run options.
+    /// A nested table in `[options.opt]` is an error that shows the quoted form of the name.
+    ///
+    /// A mode that isn't a string is an error too.
+    /// Run options that `[options]` doesn't support, such as `finish-after`, are unknown keys.
     #[test]
     fn options_table_errors() {
         let config = parse_str(
@@ -4150,8 +4196,7 @@ loops = "on"
         );
     }
 
-    /// Rejects `opt-level` `o3`, the row `bad`, `snapshot-keep` 0, `wave` `fst`, and an empty
-    /// `wave-signals`, as riSim's hub rejects them.
+    /// Rejects some values that riSim's hub rejects too, such as the level `o3`.
     fn check(options: &RunOptions) -> Result<(), String> {
         if options.get("opt-level").is_some_and(|level| level == "o3") {
             return Err("unknown variant `o3`".to_owned());
@@ -4174,7 +4219,8 @@ loops = "on"
         Ok(())
     }
 
-    /// The check sees the wave keys too, `wave-signals` as the joined string of a list.
+    /// The check is called for the wave keys too, and gets a list in `wave-signals` as a single
+    /// string.
     #[test]
     fn wave_options_are_checked() {
         let config = parse(
@@ -4203,8 +4249,7 @@ loops = "on"
         );
     }
 
-    /// The check sees one key at a time; a key that it rejects is an error at the key, and is
-    /// left out.
+    /// The check gets one key at a time, and a key that it rejects isn't applied.
     #[test]
     fn run_options_are_checked() {
         let config = parse(
@@ -4246,7 +4291,7 @@ loops = "on"
             ]))
         );
 
-        // A rejected `relaxed` makes neither the analysis nor the elaboration relaxed.
+        // If `relaxed` is rejected, neither the analysis nor the elaboration is relaxed.
         let reject_relaxed = |options: &RunOptions| -> Result<(), String> {
             if options.contains_key("relaxed") {
                 return Err("not here".to_owned());

@@ -2,42 +2,86 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Libraries, source files and design units, and the dependencies between files.
+//! The libraries, source files, and design units of a project, and the dependencies between files.
 //!
-//! A port of `project.py`, `library.py`, `source_file.py` and `design_unit.py`. Differences
-//! from VUnit:
+//! This module is a port of `project.py`, `library.py`, `source_file.py`, and `design_unit.py`.
+//! [`Project`] collects the scans of all files.
+//! [`Project::finish`] completes it, and then [`Project::dependency_graph`] finds out which files
+//! depend on each other.
 //!
-//! - An ambiguous direct entity instantiation is reported as a diagnostic instead of aborting.
-//! - Missing libraries, units and architectures are only logged, as in VUnit.
-//! - A component instantiation matches entities with the component's name in all libraries
-//!   that the file's context clauses make visible, not only in the file's own library. Other
-//!   primary units with that name don't match, apart from SystemVerilog modules, which a
-//!   component binds to too. See `Project::component_dependencies`.
-//! - Recompilation isn't decided here (see the `compile` module).
+//! # Dependencies between files
 //!
-//! SystemVerilog and Verilog files register their definitions (modules, interfaces, programs,
-//! and primitives) and packages in name spaces of their own, which are case-sensitive
-//! (IEEE 1800 3.13), so an entity and a module of the same name coexist.
-//! Each library with such files searches other libraries for the packages it imports, the
-//! interfaces it uses, and the definitions, entities, and VHDL configurations it instantiates:
-//! those of its `sv-libraries` option, or else those that [`Project::finish`] derives from the
-//! scans, and always `vunit_lib` last ([`Library::sv_dependencies`]).
-//! An instance adds a library to the derived ones only if that library is the only other one
-//! that defines the name and the library itself doesn't, so that no library is picked
-//! arbitrarily and an instance of a unit of the library itself keeps binding to it; a
-//! configuration counts only if nothing else has the name.
-//! Their analysis edges go to imported and referenced packages and used interfaces, searched as
-//! hydrolyze searches them; instances of other definitions and of VHDL entities and
-//! configurations are implementation edges only, searched as hydrolyze's binding searches them.
+//! A file can have two kinds of dependencies on other files:
 //!
-//! Each language sees units of the other through views that hydrolyze generates
-//! (`doc/mixed_language.md` MX3.6, MX10.1, MX10.3), which are analysis edges here: a VHDL entity
-//! aspect, use clause, or selected name that finds no VHDL primary unit of its name in its
-//! library goes to the module or SystemVerilog package of that library that its spelling
-//! matches by the case rule of MX3.2 (`Project::sv_name_match`), and an SV import or package
-//! reference that finds no SystemVerilog package in its search goes to the VHDL package spelled
-//! exactly so. Libraries that depend on each other in a cycle through SystemVerilog dependencies
-//! and such VHDL references are an error ([`Project::finish`]).
+//! - *Analysis dependencies* are the files that must be compiled before it, such as the files of
+//!   the packages that it uses. They determine the compile order.
+//! - *Implementation dependencies* are files that only the elaboration needs, such as the
+//!   architectures of an instantiated entity or the body of a package. A testbench needs the files
+//!   of both kinds.
+//!
+//! A SystemVerilog or Verilog file has analysis dependencies on the packages that it imports or
+//! refers to, and on the interfaces that it uses.
+//! Its instances of other definitions, and of VHDL entities and configurations, are only
+//! implementation dependencies.
+//!
+//! # SystemVerilog dependencies
+//!
+//! SystemVerilog names are case-sensitive, and packages have a name space separate from that of the
+//! *definitions*, which are modules, interfaces, programs, and primitives (IEEE 1800 3.13).
+//! Both are also separate from the names of VHDL units, so a library can have an entity and a
+//! module of the same name.
+//!
+//! The SystemVerilog and Verilog files of a library search the library itself, and then its
+//! *SystemVerilog dependencies*, a list of other libraries ([`Library::sv_dependencies`]).
+//! The library's option `sv-libraries` sets this list.
+//! Without the option, [`Project::finish`] derives the list from the scans of the files, in the
+//! order in which they first use the libraries.
+//! In each file, the imports come first, then the package references, and then the instances:
+//!
+//! - An import or a package reference adds the first library with a SystemVerilog package of the
+//!   name. If there is none, it adds the first library with a VHDL package of exactly this
+//!   spelling.
+//! - A use of an interface adds the first library that defines the interface.
+//! - Any other instance adds a library only if it is the only one that defines the name, as a
+//!   module, program, primitive, or VHDL entity. If there are several, picking one would be
+//!   arbitrary.
+//!
+//! A name that the library itself defines adds nothing, so that it keeps binding to the library's
+//! own unit.
+//! There is one exception: an entity of the library doesn't hide an interface of the same name in
+//! another library.
+//! A VHDL configuration counts as a definition of an instance's name only if no library defines the
+//! name in another way.
+//! An instance also adds no library whose VHDL files name this one in a library clause, because the
+//! two libraries would then depend on each other.
+//!
+//! `vunit_lib` always comes last, unless the option names it at another place.
+//!
+//! # Names of the other language
+//!
+//! Each language sees the units of the other through *views*, which hydrolyze generates from these
+//! units (`doc/mixed_language.md` MX3.6, MX10.1, and MX10.3).
+//! A name that refers to a view is therefore an analysis dependency:
+//!
+//! - An entity aspect, a use clause, or a selected name in VHDL refers to a module or a
+//!   SystemVerilog package if its library has no VHDL primary unit of the name. The case rule of
+//!   MX3.2 decides which spellings match (`Project::sv_name_match`).
+//! - An import or a package reference in SystemVerilog refers to a VHDL package if none of the
+//!   searched libraries has a SystemVerilog package of the name. The spelling must match exactly.
+//!
+//! Libraries can't depend on each other in a cycle through SystemVerilog dependencies and such VHDL
+//! references.
+//! [`Project::finish`] reports these cycles as errors.
+//!
+//! # Differences from upstream
+//!
+//! - An ambiguous direct entity instantiation is reported as a diagnostic, and doesn't abort.
+//! - A component instantiation matches the entities with the component's name in all libraries that
+//!   the context clauses of the file make visible, not only in the file's own library. Without such
+//!   an entity, it can match a SystemVerilog module (`Project::component_dependencies`).
+//! - This module doesn't decide which files to recompile; see [`compile`](crate::compile).
+//!
+//! Missing libraries, units, and architectures are only logged, as in upstream.
 
 use std::fmt;
 use std::sync::Arc;
@@ -153,8 +197,10 @@ impl fmt::Display for UnitKind {
 pub struct DesignUnit {
     /// The lowercase unit name; for a package body, the package name.
     pub name: String,
-    /// The name of an entity, a package, or a context in the case it is declared with,
-    /// backslashes of an extended identifier kept; [`name`](Self::name) for other units.
+    /// The name as the unit declares it, including the backslashes of an extended identifier.
+    ///
+    /// It is recorded for entities, packages, contexts, and verification units.
+    /// For other units, it is the same as [`name`](Self::name).
     pub spelling: String,
     /// The kind of unit.
     pub kind: UnitKind,
@@ -182,15 +228,18 @@ pub struct SourceFile {
     pub content_hash: ContentHash,
     /// The parse result of a VHDL file; `None` if the file couldn't be parsed.
     pub design_file: Option<Arc<VhdlDesignFile>>,
-    /// Design units of a VHDL file, in the order VUnit registers them.
+    /// The design units of a VHDL file, in the order in which upstream registers them.
     pub design_units: Vec<DesignUnit>,
-    /// References of a VHDL file to other units, with `work` replaced by the file's library.
+    /// The references of a VHDL file to other units.
+    ///
+    /// The name `work` is replaced by the [scan key](LibraryName::scan_key) of the file's library.
     pub dependencies: Vec<VhdlReference>,
     /// The scan of a SystemVerilog or Verilog file.
     pub sv_file: Option<Arc<SvDesignFile>>,
-    /// The hashes of the contents of the files that the scan's
-    /// [`includes`](SvDesignFile::includes) found, in the same order; `None` for an include that
-    /// wasn't found.
+    /// The content hashes of the files that the scan's [`includes`](SvDesignFile::includes) found,
+    /// in the same order.
+    ///
+    /// An include that wasn't found has `None`.
     pub include_hashes: Vec<Option<ContentHash>>,
 }
 
@@ -202,7 +251,7 @@ impl SourceFile {
             .map_or(&[], |design_file| &design_file.component_instantiations)
     }
 
-    /// The libraries that the library clauses of a VHDL file name, lowercase, in source order.
+    /// The lowercase names of the libraries in the library clauses of a VHDL file, in source order.
     pub fn library_clauses(&self) -> &[String] {
         self.design_file
             .as_ref()
@@ -222,8 +271,7 @@ pub struct PrimaryUnit {
 /// A library of a [`Project`].
 #[derive(Debug, Clone)]
 pub struct Library {
-    /// The name, in the case it was defined with, which is a valid library name
-    /// ([`library_name::parse`]).
+    /// The name as it was defined, which is a valid library name ([`library_name::parse`]).
     pub name: String,
     /// The [scan key](LibraryName::scan_key) of the name.
     scan_key: String,
@@ -231,15 +279,16 @@ pub struct Library {
     pub vhdl_standard: VhdlStandard,
     /// For a precompiled library, its directory.
     pub external_path: Option<Utf8PathBuf>,
-    /// The effective options of the library's files, which give their `risim analyze`
-    /// arguments ([`Project::analyze_args`]); the default unless
-    /// [`Project::set_library_options`] sets them.
+    /// The effective options of the library's files, which determine their `risim analyze`
+    /// arguments ([`Project::analyze_args`]).
+    ///
+    /// These are the defaults until [`Project::set_library_options`] sets others.
     pub options: Options,
     files: FxHashMap<Utf8PathBuf, FileId>,
     primary_units: FxHashMap<String, PrimaryUnit>,
     /// The [spellings](DesignUnit::spelling) of the primary units, by their lowercase names.
     primary_spellings: FxHashMap<String, String>,
-    /// Architectures per entity name, in the order they were added.
+    /// The architectures by the name of their entity, in the order in which they were added.
     architectures: FxHashMap<String, Vec<(String, FileId)>>,
     package_bodies: FxHashMap<String, FileId>,
     /// Whether the library has SystemVerilog or Verilog files.
@@ -252,13 +301,15 @@ pub struct Library {
     sv_packages: FxHashMap<String, FileId>,
     /// The names of [`sv_packages`](Self::sv_packages) by their lowercase form.
     sv_package_names: FxHashMap<String, Vec<String>>,
-    /// The libraries that the SystemVerilog files search after this one, with the first use
-    /// that added each; set by [`Project::finish`].
+    /// The libraries that the SystemVerilog files search after this one, with the reason for each.
+    ///
+    /// [`Project::finish`] sets them.
     sv_dependencies: Vec<(LibraryId, SvDependencyUse)>,
 }
 
-/// Why a library is one of the [SystemVerilog dependencies](Library::sv_dependencies) of
-/// another: the first use that added it.
+/// Why a library is one of the [SystemVerilog dependencies](Library::sv_dependencies) of another.
+///
+/// If several uses need the library, this is the first one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SvDependencyUse {
     /// The library's `sv-libraries` option names it.
@@ -267,10 +318,12 @@ enum SvDependencyUse {
     Import { file: FileId, package: String },
     /// `package::name` in a file.
     PackageReference { file: FileId, package: String },
-    /// The interface `interface` used in a file, as an instance or a port.
+    /// A use of the interface `interface` in a file, as an instance or as a port.
     Interface { file: FileId, interface: String },
-    /// An instance `name` in a file of a module, program, primitive, or VHDL entity or
-    /// configuration that only the other library defines.
+    /// An instance of `name` in a file, which isn't an interface.
+    ///
+    /// The other library defines the name as a module, program, primitive, VHDL entity, or VHDL
+    /// configuration.
     Instance { file: FileId, name: String },
     /// `vunit_lib`, which every library with SystemVerilog or Verilog files searches.
     VunitLib,
@@ -287,9 +340,9 @@ impl Library {
         self.primary_units.get(name).copied()
     }
 
-    /// The architectures of the entity `name` (lowercase), in the order they were added.
+    /// The architectures of the entity `name` (lowercase), in the order in which they were added.
     ///
-    /// Empty if `name` isn't an entity.
+    /// The slice is empty if `name` isn't an entity.
     pub fn architectures(&self, name: &str) -> &[(String, FileId)] {
         match self.primary_units.get(name) {
             Some(unit) if unit.kind == UnitKind::Entity => {
@@ -314,8 +367,10 @@ impl Library {
         self.has_sv
     }
 
-    /// The SystemVerilog definition (module, interface, program, or primitive) `name`, which is
-    /// case-sensitive, with the file that defines it.
+    /// The SystemVerilog definition `name` with the file that defines it.
+    ///
+    /// A definition is a module, interface, program, or primitive.
+    /// The name is case-sensitive.
     pub fn sv_definition(&self, name: &str) -> Option<(SvDefinitionKind, FileId)> {
         self.sv_definitions.get(name).copied()
     }
@@ -325,51 +380,38 @@ impl Library {
         self.sv_packages.get(name).copied()
     }
 
-    /// The libraries that the library's SystemVerilog files search for packages and
-    /// definitions after the library itself, in order, as `risim analyze` gets them
-    /// (`--sv-library`).
+    /// The other libraries that the library's SystemVerilog files search for packages and
+    /// definitions.
     ///
-    /// They are those of the `sv-libraries` option as written, or else those that the imports,
-    /// package references, interface uses, and instances of the files find in other libraries,
-    /// in the order of their first use: file by file, and in a file the imports, the package
-    /// references, and then the interface uses and instances.
-    /// An import or a package reference finds none if this library has a SystemVerilog package
-    /// of the name or a VHDL package spelled exactly so, else the first other library with such
-    /// a SystemVerilog package, else the first other library with such a VHDL package
-    /// (`doc/mixed_language.md` MX10.3).
-    /// An instance finds a library only if the name is neither a definition nor an entity of
-    /// this library nor an interface of any library, and exactly one other library than
-    /// `vunit_lib` defines it as a module, program, or primitive (case-sensitive) or as an
-    /// entity (case-insensitive), and that library's VHDL files don't name this one in a
-    /// library clause, which would form a cycle; precompiled libraries, whose units aren't
-    /// scanned, don't count.
-    /// A VHDL configuration of the name (case-insensitive) counts likewise, but only if no
-    /// library, this one included, defines the name in one of these ways.
-    /// In a project with SystemVerilog or Verilog files, `vunit_lib` comes last, also when the
-    /// files use its packages, unless the option names it elsewhere; it isn't repeated.
-    /// Empty for a library without SystemVerilog or Verilog files, and until
-    /// [`Project::finish`].
+    /// The order is that of the search, after the library itself.
+    /// `risim analyze` gets the libraries as `--sv-library` arguments.
+    /// The [module documentation](self#systemverilog-dependencies) describes where they come from.
+    ///
+    /// The iterator is empty for a library without SystemVerilog or Verilog files, and before
+    /// [`Project::finish`] is called.
     pub fn sv_dependencies(&self) -> impl ExactSizeIterator<Item = LibraryId> + '_ {
         self.sv_dependencies.iter().map(|&(library, _)| library)
     }
 
-    /// The VHDL entity or configuration `name` (lowercase) of the library, to which an SV instance
-    /// of the name binds.
+    /// The VHDL entity or configuration `name` (lowercase), to which a SystemVerilog instance can
+    /// bind.
     fn instantiable_unit(&self, name: &str) -> Option<PrimaryUnit> {
         self.primary_unit(name)
             .filter(|unit| matches!(unit.kind, UnitKind::Entity | UnitKind::Configuration))
     }
 
-    /// Whether the library has a primary unit of the kind `kind` whose name equals `name`
-    /// case-insensitively.
+    /// Returns `true` if the library has a primary unit `name` of the kind `kind`, regardless of
+    /// case.
     fn has_primary_unit(&self, kind: UnitKind, name: &str) -> bool {
         self.primary_unit(&name.to_ascii_lowercase())
             .is_some_and(|unit| unit.kind == kind)
     }
 
-    /// Whether an SV instance `name` binds to a definition or an entity of the library: a
-    /// definition of that name other than an interface, or an entity whose name equals it
-    /// case-insensitively.
+    /// Returns `true` if the library has a definition or an entity to which an instance `name`
+    /// binds.
+    ///
+    /// Interfaces don't count.
+    /// The case of the name matters for a definition, but not for an entity.
     fn has_definition_or_entity(&self, name: &str) -> bool {
         matches!(
             self.sv_definitions.get(name),
@@ -377,7 +419,7 @@ impl Library {
         ) || self.has_primary_unit(UnitKind::Entity, name)
     }
 
-    /// The file of the SystemVerilog unit `name` of `space`, which is case-sensitive.
+    /// The file of the SystemVerilog unit `name` (case-sensitive) in the name space `space`.
     fn sv_unit(&self, space: SvNameSpace, name: &str) -> Option<FileId> {
         match space {
             SvNameSpace::Definitions => self.sv_definition(name).map(|(_, file)| file),
@@ -385,8 +427,8 @@ impl Library {
         }
     }
 
-    /// The files of the SystemVerilog units of `space` whose names equal `name`
-    /// case-insensitively, sorted by name.
+    /// The files of the SystemVerilog units in `space` with the name `name` in any case, sorted by
+    /// name.
     fn sv_units_folded(&self, space: SvNameSpace, name: &str) -> Vec<FileId> {
         let names = match space {
             SvNameSpace::Definitions => &self.sv_definition_names,
@@ -404,10 +446,13 @@ impl Library {
             .collect()
     }
 
-    /// The lowercase name and the file of the VHDL package that SystemVerilog names `name`: the
-    /// package declared with exactly that spelling, as a basic identifier in the case of its
-    /// declaration, else as an extended identifier without its backslashes
-    /// (`doc/mixed_language.md` MX10.3).
+    /// The lowercase name and the file of the VHDL package that the SystemVerilog name `name`
+    /// refers to.
+    ///
+    /// The spelling must be exactly that of the package's declaration (`doc/mixed_language.md`
+    /// MX10.3).
+    /// A package that is declared with an extended identifier is found by the name without the
+    /// backslashes, but a basic identifier wins.
     fn vhdl_package_by_spelling(&self, name: &str) -> Option<(String, FileId)> {
         let basic = is_basic_identifier(name).then(|| name.to_owned());
         let extended = format!("\\{}\\", name.replace('\\', "\\\\"));
@@ -420,10 +465,12 @@ impl Library {
     }
 }
 
-/// The message of the error for a cycle of libraries `path` with the edges `edges`.
+/// Returns the error message for the library cycle `path`, whose edges `edges` describes.
 ///
-/// `sv_edge` says whether an edge comes from the SystemVerilog dependencies, which an explicit
-/// `sv-libraries` list can break, and `view_edge` whether one comes from a VHDL reference.
+/// `sv_edge` tells whether one of the edges is a SystemVerilog dependency.
+/// Only then does the message suggest an explicit `sv-libraries` list, because the list can't
+/// remove an edge that comes from a VHDL reference.
+/// `view_edge` tells whether one of the edges comes from a VHDL reference.
 fn library_cycle_message(path: &str, edges: &str, sv_edge: bool, view_edge: bool) -> String {
     let what = if view_edge {
         "Libraries"
@@ -440,7 +487,7 @@ fn library_cycle_message(path: &str, edges: &str, sv_edge: bool, view_edge: bool
     )
 }
 
-/// The name space of SystemVerilog units that a VHDL name looks into.
+/// The name space in which a VHDL name looks for a SystemVerilog unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SvNameSpace {
     /// Modules, macromodules, interfaces, programs, and primitives.
@@ -449,14 +496,14 @@ enum SvNameSpace {
     Packages,
 }
 
-/// The SystemVerilog unit or units that a VHDL name matches ([`Project::sv_name_match`]).
+/// The result of matching a VHDL name with SystemVerilog units ([`Project::sv_name_match`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SvMatch {
-    /// The unit of the exact spelling.
+    /// The unit with exactly this spelling.
     Exact(FileId),
-    /// The only unit of a library that matches in case.
+    /// The only unit of a library that matches if case is ignored.
     Folded(FileId),
-    /// The units of a library that match in case, none exactly, sorted by name.
+    /// Several units of one library that match only if case is ignored, sorted by name.
     Ambiguous(Vec<FileId>),
 }
 
@@ -470,9 +517,11 @@ impl SvMatch {
     }
 }
 
-/// The SystemVerilog name that the VHDL identifier `spelling`, as written, names, and whether
-/// the identifier is an extended one, whose name has its backslashes removed and its doubled
-/// ones undoubled.
+/// Converts the VHDL identifier `spelling` into the SystemVerilog name that it stands for.
+///
+/// The second result tells whether it is an extended identifier.
+/// The name of an extended identifier doesn't have the enclosing backslashes, and its doubled
+/// backslashes become single ones.
 fn sv_name_of(spelling: &str) -> (String, bool) {
     match spelling
         .strip_prefix('\\')
@@ -483,8 +532,8 @@ fn sv_name_of(spelling: &str) -> (String, bool) {
     }
 }
 
-/// Returns `true` if `name` is a VHDL basic identifier (IEEE 1076-2008 15.4.2) of ASCII
-/// characters: a letter, followed by letters and digits that single underlines may separate.
+/// Returns `true` if `name` is a VHDL basic identifier (LRM 15.4.2) that consists of ASCII
+/// characters.
 fn is_basic_identifier(name: &str) -> bool {
     let bytes = name.as_bytes();
     let Some((&first, rest)) = bytes.split_first() else {
@@ -498,16 +547,17 @@ fn is_basic_identifier(name: &str) -> bool {
             .all(|&byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
-/// A library can't be added.
+/// The reason why a library can't be added.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LibraryError {
-    /// The name is no library name.
+    /// The name isn't a valid library name.
     #[error(transparent)]
     Invalid(#[from] LibraryNameError),
-    /// `work` refers to the current library.
+    /// The name is `work`, which refers to the current library.
     #[error("a library can't be named 'work', which refers to the current library")]
     Work,
-    /// Basic library names are case-insensitive.
+    /// The name is the same as that of another library; the case of a basic identifier doesn't
+    /// matter.
     #[error(
         "library name '{name}' isn't unique: library names are case-insensitive, and '{existing}' \
          is already defined"
@@ -518,8 +568,10 @@ pub enum LibraryError {
         /// The name of the existing library.
         existing: String,
     },
-    /// Extended library names that differ only in case, which VHDL tells apart but VUnit's
-    /// dependency scan doesn't.
+    /// The name is an extended identifier that differs from that of another library only in case.
+    ///
+    /// VHDL distinguishes such names, but the dependency scan can't, because it reads VHDL in
+    /// lowercase.
     #[error(
         "library name '{name}' differs from '{existing}' only in case, which VUnit can't tell \
          apart: its dependency scan reads VHDL in lowercase"
@@ -532,10 +584,11 @@ pub enum LibraryError {
     },
 }
 
-/// Checks `name` as the name of a new library and returns it parsed.
+/// Checks `name` as the name of a new library, and returns the parsed name.
 ///
-/// `existing` returns the name of the library with the given [key](LibraryName::key), and
-/// `existing_scan` the one with the given [scan key](LibraryName::scan_key), if there is one.
+/// `existing` returns the name of the library with a given [key](LibraryName::key), if there is
+/// one.
+/// `existing_scan` does the same for a [scan key](LibraryName::scan_key).
 fn check_library_name(
     name: &str,
     existing: impl FnOnce(&str) -> Option<String>,
@@ -579,7 +632,7 @@ impl LibraryNames {
     ///
     /// # Errors
     ///
-    /// Fails like [`Project::add_library`]; the name isn't added then.
+    /// Fails for the same reasons as [`Project::add_library`], and doesn't add the name then.
     pub fn insert(&mut self, name: &str) -> Result<(), LibraryError> {
         let parsed = check_library_name(
             name,
@@ -592,7 +645,7 @@ impl LibraryNames {
         Ok(())
     }
 
-    /// Returns `true` if `name` is one of the names, compared as library names.
+    /// Returns `true` if the set contains `name`, by the comparison rules of library names.
     pub fn contains(&self, name: &str) -> bool {
         library_name::parse(name).is_ok_and(|name| self.by_key.contains_key(name.key()))
     }
@@ -606,12 +659,13 @@ pub struct Project {
     libraries: Vec<Library>,
     /// The libraries by the [key](LibraryName::key) of their names.
     libraries_by_key: FxHashMap<String, LibraryId>,
-    /// The libraries by the [scan key](LibraryName::scan_key) of their names, which library
-    /// clauses and references of the dependency scan name.
+    /// The libraries by the [scan key](LibraryName::scan_key) of their names.
+    ///
+    /// The dependency scan finds this form of a name in library clauses and references.
     libraries_by_scan_key: FxHashMap<String, LibraryId>,
     files: Vec<SourceFile>,
     diagnostics: Vec<Diagnostic>,
-    /// The errors for cycles between SystemVerilog dependencies, among `diagnostics`.
+    /// The errors for cycles between libraries, which are also in `diagnostics`.
     sv_cycles: Vec<Diagnostic>,
 }
 
@@ -636,8 +690,9 @@ pub struct CompileOrder {
 /// Libraries that are never reported as missing.
 const BUILTIN_LIBRARIES: [&str; 2] = ["ieee", "std"];
 
-/// The name of the default verification unit, a `vmode` that applies to every verification unit
-/// of its library (PSL 7.2).
+/// The name of the default verification unit of a library.
+///
+/// This is a `vmode` that applies to every verification unit of its library (PSL 7.2).
 const DEFAULT_VMODE: &str = "default";
 
 impl Project {
@@ -660,8 +715,8 @@ impl Project {
     ///
     /// # Errors
     ///
-    /// Fails if the name is no library name ([`library_name::parse`]), is `work`, equals an
-    /// existing library's, or differs from an existing library's only in case.
+    /// Fails if the name isn't a valid library name ([`library_name::parse`]), if it is `work`, or
+    /// if an existing library has the same name or one that differs only in case.
     pub fn add_library(
         &mut self,
         name: &str,
@@ -708,8 +763,8 @@ impl Project {
 
     /// Adds a VHDL file to `library` and registers its design units.
     ///
-    /// `design_file` is `None` if the file couldn't be parsed. Adding the same path to the
-    /// same library again returns the existing file.
+    /// `design_file` is `None` if the file couldn't be parsed.
+    /// If the library already has a file with this path, that file is returned.
     pub fn add_source_file(
         &mut self,
         library: LibraryId,
@@ -722,7 +777,7 @@ impl Project {
             return existing;
         }
         let id = FileId(id_from_index(self.files.len()));
-        // `work` becomes the scan key of the library, which references name
+        // References contain the scan key of a library, so `work` is replaced by it.
         let library_name = self.libraries[library.index()].scan_key.clone();
         let design_units = design_file
             .as_deref()
@@ -753,12 +808,12 @@ impl Project {
         id
     }
 
-    /// Adds a SystemVerilog or Verilog file of `kind` to `library` and registers its
-    /// definitions and packages.
+    /// Adds a SystemVerilog or Verilog file to `library` and registers its definitions and
+    /// packages.
     ///
-    /// `sv_file` is the scan of the file, `None` if it couldn't be scanned, and `include_hashes`
-    /// are the hashes of the files its includes found ([`SourceFile::include_hashes`]). Adding the
-    /// same path to the same library again returns the existing file.
+    /// `sv_file` is `None` if the file couldn't be scanned.
+    /// `include_hashes` becomes [`SourceFile::include_hashes`].
+    /// If the library already has a file with this path, that file is returned.
     pub fn add_sv_file(
         &mut self,
         library: LibraryId,
@@ -792,8 +847,8 @@ impl Project {
         id
     }
 
-    /// Registers the definitions and packages of an SV file, and warns about duplicates in
-    /// each name space, like [`Self::register_design_units`].
+    /// Registers the definitions and packages of a SystemVerilog or Verilog file, and warns about
+    /// duplicates in each of the two name spaces.
     fn register_sv_names(&mut self, id: FileId, file: &SourceFile) {
         let Some(sv_file) = &file.sv_file else {
             return;
@@ -853,11 +908,11 @@ impl Project {
         }
     }
 
-    /// Completes the project once all files are added: derives the SystemVerilog dependencies
-    /// of the libraries ([`Library::sv_dependencies`]), and reports an error for each cycle
-    /// between them.
+    /// Completes the project after all files have been added.
     ///
-    /// Call it once.
+    /// It derives the [SystemVerilog dependencies](Library::sv_dependencies) of the libraries, and
+    /// reports an error for each cycle that it finds between libraries.
+    /// It must be called only once, because a second call would report the cycles again.
     pub fn finish(&mut self) {
         let has_sv = self.libraries.iter().any(|library| library.has_sv);
         let vunit_lib = self.find_library(builtins::VUNIT_LIB);
@@ -877,20 +932,18 @@ impl Project {
         }
     }
 
-    /// The SystemVerilog dependencies of `library`, with their first use, as
-    /// [`Library::sv_dependencies`] describes them; `vunit_lib` is the library to add last.
+    /// Returns the SystemVerilog dependencies of `library`, with the first use of each.
     ///
-    /// The derivation doesn't search `vunit_lib`, which comes last anyway, so that a name is
-    /// attributed to the library that the final search order finds it in.
-    /// A package name of an import or a package reference takes none if the own library has a
-    /// SystemVerilog package or a VHDL package of that name, else the first library with a
-    /// SystemVerilog package of the name, else the first with a VHDL package spelled so.
-    /// An interface use takes the first library that defines the interface; an instance takes a
-    /// library only if it is the only one that defines the name, and none if the own library
-    /// defines it, so that an instance of a unit of the own library keeps binding to it.
-    /// An instance doesn't add a library whose VHDL files name this one in a library clause:
-    /// the two would depend on each other, and [`Self::sv_library_cycles`] doesn't see
-    /// library clauses.
+    /// The [module documentation](self#systemverilog-dependencies) describes the rules.
+    /// `vunit_lib` is the library to add last.
+    ///
+    /// The derivation doesn't look for names in `vunit_lib`, which is added in any case.
+    /// The files search it last, so if another library has the name too, they find it there.
+    /// Precompiled libraries are never derived, because their units aren't scanned.
+    ///
+    /// An instance must not add a library that would lead to a cycle through the library clauses of
+    /// VHDL files, because [`Self::sv_library_cycles`] doesn't look at library clauses and so
+    /// wouldn't report it.
     fn sv_library_dependencies(
         &self,
         library: LibraryId,
@@ -905,7 +958,7 @@ impl Project {
         };
         let own = self.library(library);
         if let Some(listed) = &own.options.sv_libraries {
-            // Unknown names were reported with the configuration.
+            // Loading the configuration has already reported unknown names.
             for dependency in listed.iter().filter_map(|name| self.find_library(name)) {
                 add(dependency, SvDependencyUse::Listed);
             }
@@ -987,12 +1040,13 @@ impl Project {
         dependencies
     }
 
-    /// The library that an import or a package reference of `package` in a file of `library`
-    /// adds to the derived SystemVerilog dependencies ([`Self::sv_library_dependencies`]): none
-    /// if `library` has a SystemVerilog package or a VHDL package of the name, else the first
-    /// other library than `vunit_lib` with a SystemVerilog package of the name, which wins over a
-    /// VHDL package in any library, else the first with a VHDL package spelled so
-    /// (`doc/mixed_language.md` MX10.3).
+    /// Returns the library that an import of `package`, or a reference to it, in a file of
+    /// `library` adds to the derived SystemVerilog dependencies.
+    ///
+    /// There is none if `library` itself has a SystemVerilog or VHDL package of the name.
+    /// Otherwise, a SystemVerilog package in any library wins over a VHDL package, which must have
+    /// exactly the same spelling (`doc/mixed_language.md` MX10.3).
+    /// `vunit_lib` isn't searched.
     fn sv_package_library(
         &self,
         library: LibraryId,
@@ -1017,7 +1071,7 @@ impl Project {
             .map(|(other, _)| other)
     }
 
-    /// The libraries other than `library` whose VHDL files name it in a library clause.
+    /// Returns the other libraries whose VHDL files name `library` in a library clause.
     fn libraries_naming(&self, library: LibraryId) -> FxHashSet<LibraryId> {
         let name = &self.library(library).scan_key;
         self.files()
@@ -1026,15 +1080,24 @@ impl Project {
             .collect()
     }
 
-    /// The library that an SV instance `name` in `library` adds to the derived SystemVerilog
-    /// dependencies ([`Self::sv_library_dependencies`]): the only library other than `library`
-    /// and `vunit_lib` that has a definition or an entity the instance can bind to, or if none
-    /// has and `library` has no configuration `name`, the only one with such a configuration,
-    /// so that a configuration makes no other unit of its name ambiguous.
-    /// It adds none if a library other than `library` defines an interface `name`, or if the
-    /// library is among `naming_libraries`, those whose VHDL files name `library` in a library
-    /// clause, since the two libraries would then depend on each other in a cycle, which
-    /// hydrolyze can't load.
+    /// Returns the library that an instance `name` in `library` adds to the derived SystemVerilog
+    /// dependencies.
+    ///
+    /// This is the only library other than `library` and `vunit_lib` with a definition or an entity
+    /// to which the instance can bind.
+    /// If there are several, none is added.
+    /// Configurations count only if no such library exists and `library` has no configuration of
+    /// the name itself.
+    /// A configuration therefore never makes the name of another unit ambiguous.
+    ///
+    /// Two cases add nothing:
+    ///
+    /// - Another library defines an interface `name`.
+    /// - The only library found is one of `naming_libraries`, whose VHDL files name `library` in a
+    ///   library clause. The two libraries would depend on each other in a cycle, which hydrolyze
+    ///   can't load.
+    ///
+    /// The caller has already checked that `library` itself has no definition or entity `name`.
     fn sv_instance_library(
         &self,
         library: LibraryId,
@@ -1071,9 +1134,10 @@ impl Project {
         }
     }
 
-    /// The libraries whose SystemVerilog units the VHDL files of `library` name through their
-    /// views ([`Self::sv_unit_of_reference`]), other than `library` itself, with the first
-    /// reference that names each, in the order of the files and their references.
+    /// Returns the other libraries whose SystemVerilog units the VHDL files of `library` refer to.
+    ///
+    /// Each library comes with the first reference to it, and the file of this reference.
+    /// Only references for which [`Self::sv_unit_of_reference`] finds a unit count.
     fn view_dependencies(&self, library: LibraryId) -> Vec<(LibraryId, FileId, &VhdlReference)> {
         let mut dependencies: Vec<(LibraryId, FileId, &VhdlReference)> = Vec::new();
         for (file_id, file) in self.files() {
@@ -1093,9 +1157,13 @@ impl Project {
         dependencies
     }
 
-    /// The cycles between the libraries along their SystemVerilog dependencies and their
-    /// [view dependencies](Self::view_dependencies), each as the libraries along it, starting
-    /// with the first one that the search reached.
+    /// Returns cycles of libraries that depend on each other.
+    ///
+    /// The edges are the SystemVerilog dependencies and the [view
+    /// dependencies](Self::view_dependencies).
+    /// A depth-first search adds a cycle whenever it reaches a library that is already on its
+    /// current path, so it finds at least one cycle if there are any.
+    /// A cycle starts with the library that the search reached first.
     fn sv_library_cycles(&self) -> Vec<Vec<LibraryId>> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum State {
@@ -1143,11 +1211,10 @@ impl Project {
         cycles
     }
 
-    /// The error for the cycle `cycle` of [`Self::sv_library_cycles`]: the libraries, and for
-    /// each edge the use, the `sv-libraries` list, or the VHDL reference that formed it.
-    /// It suggests an explicit `sv-libraries` list only if an edge comes from the SystemVerilog
-    /// dependencies, since a list can't break a cycle of VHDL references
-    /// ([`library_cycle_message`]).
+    /// Returns the error for a cycle that [`Self::sv_library_cycles`] found.
+    ///
+    /// The message names the libraries, and the reason for each edge: the first use in a file, the
+    /// `sv-libraries` list, or the VHDL reference.
     fn sv_library_cycle(&self, cycle: &[LibraryId]) -> Diagnostic {
         let mut edges = Vec::new();
         let mut first_file = None;
@@ -1244,23 +1311,25 @@ impl Project {
         }
     }
 
-    /// The errors for cycles between the SystemVerilog dependencies of the libraries, which
-    /// [`Self::finish`] found; they are among [`Self::diagnostics`], too.
+    /// The errors for cycles between libraries that [`Self::finish`] found.
+    ///
+    /// [`Self::diagnostics`] contains them too.
     pub fn sv_library_cycle_errors(&self) -> &[Diagnostic] {
         &self.sv_cycles
     }
 
-    /// The `risim analyze` arguments of the files of `library`, from its options.
+    /// Returns the `risim analyze` arguments for the files of `library`, which follow from its
+    /// options.
     ///
-    /// A library with SystemVerilog or Verilog files gets all of its options, with its
-    /// [SystemVerilog dependencies](Library::sv_dependencies) as `sv-libraries`; any other gets
-    /// only those that apply to VHDL ([`Options::without_sv_keys`]).
+    /// For a library with SystemVerilog or Verilog files, its [SystemVerilog
+    /// dependencies](Library::sv_dependencies) replace the option `sv-libraries`.
+    /// Any other library gets only the options that apply to VHDL ([`Options::without_sv_keys`]).
     pub fn analyze_args(&self, library: LibraryId) -> Vec<String> {
         self.analyze_args_searching(library, |_| true)
     }
 
-    /// [`Self::analyze_args`], with only those SystemVerilog dependencies for which `searched`
-    /// is true as `sv-libraries`.
+    /// Returns the same as [`Self::analyze_args`], but only with the SystemVerilog dependencies for
+    /// which `searched` returns `true`.
     pub fn analyze_args_searching(
         &self,
         library: LibraryId,
@@ -1281,7 +1350,8 @@ impl Project {
         options.analyze_args()
     }
 
-    /// `Library.add_vhdl_design_units`, which warns about duplicate units.
+    /// Registers the design units of a VHDL file, and warns about duplicates
+    /// (`Library.add_vhdl_design_units`).
     fn register_design_units(&mut self, id: FileId, file: &SourceFile) {
         let library = &mut self.libraries[file.library.index()];
         let mut duplicates = Vec::new();
@@ -1307,7 +1377,7 @@ impl Project {
                         .iter_mut()
                         .find(|(name, _)| *name == unit.name)
                     {
-                        // Like a Python dict, a redefinition keeps the original position.
+                        // A redefinition keeps the original position, as in the `dict` of upstream.
                         Some(std::mem::replace(previous_file, id))
                     } else {
                         architectures.push((unit.name.clone(), id));
@@ -1350,15 +1420,17 @@ impl Project {
         &self.libraries[id.index()]
     }
 
-    /// The library named `name`, as a configuration names it, compared as library names are:
-    /// basic ones case-insensitively, extended ones exactly.
+    /// The library with the name `name`, as written in a configuration.
+    ///
+    /// The case of a basic identifier doesn't matter, but that of an extended identifier does.
     pub fn find_library(&self, name: &str) -> Option<LibraryId> {
         let name = library_name::parse(name).ok()?;
         self.libraries_by_key.get(name.key()).copied()
     }
 
-    /// The library that the name `name` of a library clause or reference of the dependency scan
-    /// names, which is in lowercase ([scan key](LibraryName::scan_key)).
+    /// The library that a library clause or a reference of the dependency scan names.
+    ///
+    /// `name` is a [scan key](LibraryName::scan_key), which is in lowercase.
     pub fn find_library_reference(&self, name: &str) -> Option<LibraryId> {
         self.libraries_by_scan_key.get(name).copied()
     }
@@ -1376,26 +1448,38 @@ impl Project {
         &self.files[id.index()]
     }
 
-    /// Warnings about duplicate design units, SystemVerilog definitions, and packages, and
-    /// errors for cycles between the SystemVerilog dependencies of libraries.
+    /// The problems found in the project.
+    ///
+    /// These are warnings about duplicate design units, SystemVerilog definitions, and packages,
+    /// and errors for cycles between libraries.
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
 
-    /// Builds the dependency graph between files (`Project.create_dependency_graph`).
+    /// Builds the dependency graph between the files (`Project.create_dependency_graph`).
     ///
-    /// A SystemVerilog file depends on the files of the packages it imports or refers to and of
-    /// the interfaces it uses (`sv_analysis_dependencies`).
-    /// With `implementation_dependencies`, users of a package also depend on its body, users of
-    /// an entity on all its architectures, component instantiations on matching entities and
-    /// SystemVerilog modules in the visible libraries, and SystemVerilog instances on the
-    /// definitions and entities they name (`sv_implementation_dependencies`).
-    /// This is the graph for deciding which files a testbench needs, together with the
-    /// verification units that apply to them ([`Self::needed_files`]).
-    /// A verification unit depends on the units it inherits, on the entity of its binding and
-    /// the architecture that the binding names, or all of its architectures, and on the default
-    /// `vmode` of its library, and a configuration on the units that its `use vunit` names and
-    /// on the default `vmode` of their libraries.
+    /// The graph always contains the analysis dependencies; see the [module
+    /// documentation](self#dependencies-between-files).
+    /// Among them are those of PSL:
+    ///
+    /// - A verification unit depends on the units that it inherits, on the default `vmode` of its
+    ///   library, and on the entity that it is bound to. It also depends on the architecture that
+    ///   the binding names, or else on all architectures of the entity.
+    /// - A configuration depends on the verification units that its `use vunit` names, and on the
+    ///   default `vmode` of their libraries.
+    ///
+    /// With `implementation_dependencies`, the graph also contains the implementation dependencies:
+    ///
+    /// - The user of a package depends on the body of the package.
+    /// - An instantiation of an entity that names no architecture depends on all architectures of
+    ///   the entity.
+    /// - A component instantiation depends on the matching entities or SystemVerilog modules
+    ///   (`component_dependencies`).
+    /// - A SystemVerilog instance depends on the definitions, entities, and configurations of its
+    ///   name (`sv_implementation_dependencies`).
+    ///
+    /// This larger graph shows which files a testbench needs.
+    /// [`Self::needed_files`] uses it, and adds the verification units that apply to these files.
     pub fn dependency_graph(&self, implementation_dependencies: bool) -> DependencyAnalysis {
         let mut analysis = DependencyAnalysis {
             graph: DependencyGraph::new(),
@@ -1443,7 +1527,7 @@ impl Project {
         dependency: FileId,
         dependent: FileId,
     ) {
-        // A file in two libraries doesn't depend on itself.
+        // A file that is in two libraries doesn't depend on itself.
         if self.file(dependency).path == self.file(dependent).path {
             return;
         }
@@ -1456,7 +1540,13 @@ impl Project {
         }
     }
 
-    /// `_find_other_vhdl_design_unit_dependencies`.
+    /// Returns the files of the units that the references of a VHDL file name
+    /// (`_find_other_vhdl_design_unit_dependencies`).
+    ///
+    /// It adds an error to `diagnostics` for each entity that has several architectures, and that
+    /// the file instantiates directly without naming one.
+    /// With `implementation_dependencies`, such an instantiation depends on all architectures
+    /// instead.
     fn reference_dependencies(
         &self,
         file: &SourceFile,
@@ -1479,7 +1569,8 @@ impl Project {
                     result.extend_from_slice(found.files());
                     continue;
                 }
-                // A selected name may be a record element of an object named like a library.
+                // A selected name may also be an element of a record object that has the name of a
+                // library.
                 if !library.is_external() && reference.reference_type != ReferenceType::SelectedName
                 {
                     tracing::warn!(
@@ -1542,10 +1633,12 @@ impl Project {
         result
     }
 
-    /// The files of the default `vmode`s that apply to the verification units of `file` and to
-    /// those that its references name: of its own library if it has a verification unit other
-    /// than the default one, and of the library of each verification unit that it names
-    /// (PSL 7.2).
+    /// Returns the files of the default `vmode`s that a file depends on.
+    ///
+    /// The default `vmode` of a library applies to every verification unit of the library (PSL
+    /// 7.2).
+    /// So the file depends on the default `vmode` of its own library if it has any other
+    /// verification unit, and on that of each library with a verification unit that it names.
     fn default_vmode_dependencies(&self, file: &SourceFile) -> Vec<FileId> {
         let own = file.design_file.as_ref().is_some_and(|design_file| {
             design_file
@@ -1572,13 +1665,15 @@ impl Project {
             .collect()
     }
 
-    /// The SystemVerilog unit that `reference`, a reference into `library` without a VHDL
-    /// primary unit of its name, names through the unit's VHDL view: an entity aspect names a
-    /// definition, a use clause or a selected name a package (`doc/mixed_language.md` MX3.6,
-    /// MX10.1).
+    /// Returns the SystemVerilog unit, or the ambiguous units, that a VHDL reference into `library`
+    /// names through a view.
     ///
-    /// Like hydrolyze, it matches the reference's [spelling](VhdlReference::spelling) by
-    /// [`Self::sv_name_match`] in `library` alone.
+    /// An entity aspect names a definition, and a use clause or a selected name names a package
+    /// (`doc/mixed_language.md` MX3.6 and MX10.1).
+    /// There is no result if `library` has a VHDL primary unit of the name.
+    ///
+    /// Like hydrolyze, this function searches only `library`, and compares the
+    /// [spelling](VhdlReference::spelling) of the reference by the rule of [`Self::sv_name_match`].
     fn sv_unit_of_reference(
         &self,
         library: LibraryId,
@@ -1601,12 +1696,17 @@ impl Project {
         self.sv_name_match(&[library], &reference.spelling, space)
     }
 
-    /// The SystemVerilog units of `space` that the VHDL identifier `spelling`, as written,
-    /// matches in `libraries` (`doc/mixed_language.md` MX3.2), as hydrolyze's binding matches the
-    /// name of a component: the unit of the exact spelling in the first library that has one,
-    /// else, for a basic identifier, the only unit of any case in the first library that has any,
-    /// or all of them there if there are several.
-    /// An extended identifier matches only its exact spelling, without its backslashes.
+    /// Returns the SystemVerilog units of `space` that a VHDL identifier matches
+    /// (`doc/mixed_language.md` MX3.2).
+    ///
+    /// `spelling` is the identifier as written.
+    /// The rule is the one by which hydrolyze binds a component by its name:
+    ///
+    /// 1. A unit with exactly this spelling wins, in the first of the `libraries` that has one.
+    /// 2. Otherwise, the case of a basic identifier is ignored. The first library with matching
+    ///    units decides, and all of them are returned if there are several.
+    ///
+    /// An extended identifier matches only by the first step, without its backslashes.
     fn sv_name_match(
         &self,
         libraries: &[LibraryId],
@@ -1655,14 +1755,16 @@ impl Project {
         .in_file(&file.path)
     }
 
-    /// The files that an SV file needs for its analysis: those of the packages it imports or
-    /// refers to, and those of the interfaces it uses, searched in its library and then in the
-    /// library's SystemVerilog dependencies, in order, as hydrolyze searches them.
-    /// A package that no library of the search has as a SystemVerilog package is the first VHDL
-    /// package of the search spelled exactly so ([`Self::vhdl_package_of_sv_name`]).
+    /// Returns the files that a SystemVerilog or Verilog file needs for its analysis.
     ///
-    /// An instance name counts if the first definition of that name is an interface; the
-    /// scanner can't tell interface ports from instances.
+    /// These are the files of the packages that it imports or refers to, and of the interfaces that
+    /// it uses.
+    /// The search order is that of [`Self::sv_search`], as in hydrolyze.
+    /// If no searched library has a SystemVerilog package of the name, the name can refer to a VHDL
+    /// package ([`Self::vhdl_package_of_sv_name`]).
+    ///
+    /// The scanner can't distinguish interface ports from instances, so it lists both as instances.
+    /// Such a name counts as an interface if the first definition of this name is one.
     fn sv_analysis_dependencies(&self, file: &SourceFile) -> Vec<FileId> {
         let Some(sv_file) = &file.sv_file else {
             return Vec::new();
@@ -1693,8 +1795,8 @@ impl Project {
         packages.chain(interfaces).collect()
     }
 
-    /// The libraries that the SystemVerilog files of `library` search: the library, then its
-    /// [SystemVerilog dependencies](Library::sv_dependencies), in order.
+    /// Returns the libraries that the SystemVerilog files of `library` search, in order: the
+    /// library itself, and then its [SystemVerilog dependencies](Library::sv_dependencies).
     fn sv_search(&self, library: LibraryId) -> Vec<LibraryId> {
         let mut search = vec![library];
         for dependency in self.library(library).sv_dependencies() {
@@ -1705,11 +1807,13 @@ impl Project {
         search
     }
 
-    /// The VHDL package that an SV import or package reference `package` names through its
-    /// SystemVerilog view, searching `search` (`doc/mixed_language.md` MX10.3): none if a library
-    /// of `search` has a SystemVerilog package of the name, else the first VHDL package spelled
-    /// exactly so in `search` ([`Library::vhdl_package_by_spelling`]), with its library and
-    /// lowercase name.
+    /// Returns the VHDL package that an import or a package reference in SystemVerilog names
+    /// through a view (`doc/mixed_language.md` MX10.3).
+    ///
+    /// This is the first package in the libraries `search` with exactly this spelling
+    /// ([`Library::vhdl_package_by_spelling`]).
+    /// The result consists of its library, its lowercase name, and its file.
+    /// There is none if any of these libraries has a SystemVerilog package of the name.
     fn vhdl_package_of_sv_name(
         &self,
         search: &[LibraryId],
@@ -1728,16 +1832,20 @@ impl Project {
         })
     }
 
-    /// The implementation dependencies of an SV file: for its instances
-    /// (`_find_verilog_module_dependencies`), the first definition of each name, searched in the
-    /// file's library and then in its SystemVerilog dependencies, in order, and the first VHDL
-    /// entity or configuration whose name equals it case-insensitively, searched the same way, an
-    /// entity with its architectures, while the file of a configuration depends on those of its
-    /// entity itself; and the bodies of the VHDL packages that its imports and package references
-    /// name ([`Self::vhdl_package_of_sv_name`]).
+    /// Returns the implementation dependencies of a SystemVerilog or Verilog file
+    /// (`_find_verilog_module_dependencies`).
     ///
-    /// These are the units that hydrolyze's binding searches, so an edge exists exactly where an
-    /// instance may bind; unlike VUnit, other libraries aren't searched.
+    /// An instance depends on every unit to which it may bind:
+    ///
+    /// - the first definition of its name
+    /// - the first VHDL entity or configuration of its name, regardless of case, and all
+    ///   architectures of the entity
+    ///
+    /// The imports and package references depend on the bodies of the VHDL packages that they name
+    /// ([`Self::vhdl_package_of_sv_name`]).
+    ///
+    /// The search order is that of [`Self::sv_search`], as in the binding of hydrolyze.
+    /// Upstream searches all libraries instead.
     fn sv_implementation_dependencies(&self, file: &SourceFile) -> Vec<FileId> {
         let Some(sv_file) = &file.sv_file else {
             return Vec::new();
@@ -1764,14 +1872,16 @@ impl Project {
                 Some((library, library.instantiable_unit(&vhdl_name)?))
             }) {
                 result.push(unit.file);
-                // none for a configuration
+                // A configuration has no architectures here. Its own file depends on those of its
+                // entity.
                 result.extend(library.architectures(&vhdl_name).iter().map(|&(_, id)| id));
             }
         }
         result
     }
 
-    /// `_find_primary_secondary_design_unit_dependencies`.
+    /// Returns the files of the primary units to which the secondary units of `file` belong
+    /// (`_find_primary_secondary_design_unit_dependencies`).
     fn secondary_unit_dependencies(&self, file: &SourceFile) -> Vec<FileId> {
         let library = self.library(file.library);
         file.design_units
@@ -1793,22 +1903,25 @@ impl Project {
             .collect()
     }
 
-    /// `_find_component_design_unit_dependencies`, extended to the libraries of the visible
-    /// context and to SystemVerilog modules.
+    /// Returns the files of the entities or modules to which the component instantiations of a file
+    /// may bind (`_find_component_design_unit_dependencies`).
     ///
-    /// A component matches an entity with its simple name, together with all the entity's
-    /// architectures, in every library of [`Self::visible_libraries`]. This holds for `pkg.comp`
-    /// and `lib.pkg.comp` too, because default binding first looks for a visible entity with
-    /// the component's simple name (IEEE 1076-2008 §7.3.3 a, b). Their package and library are
-    /// visible anyway: `pkg` through a `use` clause, and `lib` through the package reference the
-    /// parser adds for `lib.pkg.comp`. Other primary units with the component's name don't
-    /// match.
-    /// Without such an entity, the component matches the SystemVerilog definitions that its
-    /// declaration's spelling matches ([`Self::component_declaration`], [`Self::sv_name_match`])
-    /// in the libraries of `use L.all` and `use L.name`, in their order, and then in the library
-    /// of the declaration, as hydrolyze's default binding searches them
-    /// (`doc/mixed_language.md` MX3.1 to MX3.3): an entity wins, and several definitions that
-    /// match only in case are all dependencies.
+    /// A component matches the entities with its simple name in all [visible
+    /// libraries](Self::visible_libraries), and the file depends on these entities and all their
+    /// architectures.
+    /// This also applies to `pkg.comp` and `lib.pkg.comp`, because the default binding first looks
+    /// for a visible entity with the simple name of the component (LRM 7.3.3).
+    /// The library of the package is visible in both cases: for `pkg`, there is a `use` clause, and
+    /// for `lib.pkg.comp`, the parser adds a package reference.
+    /// Other kinds of primary units don't match.
+    ///
+    /// Without such an entity, the component can match a SystemVerilog definition, as in the
+    /// default binding of hydrolyze (`doc/mixed_language.md` MX3.1 to MX3.3).
+    /// The [spelling in the component's declaration](Self::component_declaration) decides, by the
+    /// rule of [`Self::sv_name_match`].
+    /// The search covers the libraries of `use L.all` and `use L.name`, and then the library of the
+    /// declaration.
+    /// If several definitions match only in case, the file depends on all of them.
     fn component_dependencies(&self, file_id: FileId, file: &SourceFile) -> Vec<FileId> {
         let instantiations = file.component_instantiations();
         if instantiations.is_empty() {
@@ -1856,14 +1969,19 @@ impl Project {
         result
     }
 
-    /// The spelling of the declaration of the component that `instantiation` in `file`
-    /// instantiates, and the library of the file that declares it.
+    /// Returns the spelling of an instantiated component in its declaration, and the library of the
+    /// file with the declaration.
     ///
-    /// The declaration is searched in the package of a prefix `pkg.comp` or `lib.pkg.comp`; else
-    /// in the file itself, the files of the primary units of its secondary units, and the files
-    /// of the packages that `references`, the file's [context
-    /// references](Self::context_references), name, in order.
-    /// Without one, it is the lowercase name of the instantiation in the file's library.
+    /// For `pkg.comp` and `lib.pkg.comp`, the declaration is in the named package.
+    /// Otherwise, these files are searched, in this order:
+    ///
+    /// 1. the file itself
+    /// 2. the files of the primary units to which its secondary units belong
+    /// 3. the files of the packages in `references`, the [context
+    ///    references](Self::context_references) of the file
+    ///
+    /// If no declaration is found, the result is the lowercase name in the instantiation, and the
+    /// library of the file.
     fn component_declaration(
         &self,
         file_id: FileId,
@@ -1935,12 +2053,14 @@ impl Project {
             .unwrap_or_else(|| (instantiation.component.clone(), file.library))
     }
 
-    /// The references of the context clauses of `file`: those of the file itself, of the files
-    /// with the primary units of its secondary units, and, transitively, of the files with the
-    /// context declarations they reference, in this order.
+    /// Returns the references of the context clauses that apply to a file.
     ///
-    /// `use` clauses inside used packages don't count (IEEE 1076-2008 §12.4, NOTE 2). Like the
-    /// rest of the parser, this works per file, not per design unit.
+    /// They come from the file itself, from the files with the primary units of its secondary
+    /// units, and from the files with the context declarations that any of these reference.
+    /// The scan works per file and not per design unit, so the result contains all references of
+    /// these files.
+    ///
+    /// Context clauses of used packages don't apply (LRM 12.4, Note 2).
     fn context_references<'a>(
         &'a self,
         file_id: FileId,
@@ -1948,7 +2068,7 @@ impl Project {
     ) -> Vec<&'a VhdlReference> {
         let own_library = self.library(file.library);
         let mut reference_lists: Vec<&[VhdlReference]> = vec![&file.dependencies];
-        // The primary unit of a secondary unit is often in the file itself.
+        // The primary unit of a secondary unit is often in the same file.
         let mut visited: FxHashSet<FileId> = FxHashSet::from_iter([file_id]);
         for unit in file
             .design_units
@@ -1983,15 +2103,16 @@ impl Project {
         references
     }
 
-    /// Collects the source libraries that the [context references](Self::context_references)
-    /// `references` of a file of `library` make visible.
+    /// Returns the libraries that the [context references](Self::context_references) of a file make
+    /// visible.
     ///
-    /// The result starts with the file's own library, followed by every other non-external
-    /// library named in a package or context reference, in first-reference order.
+    /// The first one is `library`, the file's own library.
+    /// The others follow in the order of the first package or context reference that names them.
+    /// Precompiled libraries are left out.
     ///
-    /// Besides `use` clauses, package references come from `lib.pkg.comp` component
-    /// instantiations and from package instantiations. The latter don't make their library
-    /// visible, so they can add a library too many.
+    /// The result can contain a library too many.
+    /// Package instantiations also create package references, although they don't make their
+    /// library visible.
     fn visible_libraries(
         &self,
         library: LibraryId,
@@ -2015,9 +2136,12 @@ impl Project {
         libraries
     }
 
-    /// The source libraries of the use clauses `use L.all` and `use L.name` among `references`,
-    /// in their order, which a component without an entity searches for a SystemVerilog
-    /// definition (`doc/mixed_language.md` MX3.1).
+    /// Returns the libraries of the use clauses `use L.all` and `use L.name`, in the order of
+    /// `references`.
+    ///
+    /// A component without a matching entity searches them for a SystemVerilog definition
+    /// (`doc/mixed_language.md` MX3.1).
+    /// Precompiled libraries are left out.
     fn use_libraries(&self, references: &[&VhdlReference]) -> Vec<LibraryId> {
         let mut libraries = Vec::new();
         for reference in references {
@@ -2035,13 +2159,15 @@ impl Project {
         libraries
     }
 
-    /// Returns the files to compile in compile order.
+    /// Returns the files to compile, in compile order.
     ///
-    /// Without targets, these are all files. With targets, they are the targets and everything
-    /// they need, following implementation dependencies (`get_minimal_file_set_in_compile_order`),
-    /// with the verification units that apply to them ([`Self::needed_files`]).
-    /// The order comes from the dependencies without implementation dependencies, so a
-    /// dependency cycle anywhere in the project prevents ordering.
+    /// Without `targets`, these are all files.
+    /// Otherwise, they are the files that the targets need ([`Self::needed_files`]), as in
+    /// upstream's `get_minimal_file_set_in_compile_order`.
+    ///
+    /// Only the analysis dependencies determine the order.
+    /// A cycle of them anywhere in the project prevents ordering, even if the targets don't need
+    /// its files.
     pub fn compile_order(&self, targets: Option<&[FileId]>) -> CompileOrder {
         let analysis = self.dependency_graph(false);
         let mut diagnostics = analysis.diagnostics;
@@ -2062,19 +2188,24 @@ impl Project {
         CompileOrder { files, diagnostics }
     }
 
-    /// The files that `targets` need: the targets and their dependencies in `implementation`,
-    /// the graph of [`Self::dependency_graph`] with implementation dependencies, and the files of
-    /// the verification units that apply to them, with their dependencies.
+    /// Returns the files that `targets` need.
     ///
-    /// Nothing depends on a verification unit, so its file joins by these rules:
+    /// `implementation` is the graph of [`Self::dependency_graph`] with implementation
+    /// dependencies.
+    /// The result contains the targets and all their dependencies in this graph.
     ///
-    /// - a unit whose header binds it to a design unit of a needed file, an entity, or an
-    ///   architecture if the binding names one, unless `automatic_vunits` is `false` (the run
-    ///   option `no-vunits` of every run);
-    /// - the default `vmode` of each library with a needed file.
+    /// It also contains the files of the verification units that apply to these files, with their
+    /// dependencies.
+    /// No file depends on a verification unit just because the unit is bound to it, so these units
+    /// are found by rules of their own:
     ///
-    /// The units that a needed unit inherits, and those that the `use vunit` of a needed
-    /// configuration names, are dependencies of its file.
+    /// - A verification unit applies if its header binds it to an architecture or an entity in a
+    ///   needed file. The rule is off if `automatic_vunits` is `false`; see
+    ///   [`VunitSelection::automatic`](crate::compile::VunitSelection::automatic).
+    /// - The default `vmode` of a library applies if any file of the library is needed.
+    ///
+    /// The verification units that these units inherit, and those that the `use vunit` of a
+    /// configuration names, are ordinary dependencies in the graph.
     pub fn needed_files(
         &self,
         implementation: &DependencyGraph<FileId>,
@@ -2112,8 +2243,10 @@ impl Project {
         }
     }
 
-    /// The bound verification units: the file of each, with the file of the design unit that
-    /// its header binds it to, the architecture if the binding names one, else the entity.
+    /// Returns the files of all bound verification units, each with the file of the design unit
+    /// that it is bound to.
+    ///
+    /// This design unit is the architecture that the binding names, or else the entity.
     fn vunit_bindings(&self) -> Vec<(FileId, FileId)> {
         let mut bindings = Vec::new();
         for (id, file) in self.files() {
@@ -2149,7 +2282,7 @@ impl Project {
         bindings
     }
 
-    /// An error listing the files of a dependency cycle.
+    /// Returns the error for a dependency cycle, which lists the files of the cycle.
     pub fn circular_dependency(&self, cycle: &CircularDependency<FileId>) -> Diagnostic {
         let path: Vec<&str> = cycle
             .path
@@ -2165,7 +2298,7 @@ impl Project {
     }
 }
 
-/// `VHDLSourceFile._find_design_units`.
+/// Returns the design units of a parsed file (`VHDLSourceFile._find_design_units`).
 fn design_units_of(design_file: &VhdlDesignFile) -> Vec<DesignUnit> {
     let primary = |name: &str, spelling: &str, kind, range| DesignUnit {
         name: name.to_owned(),
@@ -2234,10 +2367,17 @@ fn design_units_of(design_file: &VhdlDesignFile) -> Vec<DesignUnit> {
     units
 }
 
-/// `VHDLSourceFile._find_dependencies`: `work` becomes the file's library, `library_name`, its
-/// [scan key](LibraryName::scan_key) like the other references, configurations reference
-/// all architectures of their entity, and verification units the entity of their binding and its
-/// architecture, or all its architectures, whose declarations their analysis sees.
+/// Returns the references of a parsed file (`VHDLSourceFile._find_dependencies`).
+///
+/// `library_name` is the [scan key](LibraryName::scan_key) of the file's library, and replaces
+/// `work`.
+///
+/// Two kinds of units get an additional reference to an entity:
+///
+/// - A configuration refers to its entity and all its architectures.
+/// - A bound verification unit refers to the entity of its binding, and to the architecture that
+///   the binding names. If it names none, the unit refers to all architectures, because its
+///   analysis uses the one that was analyzed last.
 fn dependencies_of(design_file: &VhdlDesignFile, library_name: &str) -> Vec<VhdlReference> {
     let mut references: Vec<VhdlReference> = design_file
         .references
