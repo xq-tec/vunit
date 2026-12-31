@@ -124,6 +124,7 @@ use crate::dependency_graph::CircularDependency;
 use crate::dependency_graph::DependencyGraph;
 use crate::diagnostics::AnalysisReport;
 use crate::diagnostics::Diagnostic;
+use crate::diagnostics::INTERNAL_ERROR;
 use crate::diagnostics::ReportLine;
 use crate::diagnostics::Severity;
 use crate::discovery::Discovery;
@@ -1892,6 +1893,7 @@ impl<'a> BatchOutput<'a> {
     /// [`crate::crash`].
     /// The message of the crash is then also added to the files with errors of their own, because
     /// otherwise nobody would see it if every file has one.
+    /// It has the code [`INTERNAL_ERROR`].
     fn finish(mut self, result: &io::Result<process::Outcome>) -> Vec<FileResult> {
         let first = self.files[0];
         let reported_errors = self.diagnostics.iter().any(|file| has_errors(file));
@@ -1933,7 +1935,11 @@ impl<'a> BatchOutput<'a> {
             } else if let Some(message) = &failure
                 && (crashed || !has_errors(&file_diagnostics))
             {
-                file_diagnostics.push(Diagnostic::error(message.clone()).in_file(&file.path));
+                let mut diagnostic = Diagnostic::error(message.clone()).in_file(&file.path);
+                if crashed {
+                    diagnostic = diagnostic.with_code(INTERNAL_ERROR);
+                }
+                file_diagnostics.push(diagnostic);
                 FileStatus::Failed
             } else if has_errors(&file_diagnostics) {
                 FileStatus::Failed

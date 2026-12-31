@@ -39,6 +39,7 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use libtest_mimic::Arguments;
 use libtest_mimic::Trial;
+use risim_vunit_frontend::INTERNAL_ERROR;
 use risim_vunit_frontend::builtins;
 use risim_vunit_frontend::compile;
 use risim_vunit_frontend::compile::CompileContext;
@@ -1175,6 +1176,7 @@ async fn a_crash_of_the_analyzer_is_an_internal_error() {
         );
         let diagnostics = run.report.diagnostics.values().next().expect("diagnostics");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code.as_deref(), Some(INTERNAL_ERROR));
         let message = &diagnostics[0].message;
         assert!(message.starts_with("risim analyze crashed ("), "{message}");
         assert!(message.contains(text), "{message}");

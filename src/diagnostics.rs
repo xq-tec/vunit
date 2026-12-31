@@ -86,6 +86,11 @@ pub struct Range {
     pub end: Position,
 }
 
+/// The [`Diagnostic::code`] of an error that a crash of the analyzer has caused.
+///
+/// The cause is then a bug in the analyzer and not in the sources.
+pub const INTERNAL_ERROR: &str = "internal-error";
+
 /// A message about a file, or about the project as a whole.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Diagnostic {
@@ -100,6 +105,8 @@ pub struct Diagnostic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
     /// The analyzer's code, such as `type-mismatch`; `None` for checks of this crate.
+    ///
+    /// The only code that this crate itself sets is [`INTERNAL_ERROR`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// Whether the diagnostic is *relaxable*, which means that relaxed mode reports it as a warning
@@ -167,7 +174,7 @@ impl Diagnostic {
         self
     }
 
-    /// Sets the analyzer's code.
+    /// Sets the [code](Self::code).
     #[must_use]
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         self.code = Some(code.into());

@@ -56,6 +56,7 @@ use nix::sys::signal::Signal;
 use crate::bug::bug;
 use crate::digest::for_each_line;
 use crate::runner::summary;
+use crate::runner::summary::SummaryEnd;
 use crate::spans::spawn_blocking;
 
 /// The start of the first line of a report of an internal error.
@@ -198,6 +199,23 @@ pub struct SimulatorProcess {
 }
 
 impl SimulatorProcess {
+    /// Examines the simulator like [`Self::examine`], and returns whether an internal error of riSim
+    /// ended its run.
+    ///
+    /// This is also the case without a crash if the run summary says so.
+    pub async fn had_internal_error(&self, status: ExitStatus) -> bool {
+        if self.examine(status).await.is_some() {
+            return true;
+        }
+        let summary_file = self.summary_file.clone();
+        spawn_blocking(move || {
+            summary::read(&summary_file)
+                .is_some_and(|summary| matches!(summary.end, SummaryEnd::InternalError { .. }))
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Examines the simulator after it ended with `status`, and logs the cause if it isn't regular.
     ///
     /// Returns the crash if it has crashed because of an internal error.

@@ -337,11 +337,11 @@ The log has a message for each crash.
 - If a simulator crashes after its testcase has ended, because it was held at its end, only the record and the log show this, and the result stays the same.
 - An internal error that the process has reported itself explains only exit code 101 and an abort, with which a panic ends.
   After any other signal, there is a second record, because the process may have continued after the first error.
-- After a crash of the analyzer, all files of the call have failed, and have the error "risim analyze crashed" in addition to their own errors.
+- After a crash of the analyzer, all files of the call have failed, and have the error "risim analyze crashed" with the code `internal-error` (`INTERNAL_ERROR`) in addition to their own errors.
 - If the process was killed, for example by the OOM killer, or couldn't allocate memory, this is only logged with `error!`.
 
-A caller that starts simulators itself or takes over held ones, as riSim's hub does, uses `SimulatorProcess::examine`.
-It must not call this function for a process that it has ended itself.
+A caller that starts simulators itself or takes over held ones, as riSim's hub does, uses `SimulatorProcess::examine`, or `SimulatorProcess::had_internal_error` if it also wants to know about an internal error without a crash.
+It must not call these functions for a process that it has ended itself.
 
 ## Building
 
