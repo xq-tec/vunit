@@ -803,14 +803,46 @@ fn summaries_of_other_versions_exist() {
     let temp = TempRoot::new();
     let path = temp.write("newer.json", r#"{"version": 1000, "end": 1}"#);
     assert!(summary::exists(&path));
-    assert!(!summary::is_unfinished(&path));
     assert_eq!(summary::read(&path), None);
 
     let damaged = temp.write("damaged.json", r#"{"version": 3, "#);
     assert!(!summary::exists(&damaged));
     let unfinished = temp.write("full_disk.json.tmp", "").with_extension("");
     assert!(!summary::exists(&unfinished));
-    assert!(summary::is_unfinished(&unfinished));
+}
+
+/// A summary explains exit code 101, but the exit code of a fatal error on Windows only if it has
+/// the same status.
+///
+/// If the status is unknown, every code is explained.
+#[test]
+fn summaries_explain_exit_codes() {
+    const ACCESS_VIOLATION: i32 = 0xC000_0005_u32.cast_signed();
+    let temp = TempRoot::new();
+    let missing = temp.root.join("missing.json");
+    let damaged = temp.write("damaged.json", r#"{"version": 3, "#);
+    let passed = temp.write("passed.json", r#"{"version": 3, "status": 0}"#);
+    let requested = temp.write(
+        "requested.json",
+        format!(r#"{{"version": 3, "status": {ACCESS_VIOLATION}}}"#),
+    );
+    let without_status = temp.write("newer.json", r#"{"version": 1000}"#);
+    let unfinished = temp.write("full_disk.json.tmp", "").with_extension("");
+    for (path, panic, access_violation) in [
+        (&missing, false, false),
+        (&damaged, false, false),
+        (&passed, true, false),
+        (&requested, true, true),
+        (&without_status, true, true),
+        (&unfinished, true, true),
+    ] {
+        assert_eq!(summary::explains(path, 101), panic, "{path}");
+        assert_eq!(
+            summary::explains(path, ACCESS_VIOLATION),
+            access_violation,
+            "{path}"
+        );
+    }
 }
 
 #[test]

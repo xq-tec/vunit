@@ -15,10 +15,19 @@
 //! - The parent didn't end it. The callers check this, because only they know it.
 //! - Its exit status is that of a panic or of a fatal error, such as `SIGSEGV`; see
 //!   `abnormal_end`.
-//! - It is the analyzer, or it is risim-runner and hasn't written a run summary.
-//!   The design can end risim-runner with any exit code, for example with `std.env.finish(101)`, but
-//!   then there is a summary.
+//! - The design hasn't requested the exit status.
+//!   It can end risim-runner with any exit code, for example with `std.env.finish(101)`, but then
+//!   risim-runner has written a run summary; see `runner::summary::explains`.
+//!   A summary doesn't explain a signal, because a design can't request one.
 //!   `risim analyze` never uses such an exit code itself, even if it reports errors.
+//!
+//! A simulator can therefore also crash after its run summary: while it exits, or while it is held
+//! at its end, for example during a rewind.
+//! If its test has already ended, the result of the test stays the same.
+//!
+//! A report explains only the ends that a panic can have: exit code 101 and an abort.
+//! After any other signal, there is an internal error in addition, because the report can be that of
+//! an earlier `bug!`, after which the process has continued.
 //!
 //! Two kinds of ends have an external cause, and are only logged with `error!`:
 //!
@@ -30,7 +39,7 @@
 //! testcases usually have the same cause.
 //! Its log has a message for each crash, with the output file and the end of the output.
 //!
-//! riSim's hub also uses this module, for its standalone runs.
+//! riSim's hub also uses this module, for its standalone runs and for held simulators.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -40,6 +49,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 
 use camino::Utf8Path;
+use camino::Utf8PathBuf;
 #[cfg(unix)]
 use nix::sys::signal::Signal;
 use tokio::task;
@@ -113,48 +123,18 @@ pub struct Crash {
 }
 
 impl ChildProcess<'_> {
-    /// Examines a simulator that ended with `status`, although the caller didn't end it, and logs
-    /// the cause if it isn't regular.
-    ///
-    /// Returns the crash if it has crashed because of an internal error.
-    /// `summary_file` is the file into which it should have written its run summary.
-    pub async fn examine_simulator(
-        &self,
-        status: ExitStatus,
-        summary_file: &Utf8Path,
-    ) -> Option<Crash> {
-        abnormal_end(status)?;
-        // The output can be large, so reading it must not block the runtime.
-        let summary_file = summary_file.to_owned();
-        let output_file = self.output_file.to_owned();
-        let has_exit_code = status.code().is_some();
-        let output = task::spawn_blocking(move || {
-            // If the summary couldn't be written, for example to a full disk, the design can still
-            // have requested the exit code.
-            let ended_itself = summary::exists(&summary_file)
-                || (has_exit_code && summary::is_unfinished(&summary_file));
-            (!ended_itself).then(|| ProcessOutput::read(&output_file))
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::info!(%error, "reading the output panicked; see the internal error");
-            Some(ProcessOutput::default())
-        });
-        if output.is_none() && !has_exit_code {
-            tracing::info!(
-                subject = self.subject, output_file = %self.output_file,
-                "{} ended after its run summary ({status})", self.name,
-            );
-        }
-        self.examine(status, &output?)
-    }
-
     /// Examines a process that ended with `status` and wrote `output`, although the caller didn't
     /// end it, and logs the cause if it isn't regular.
     ///
     /// Returns the crash if it has crashed because of an internal error.
-    /// If the process is a simulator, the caller has checked that there is no run summary.
     pub(crate) fn examine(&self, status: ExitStatus, output: &ProcessOutput) -> Option<Crash> {
+        self.examine_at(status, output, "")
+    }
+
+    /// Does the work of [`Self::examine`].
+    ///
+    /// `when` says when the process ended, as a continuation of a message, or is empty.
+    fn examine_at(&self, status: ExitStatus, output: &ProcessOutput, when: &str) -> Option<Crash> {
         let Self {
             name,
             subject,
@@ -169,22 +149,22 @@ impl ChildProcess<'_> {
         if abnormal_end(status)? == AbnormalEnd::Killed {
             tracing::error!(
                 subject, command, %directory, %output_file,
-                "{name} was killed ({status})",
+                "{name} was killed{when} ({status})",
             );
             return None;
         }
         match &output.explanation {
-            Some(Explanation::Reported { record }) => {
+            Some(Explanation::Reported { record }) if ends_after_panic(status) => {
                 tracing::info!(
                     subject, %output_file,
-                    "{name} crashed ({status}); see its internal error",
+                    "{name} crashed{when} ({status}); see its internal error",
                 );
                 Some(crash(record.as_ref()))
             },
             Some(Explanation::OutOfMemory) if has_aborted(status) => {
                 tracing::error!(
                     subject, command, %directory, %output_file,
-                    "{name} couldn't allocate memory ({status})",
+                    "{name} couldn't allocate memory{when} ({status})",
                 );
                 None
             },
@@ -192,11 +172,70 @@ impl ChildProcess<'_> {
                 let last_lines = output.last_lines();
                 bug!(
                     crash = true, subject, command, %directory, %output_file, last_lines,
-                    "{name} crashed ({status})",
+                    "{name} crashed{when} ({status})",
                 );
                 Some(crash(None))
             },
         }
+    }
+}
+
+/// A simulator whose end is examined, even if its run has ended long before.
+#[derive(Debug, Clone)]
+pub struct SimulatorProcess {
+    /// Like [`ChildProcess::name`].
+    pub name: &'static str,
+    /// Like [`ChildProcess::subject`].
+    pub subject: String,
+    /// Like [`ChildProcess::command`].
+    pub command: String,
+    /// The working directory.
+    pub directory: Utf8PathBuf,
+    /// The file with its stdout and stderr.
+    pub output_file: Utf8PathBuf,
+    /// The file into which it writes its run summary.
+    pub summary_file: Utf8PathBuf,
+}
+
+impl SimulatorProcess {
+    /// Examines the simulator after it ended with `status`, and logs the cause if it isn't regular.
+    ///
+    /// Returns the crash if it has crashed because of an internal error.
+    /// The caller must not have ended the simulator, and must call this function only once.
+    /// The output file must still be that of this simulator.
+    pub async fn examine(&self, status: ExitStatus) -> Option<Crash> {
+        abnormal_end(status)?;
+        // The output can be large, so reading it must not block the runtime.
+        let summary_file = self.summary_file.clone();
+        let output_file = self.output_file.clone();
+        let ended = task::spawn_blocking(move || {
+            let requested = status
+                .code()
+                .is_some_and(|code| summary::explains(&summary_file, code));
+            (!requested).then(|| {
+                let output = ProcessOutput::read(&output_file);
+                (output, summary::exists(&summary_file))
+            })
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::info!(%error, "reading the output panicked; see the internal error");
+            Some((ProcessOutput::default(), false))
+        });
+        let (output, has_summary) = ended?;
+        let when = if has_summary {
+            " after its run summary"
+        } else {
+            ""
+        };
+        ChildProcess {
+            name: self.name,
+            subject: &self.subject,
+            command: &self.command,
+            directory: &self.directory,
+            output_file: &self.output_file,
+        }
+        .examine_at(status, &output, when)
     }
 }
 
@@ -249,6 +288,13 @@ fn has_aborted(status: ExitStatus) -> bool {
         return true;
     }
     status.code() == Some(ABORT_EXIT_CODE)
+}
+
+/// Returns whether `status` is one with which a Rust program ends after a panic.
+///
+/// It exits with [`PANIC_EXIT_CODE`], or aborts if the panic can't unwind.
+fn ends_after_panic(status: ExitStatus) -> bool {
+    status.code() == Some(PANIC_EXIT_CODE) || has_aborted(status)
 }
 
 /// Returns whether `line` is the message with which Rust aborts a process that can't allocate
@@ -472,12 +518,15 @@ mod tests {
             directory: Utf8Path::new("/ws"),
             output_file: Utf8Path::new("/ws/output.txt"),
         };
-        let examine = |signal: Signal, lines: &[&str]| {
+        let examine_status = |status: ExitStatus, lines: &[&str]| {
             let mut output = ProcessOutput::default();
             for line in lines {
                 output.push(line);
             }
-            child.examine(ExitStatus::from_raw(signal as i32), &output)
+            child.examine(status, &output)
+        };
+        let examine = |signal: Signal, lines: &[&str]| {
+            examine_status(ExitStatus::from_raw(signal as i32), lines)
         };
         let report = [
             "riSim internal error: panicked",
@@ -494,12 +543,22 @@ mod tests {
         assert_eq!(examine(Signal::SIGABRT, &out_of_memory), None);
         assert_eq!(examine(Signal::SIGKILL, &[]), None);
 
+        assert_eq!(
+            examine_status(ExitStatus::from_raw(PANIC_EXIT_CODE << 8), &report),
+            Some(Crash {
+                status: "exit status: 101".to_owned(),
+                record: Some("/store/a.json".to_owned()),
+            })
+        );
+
         let unexplained = |lines: &[&str]| {
             let payload = std::panic::catch_unwind(|| examine(Signal::SIGSEGV, lines)).unwrap_err();
             payload.downcast_ref::<String>().unwrap().clone()
         };
         // A failed allocation aborts the process, so it doesn't explain another signal.
         unexplained(&out_of_memory);
+        // Neither does the report of an earlier internal error, after which the process continued.
+        unexplained(&report);
         let message = unexplained(&["loading"]);
         assert!(
             message.starts_with(

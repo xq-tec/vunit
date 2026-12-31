@@ -114,8 +114,8 @@ use tokio_util::sync::CancellationToken;
 use crate::compile;
 use crate::configuration::Configuration;
 use crate::configuration::directory_generic;
-use crate::crash::ChildProcess;
 use crate::crash::Crash;
+use crate::crash::SimulatorProcess;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::Severity;
 use crate::digest::DigestEnd;
@@ -1169,6 +1169,7 @@ async fn run_locked(
             test: test.name.clone(),
             workspace_root: Some(context.workspace_root.clone()),
             process: handover.process,
+            simulator: handover.simulator,
             guard: handover.guard,
             threads: permit.into_budget_permit(),
         });
@@ -1413,7 +1414,9 @@ async fn execute(
     };
     let (exit_success, crash, handover) = match end {
         SimulatorEnd::Exited(status) => {
-            let crash = examine_end(test, context, &seed.value, status).await;
+            let crash = simulator_process(test, context, &seed.value)
+                .examine(status)
+                .await;
             (status.success(), crash, None)
         },
         SimulatorEnd::Held { success, handover } => (success, None, Some(*handover)),
@@ -1439,33 +1442,27 @@ async fn execute(
     }
 }
 
-/// Returns the crash of the simulator if it ended with `status` because of an internal error, and
-/// reports it if the simulator hasn't done so itself.
+/// Returns the description of the simulator of `test` for examining its end.
 ///
 /// `seed` is the seed of the run.
-async fn examine_end(
+fn simulator_process(
     test: &PlannedTest,
     context: &SimulationContext,
     seed: &str,
-    status: ExitStatus,
-) -> Option<Crash> {
-    if status.success() {
-        return None;
-    }
+) -> SimulatorProcess {
     // Without the options of the lease, the command also works outside of the application that
     // granted the lease.
     let command = test
         .batch_command(&context.simulator, seed, &context.run_defaults)
         .unwrap_or_default();
-    ChildProcess {
+    SimulatorProcess {
         name: "the simulator of a testcase",
-        subject: &test.name,
-        command: &process::shell_command(&command),
-        directory: &context.workspace_root,
-        output_file: &test.paths.output_file,
+        subject: test.name.clone(),
+        command: process::shell_command(&command),
+        directory: context.workspace_root.clone(),
+        output_file: test.paths.output_file.clone(),
+        summary_file: test.paths.summary_file.clone(),
     }
-    .examine_simulator(status, &test.paths.summary_file)
-    .await
 }
 
 /// The result of [`execute`].
@@ -1496,6 +1493,7 @@ enum SimulatorEnd {
 /// A simulator that is held at its end, with the guard of its lease.
 struct Handover {
     process: Process,
+    simulator: SimulatorProcess,
     guard: Box<dyn Any + Send>,
 }
 
@@ -1551,6 +1549,7 @@ async fn run_simulator(
             success: status == 0,
             handover: Box::new(Handover {
                 process,
+                simulator: simulator_process(test, context, &seed.value),
                 guard: lease.guard,
             }),
         },

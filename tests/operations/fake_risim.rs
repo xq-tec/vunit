@@ -61,6 +61,7 @@
 //!   `simend <testcase>`, and sleep for an hour.
 //! - `no-wave`: don't write the wave file.
 //! - `summary <json>`: write `json` as the run summary into the file of the key `summary-path`.
+//! - `abort-at-exit`: abort the process after writing all files, instead of exiting.
 //! - `unfinished-summary`: write only the start of a run summary, into the temporary file next to
 //!   the one of the key `summary-path`, as if the disk were full.
 
@@ -348,6 +349,7 @@ fn simulate(options: &str) -> ExitCode {
     let mut suite_done = true;
     let mut hold = false;
     let mut wave = true;
+    let mut abort_at_exit = false;
     let mut summary = None;
     for directive in directives.lines().filter_map(|line| {
         let (testcase, directive) = line.split_once('\t')?;
@@ -362,6 +364,7 @@ fn simulate(options: &str) -> ExitCode {
             "no-results" => results = false,
             "hold" => hold = true,
             "no-wave" => wave = false,
+            "abort-at-exit" => abort_at_exit = true,
             "summary" => summary = Some(argument.to_owned()),
             "unfinished-summary" => {
                 let path = options["summary-path"].as_str().expect("a summary path");
@@ -398,6 +401,9 @@ fn simulate(options: &str) -> ExitCode {
         && let Some(path) = options["summary-path"].as_str()
     {
         fs::write(path, summary).expect("write the run summary");
+    }
+    if abort_at_exit {
+        process::abort();
     }
     if hold {
         log(&format!("held {name} {code}"));

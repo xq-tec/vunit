@@ -203,28 +203,56 @@ pub(crate) fn read(path: &Utf8Path) -> Option<RunSummary> {
 /// Returns whether the simulator has written a summary to `path`, even one of a version that
 /// [`read`] can't read.
 pub(crate) fn exists(path: &Utf8Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| serde_json::from_slice::<Version>(&bytes).is_ok())
+    read_header(path).is_some()
+}
+
+/// Returns whether the summary at `path` shows that the design has requested the exit code `code`,
+/// although this is the exit code of a crash.
+///
+/// The design can request the exit code 101 in any run, also in one that was rewound after its
+/// summary.
+/// Every summary therefore explains this code.
+/// On Windows, a design can also request the negative exit codes of fatal errors, but it has no
+/// reason to do so.
+/// A summary explains them only if it contains the same status.
+///
+/// If the simulator couldn't finish its summary, the requested exit code is unknown, so this
+/// explains every code.
+pub(crate) fn explains(path: &Utf8Path, code: i32) -> bool {
+    read_header(path).map_or_else(
+        || is_unfinished(path),
+        |header| code >= 0 || header.status.is_none_or(|status| status == code),
+    )
 }
 
 /// Returns whether the simulator has started to write a summary to `path`, but couldn't finish it,
 /// for example because the disk is full.
 ///
 /// The simulator first writes the summary to `<path>.tmp`, and leaves this file there if it fails.
-pub(crate) fn is_unfinished(path: &Utf8Path) -> bool {
+fn is_unfinished(path: &Utf8Path) -> bool {
     Utf8PathBuf::from(format!("{path}.tmp")).exists()
 }
 
-/// The version of a summary, which every version of the format has.
+/// Reads the header of the summary at `path`, or returns `None` if there is no summary.
+fn read_header(path: &Utf8Path) -> Option<Header> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The part of a summary that is read for every version of the format.
 #[derive(Deserialize)]
-struct Version {
+struct Header {
     version: u32,
+    /// The exit status, like [`RunSummary::status`].
+    #[serde(default)]
+    status: Option<i32>,
 }
 
 /// Parses the contents of a summary, with the same result as [`read`].
 fn parse(bytes: &[u8], path: &Utf8Path) -> Option<RunSummary> {
-    match serde_json::from_slice::<Version>(bytes) {
-        Ok(Version { version }) if version == SUMMARY_VERSION => {},
-        Ok(Version { version }) => {
+    match serde_json::from_slice::<Header>(bytes) {
+        Ok(Header { version, .. }) if version == SUMMARY_VERSION => {},
+        Ok(Header { version, .. }) => {
             tracing::debug!(%path, version, "a run summary of an unknown version");
             return None;
         },

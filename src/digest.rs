@@ -24,10 +24,11 @@
 //!
 //! # Without a run summary
 //!
-//! After a crash or a kill, there is no summary, and the whole digest is read from the lines of
-//! `output.txt`.
+//! After a crash or a kill during the simulation, there is no summary, and the whole digest is read
+//! from the lines of `output.txt`.
 //! The only exception is the end of a crash, which is [`DigestEnd::InternalError`]; see
 //! [`crate::crash`].
+//! A crash after the summary replaces only the end that the summary has.
 //! Two kinds of lines matter: the reports of the simulator, and VUnit's log entries.
 //!
 //! The simulator prints its reports in two forms:
@@ -514,7 +515,7 @@ fn apply_summary(digest: &mut TestDigest, summary: &RunSummary) {
         SummaryEnd::Error => DigestEnd::Error,
         SummaryEnd::InternalError { record } => DigestEnd::InternalError {
             record: record.clone(),
-            // The simulator has written a summary, so it hasn't crashed.
+            // `record_result` in the module `runner` adds a crash after the summary.
             crash: None,
         },
     });

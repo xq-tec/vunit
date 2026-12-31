@@ -159,6 +159,10 @@ fn main() -> ExitCode {
             a_crash_of_the_simulator_is_an_internal_error,
         ),
         trial(
+            "a_crash_after_the_run_summary_is_an_internal_error",
+            a_crash_after_the_run_summary_is_an_internal_error,
+        ),
+        trial(
             "a_reported_crash_is_no_new_internal_error",
             a_reported_crash_is_no_new_internal_error,
         ),
@@ -2369,6 +2373,40 @@ async fn a_crash_of_the_simulator_is_an_internal_error() {
     assert!(error.contains("\\nloading\""), "{error}");
 }
 
+/// A simulator that crashes while it exits fails its test, although its run summary says that the
+/// simulation has passed.
+///
+/// The digest and the result keep the rest of the summary.
+async fn a_crash_after_the_run_summary_is_an_internal_error() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let test = "lib.tb_tests.pass";
+    let summary = json!({
+        "version": 3,
+        "status": 0,
+        "end": {"kind": "finished", "status": 0},
+        "counts": {"note": 0, "warning": 7, "error": 0, "failure": 0},
+        "skipped": {"constructs": [{"kind": "checker", "count": 1}], "text": "1 checker"},
+    });
+    workspace.sim_directive(test, &format!("summary {summary}"));
+    workspace.sim_directive(test, "abort-at-exit");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let run = workspace.simulate(&[(test, false)], &results).await;
+    assert_eq!(run.outcomes(), [(test, TestOutcome::Failed)]);
+    let result = results.snapshot()[test].clone();
+    assert!(result.skipped.is_some());
+    let digest = result.digest.expect("a digest");
+    assert_eq!(digest.counts.warning, 7);
+    let (record, _) = crash_of(digest.end);
+    assert_eq!(record, None);
+    let errors = workspace.take_internal_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains(" the simulator of a testcase crashed after its run summary ("),
+        "{errors:?}"
+    );
+}
+
 /// If the simulator has reported its internal error itself, the digest names the record, and the
 /// crash isn't reported again.
 async fn a_reported_crash_is_no_new_internal_error() {
@@ -2391,10 +2429,10 @@ async fn a_reported_crash_is_no_new_internal_error() {
     assert_eq!(workspace.take_internal_errors(), Vec::<String>::new());
 }
 
-/// A simulator that ends abnormally isn't an internal error if it was canceled, has written a run
-/// summary, or couldn't allocate memory.
+/// A simulator that ends abnormally isn't an internal error if it was canceled, has requested its
+/// exit code, or couldn't allocate memory.
 ///
-/// The run summary counts even if this version can't read it, or if the simulator couldn't write
+/// The run summary shows that it has requested the exit code, even if this version can't read it, or if the simulator couldn't write
 /// all of it.
 async fn an_end_with_an_external_cause_is_no_internal_error() {
     let mut workspace = Workspace::new().await;

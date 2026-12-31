@@ -78,6 +78,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 
+use crate::crash::SimulatorProcess;
 use crate::process::Process;
 use crate::runner::SimulationEvent;
 use crate::runner::SimulationEvents;
@@ -507,6 +508,10 @@ pub trait LeaseProvider: Send + Sync + fmt::Debug {
     /// The test still holds its testcase lock at this point, so no other run of the testcase can
     /// start.
     ///
+    /// If the process ends without being ended by the provider, the provider should call
+    /// [`SimulatorProcess::examine`], because the test no longer notices a crash.
+    /// It must do so before `release_held` returns, because the next run overwrites the output.
+    ///
     /// The default implementation terminates the process.
     fn adopt(&self, mut held: HeldRunner) {
         tokio::spawn(async move {
@@ -543,6 +548,9 @@ pub struct HeldRunner {
     pub workspace_root: Option<Utf8PathBuf>,
     /// The running simulator.
     pub process: Process,
+    /// The description of the simulator, with which the provider examines its end; see
+    /// [`LeaseProvider::adopt`].
+    pub simulator: SimulatorProcess,
     /// The guard of the test's lease ([`Lease::guard`]).
     pub guard: Box<dyn Any + Send>,
     /// The thread of the budget that the held runner occupies.
