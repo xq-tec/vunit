@@ -985,7 +985,7 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
             // A test whose task panicked keeps the outcome `Failed`. Listeners still have to see
             // that it finished.
             Err(error) => {
-                tracing::error!(%error, "simulation task failed");
+                tracing::info!(%error, "a simulation task panicked; see the internal error");
                 if let Some(&index) = task_indices.get(&error.id()) {
                     context.emit(SimulationEvent::TestFinished {
                         name: outcomes[index].0.clone(),

@@ -295,6 +295,17 @@ To share the budget with the testcases, it uses `Runtime::simulation_limit` and 
 
 The `threads` module documents the rules.
 
+## Logging
+
+The crate logs through `tracing`, and leaves it to the caller to install a subscriber.
+
+- `error!` and `warn!` are for external conditions, such as a file that can't be read.
+- `bug!` in the module `bug` is for errors of the crate itself, that is, for a state that its logic excludes.
+  It creates an event at level ERROR with the target `internal_error`, for which riSim stores a record.
+  The process continues after the macro, so the code must still handle the situation.
+
+In a debug build, `bug!` panics if the thread has no subscriber, so that a unit test fails if it reaches one.
+
 ## Building
 
 The OSVVM submodule is needed:

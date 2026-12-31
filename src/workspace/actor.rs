@@ -41,6 +41,7 @@ use super::loader::Loader;
 use super::loader::Model;
 use super::operation::Operation;
 use super::reopen_output;
+use crate::bug::bug;
 use crate::builtins;
 use crate::compile;
 use crate::compile::CompileContext;
@@ -582,7 +583,7 @@ impl Actor {
             return;
         };
         let mut state = self.compile_state.take().unwrap_or_else(|| {
-            tracing::error!("no compile state; loading it again");
+            bug!("no compile state; loading it again");
             CompileState::load(&self.layout)
         });
         let cancel = self.operations_cancel.child_token();
@@ -713,7 +714,7 @@ impl Actor {
 
     async fn handle_compile_done(&mut self, result: Option<Box<(CompileState, CompileReport)>>) {
         let Some(running) = self.running_compile.take() else {
-            tracing::error!("a compile ended that wasn't running");
+            bug!("a compile ended that wasn't running");
             return;
         };
         let success = if let Some(result) = result {
@@ -723,7 +724,7 @@ impl Actor {
             self.plan_diagnostics = report.project_diagnostics;
             report.status == CompileStatus::Succeeded && !running.cancel.is_cancelled()
         } else {
-            tracing::error!(root = %self.root, "the compile task panicked");
+            tracing::info!(root = %self.root, "the compile task panicked; see the internal error");
             // The compile may already have analyzed files that the stored state doesn't know about,
             // and may have made their dependents obsolete.
             // Only an empty state is safe; it causes everything to be compiled again.
@@ -866,7 +867,7 @@ impl Actor {
 
     fn handle_simulation_event(&mut self, id: u64, event: SimulationEvent) {
         let Some(simulation) = self.simulations.get_mut(&id) else {
-            tracing::error!(id, "an event of an unknown simulation");
+            bug!(id, "an event of an unknown simulation");
             return;
         };
         match event {
@@ -951,7 +952,7 @@ impl Actor {
             return;
         };
         if !simulation.finished {
-            tracing::error!(root = %self.root, "a simulation task panicked");
+            tracing::info!(root = %self.root, "a simulation task panicked; see the internal error");
             self.results_dirty = true;
             self.emit(WorkspaceEventKind::SimulationFinished {
                 tags: simulation.tags,
@@ -1027,7 +1028,9 @@ impl Actor {
                 .await;
         match result {
             Ok(loaded) => self.apply_loaded(loaded),
-            Err(error) => tracing::error!(%error, "loading the project failed"),
+            Err(error) => {
+                tracing::info!(%error, "loading the project panicked; see the internal error");
+            },
         }
     }
 

@@ -35,7 +35,9 @@
 //! - [`store`] manages the `risim-out/` directory.
 //! - [`diagnostics`] defines the diagnostics that clients receive.
 //! - [`workspace`], [`watch`], and [`runtime`] keep projects open and up to date.
+//! - `bug` has the macro `bug!`, which reports an internal error of this crate.
 
+mod bug;
 pub mod builtins;
 pub mod compile;
 pub mod config;

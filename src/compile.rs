@@ -1421,7 +1421,7 @@ pub async fn execute(
             Ok(result) => result,
             Err(error) => {
                 // The task of a unit panicked. Its files have no result, so they count as failed.
-                tracing::error!(%error, "compile task failed");
+                tracing::info!(%error, "a compile task panicked; see the internal error");
                 continue;
             },
         };

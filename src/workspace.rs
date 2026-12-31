@@ -440,11 +440,14 @@ impl Workspace {
     /// Other handles of the workspace stop working.
     ///
     /// A workspace that has lost `risim-out/` saves nothing, and only unlocks its lock.
-    pub async fn close(self) {
+    ///
+    /// Returns whether this call has closed the workspace.
+    /// Otherwise, the workspace has ended before: another handle has closed it, another process has
+    /// taken it ([`OutputTaken`](WorkspaceEventKind::OutputTaken)), or its task has panicked.
+    pub async fn close(self) -> bool {
         let (reply, done) = oneshot::channel();
         self.send(Command::Close(reply));
-        // An error means that the workspace is already closed.
-        let _closed = done.await;
+        done.await.is_ok()
     }
 }
 

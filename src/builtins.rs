@@ -254,6 +254,15 @@ pub fn is_complete(dir: &Utf8Path) -> bool {
         .all(|file| dir.join(file.rel_path).is_file())
 }
 
+/// Returns whether every built-in file in `dir` still has its original contents.
+///
+/// This reads all files.
+pub fn is_unchanged(dir: &Utf8Path) -> bool {
+    BUILTIN_FILES.iter().all(|file| {
+        fs::read(dir.join(file.rel_path)).is_ok_and(|contents| contents == file.contents)
+    })
+}
+
 /// The age from which [`extract`] deletes the temporary directories of other processes.
 ///
 /// A younger directory may still be in use, whereas an older one was left behind by a crash.
@@ -528,6 +537,7 @@ mod tests {
 
         let target = extract(&root).unwrap();
         assert_eq!(target, root.join(hash()));
+        assert!(is_unchanged(&target));
         assert!(!root.join("old").exists());
         let check = target.join("vhdl/check/src/check.vhd");
         assert!(check.is_file());
@@ -536,6 +546,7 @@ mod tests {
         fs::write(&check, "changed").unwrap();
         assert_eq!(extract(&root).unwrap(), target);
         assert_eq!(fs::read_to_string(&check).unwrap(), "changed");
+        assert!(!is_unchanged(&target));
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 
         // An incomplete directory, which an interrupted deletion leaves behind, is extracted again.
