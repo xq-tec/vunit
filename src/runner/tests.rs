@@ -692,7 +692,7 @@ async fn cancelled_simulation_starts_nothing_despite_free_permits() {
 ///
 /// The tests of risim-runner check that it writes this example.
 const SUMMARY_EXAMPLE: &str = r#"{
-  "version": 2,
+  "version": 3,
   "status": 1,
   "end": {"kind": "error"},
   "time": {"fs": 1000000, "delta": 2},
@@ -723,7 +723,7 @@ fn the_summary_example_is_read() {
     let temp = TempRoot::new();
     let path = temp.write("run_summary.json", SUMMARY_EXAMPLE);
     let read = summary::read(&path).expect("the summary");
-    assert_eq!(read.version, 2);
+    assert_eq!(read.version, 3);
     assert_eq!(read.status, 1);
     assert_eq!(read.end, summary::SummaryEnd::Error);
     assert_eq!(
@@ -802,9 +802,19 @@ fn every_end_kind_is_read() {
             summary::SummaryEnd::ClientStop,
         ),
         (json!({"kind": "error"}), summary::SummaryEnd::Error),
+        (
+            json!({"kind": "internal-error", "record": "/store/record.json"}),
+            summary::SummaryEnd::InternalError {
+                record: Some("/store/record.json".to_owned()),
+            },
+        ),
+        (
+            json!({"kind": "internal-error"}),
+            summary::SummaryEnd::InternalError { record: None },
+        ),
     ] {
         let text = json!({
-            "version": 2,
+            "version": 3,
             "status": 0,
             "end": end,
             "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 0},
@@ -822,11 +832,11 @@ fn every_end_kind_is_read() {
 fn a_missing_unknown_or_invalid_summary_is_none() {
     let temp = TempRoot::new();
     assert_eq!(summary::read(&temp.root.join("run_summary.json")), None);
-    let version_1 = SUMMARY_EXAMPLE.replace(r#""version": 2"#, r#""version": 1"#);
+    let version_2 = SUMMARY_EXAMPLE.replace(r#""version": 3"#, r#""version": 2"#);
     for (name, text) in [
-        ("version_1.json", version_1.as_str()),
-        ("invalid.json", "{\"version\": 2, \"status\":"),
-        ("incomplete.json", r#"{"version": 2}"#),
+        ("version_2.json", version_2.as_str()),
+        ("invalid.json", "{\"version\": 3, \"status\":"),
+        ("incomplete.json", r#"{"version": 3}"#),
     ] {
         assert_eq!(summary::read(&temp.write(name, text)), None, "{name}");
     }
@@ -951,7 +961,7 @@ fn without_a_summary_the_digest_comes_from_the_output() {
 fn the_digest_keeps_the_whole_message_of_the_summary() {
     let temp = TempRoot::new();
     let text = json!({
-        "version": 2,
+        "version": 3,
         "status": 1,
         "end": {"kind": "error"},
         "time": {"fs": 5000, "delta": 1},
@@ -983,7 +993,7 @@ fn the_digest_keeps_the_whole_message_of_the_summary() {
 fn the_message_of_an_error_end_without_a_stop_becomes_the_stop() {
     let temp = TempRoot::new();
     let text = json!({
-        "version": 2,
+        "version": 3,
         "status": 1,
         "end": {"kind": "error"},
         "message": "error: no entity named tb in library lib",
@@ -998,4 +1008,31 @@ fn the_message_of_an_error_end_without_a_stop_becomes_the_stop() {
     assert_eq!(stop.severity, ReportSeverity::Error);
     assert_eq!(stop.message, "error: no entity named tb in library lib");
     assert_eq!((stop.time_fs, stop.delta), (0, None));
+}
+
+/// The digest of an internal error has the path of the record, and the message as its stop.
+#[test]
+fn the_digest_of_an_internal_error_names_the_record() {
+    let temp = TempRoot::new();
+    let text = json!({
+        "version": 3,
+        "status": 101,
+        "end": {"kind": "internal-error", "record": "/store/record.json"},
+        "time": {"fs": 5000},
+        "message": "risim-runner panicked: broken invariant",
+        "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 0},
+    });
+    let summary_path = temp.write("run_summary.json", text.to_string());
+    let output = temp.write("output.txt", "Seed for lib.tb.test: 1\n");
+    let read = summary::read(&summary_path);
+    let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
+    assert_eq!(
+        digest.end,
+        Some(crate::digest::DigestEnd::InternalError {
+            record: Some("/store/record.json".to_owned()),
+        })
+    );
+    let stop = digest.stop.expect("the stop");
+    assert_eq!(stop.message, "risim-runner panicked: broken invariant");
+    assert_eq!((stop.time_fs, stop.delta), (5000, None));
 }

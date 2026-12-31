@@ -149,6 +149,12 @@ pub enum DigestEnd {
     /// The run ended with an error: a stopping report, an execution error, or another error, such
     /// as one during elaboration.
     Error,
+    /// The run ended because of a bug in riSim.
+    InternalError {
+        /// The path of the record of the error, if it could be written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<String>,
+    },
 }
 
 /// A budget of a run, named after its run option.
@@ -501,6 +507,9 @@ fn apply_summary(digest: &mut TestDigest, summary: &RunSummary) {
         },
         SummaryEnd::ClientStop => DigestEnd::ClientStop,
         SummaryEnd::Error => DigestEnd::Error,
+        SummaryEnd::InternalError { record } => DigestEnd::InternalError {
+            record: record.clone(),
+        },
     });
     let end_time = summary
         .time

@@ -27,7 +27,7 @@ use crate::store::AssertionResults;
 use crate::store::SkippedResults;
 
 /// The version of the format that this module can read.
-pub(crate) const SUMMARY_VERSION: u32 = 2;
+pub(crate) const SUMMARY_VERSION: u32 = 3;
 
 /// The summary of a run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -44,8 +44,8 @@ pub(crate) struct RunSummary {
     /// The report or execution error that ended the simulation.
     #[serde(default)]
     pub stop: Option<StopRecord>,
-    /// The message of the end [`SummaryEnd::Error`] if there is no `stop`, such as an elaboration
-    /// error.
+    /// The message of the end [`SummaryEnd::Error`] or [`SummaryEnd::InternalError`] if there is
+    /// no `stop`, such as an elaboration error.
     #[serde(default)]
     pub message: Option<String>,
     /// The number of printed reports by severity.
@@ -84,6 +84,12 @@ pub(crate) enum SummaryEnd {
     ClientStop,
     /// A report or an execution error stopped the simulation, or the run failed for another reason.
     Error,
+    /// The run failed because of a bug in riSim.
+    InternalError {
+        /// The path of the record of the error, or `None` if it couldn't be written.
+        #[serde(default)]
+        record: Option<String>,
+    },
 }
 
 /// A budget of a run, named after its run option.

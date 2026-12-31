@@ -2003,7 +2003,7 @@ async fn a_run_records_its_assertion_counts_and_skipped_constructs() {
     });
     let summary = |status: i32, counts: Option<&Value>| {
         let mut summary = json!({
-            "version": 2,
+            "version": 3,
             "status": status,
             "end": {"kind": "finished", "status": status},
             "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0, "execution_error": 0},
