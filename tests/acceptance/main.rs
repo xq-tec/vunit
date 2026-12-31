@@ -14,12 +14,16 @@
 //! If `ACCEPTANCE_KEEP` is set, the temporary workspaces aren't deleted, which helps with
 //! debugging.
 //!
+//! An internal error of the crate, the analyzer, or risim-runner makes the test binary fail, even if
+//! all trials pass; see the module `internal_errors`.
 //! The runners have a free plan and a slot directory of their own; see [`harness::isolate_slots`].
 
 mod artificial;
 mod component_binding;
 mod dependencies;
 mod harness;
+#[path = "../common/internal_errors.rs"]
+mod internal_errors;
 mod mixed_views;
 #[path = "../common/trial.rs"]
 mod trial;
@@ -32,8 +36,12 @@ use std::process::ExitCode;
 use libtest_mimic::Arguments;
 use libtest_mimic::Trial;
 
+use self::internal_errors::InternalErrors;
+
 fn main() -> ExitCode {
     // SAFETY: No other threads exist yet.
+    let internal_errors = unsafe { InternalErrors::collect() };
+    // SAFETY: As above.
     let _slots = unsafe { harness::isolate_slots() };
     let args = Arguments::from_args();
     let trials = [
@@ -67,7 +75,8 @@ fn main() -> ExitCode {
             vhdl_libraries::verification_components,
         ),
     ];
-    libtest_mimic::run(&args, trials.into_iter().collect()).exit_code()
+    let conclusion = libtest_mimic::run(&args, trials.into_iter().collect());
+    internal_errors.finish(conclusion.exit_code())
 }
 
 /// Creates the trial `name`, which is ignored unless risim-runner and the analyzer are available.

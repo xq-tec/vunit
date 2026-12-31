@@ -344,6 +344,12 @@ The tests therefore give their runners a free plan with as many threads as logic
 Only debug builds read these variables.
 With a release build, only 2 simulations run at the same time, and the trials may time out.
 
+A unit test that reaches a `bug!` normally fails, because the macro panics if there is no subscriber.
+The binaries of `operations` and `acceptance` instead collect the internal errors while their trials run, and fail at the end if there was one, even if all trials passed.
+They then print the text of each `bug!` and of each panic in the crate, and the messages of the records that the real analyzer and `risim-runner` wrote.
+The texts and the records stay in `internal-errors/` in the target directory.
+`tests/common/internal_errors.rs` has the details.
+
 ## License
 
 The Rust code and VUnit's VHDL libraries are licensed under the [Mozilla Public License, v. 2.0](LICENSE.rst).

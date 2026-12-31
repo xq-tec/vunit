@@ -11,8 +11,13 @@
 //! The variables `RISIM_RUNNER` and `RISIM_ANALYZER` name them, and the trial is ignored unless
 //! both are set.
 //! The end-to-end tests with risim-runner are in the target `acceptance`.
+//!
+//! An internal error makes the test binary fail, even if all trials pass; see the module
+//! `internal_errors`.
 
 mod fake_risim;
+#[path = "../common/internal_errors.rs"]
+mod internal_errors;
 #[path = "../common/trial.rs"]
 mod trial;
 mod workspace;
@@ -95,7 +100,11 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use self::internal_errors::InternalErrors;
 use self::trial::trial;
+
+/// The environment variable that makes [`main`] provoke an internal error.
+const PROVOKE: &str = "RISIM_TEST_INTERNAL_ERROR";
 
 fn main() -> ExitCode {
     if env::var_os(fake_risim::ENV).is_some() {
@@ -107,8 +116,18 @@ fn main() -> ExitCode {
         env::set_var(fake_risim::ENV, "1");
     }
 
+    // SAFETY: As above.
+    let internal_errors = unsafe { InternalErrors::collect() };
+    if let Ok(kind) = env::var(PROVOKE) {
+        provoke(&kind);
+    }
+
     let args = Arguments::from_args();
     let trials = vec![
+        trial(
+            "an_internal_error_fails_the_test_binary",
+            an_internal_error_fails_the_test_binary,
+        ),
         trial(
             "detect_rejects_other_programs",
             detect_rejects_other_programs,
@@ -176,7 +195,63 @@ fn main() -> ExitCode {
     .into_iter()
     .flatten()
     .collect();
-    libtest_mimic::run(&args, trials).exit_code()
+    let conclusion = libtest_mimic::run(&args, trials);
+    internal_errors.finish(conclusion.exit_code())
+}
+
+/// Provokes an internal error of the kind `kind`, for
+/// [`an_internal_error_fails_the_test_binary`].
+fn provoke(kind: &str) {
+    match kind {
+        // The macro `bug!` isn't public, but creates the same event.
+        "bug" => tracing::error!(target: "internal_error", id = 3, "provoked internal error"),
+        "record" => {
+            let directory = env::var(internal_errors::DIRECTORY_VARIABLE).expect("the directory");
+            let record = r#"{"component": "risim-runner", "message": "no slot for v3"}"#;
+            fs::write(Utf8Path::new(&directory).join("provoked.json"), record).expect("a record");
+        },
+        _ => {},
+    }
+}
+
+/// An internal error makes the test binary fail, although its trials pass.
+///
+/// The trial starts the binary again, with a provoked internal error and only one trial, which
+/// passes.
+async fn an_internal_error_fails_the_test_binary() {
+    for (kind, message) in [
+        ("none", None),
+        ("bug", Some("provoked internal error id=3")),
+        (
+            "record",
+            Some("risim-runner: no slot for v3\n  recorded in "),
+        ),
+    ] {
+        let output = tokio::process::Command::new(env::current_exe().expect("current exe"))
+            .args(["--exact", "detect_rejects_other_programs"])
+            .env_remove(fake_risim::ENV)
+            .env(PROVOKE, kind)
+            .output()
+            .await
+            .expect("the test binary runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("1 passed; 0 failed"), "{kind}: {stdout}");
+        assert_eq!(
+            output.status.success(),
+            message.is_none(),
+            "{kind}: {stderr}"
+        );
+        if let Some(message) = message {
+            assert!(stderr.contains(message), "{kind}: {stderr}");
+        }
+        // The files must not stay there, because they would make the CI job fail.
+        for line in stderr.lines() {
+            if let Some(file) = line.strip_prefix(internal_errors::RECORD_PREFIX) {
+                fs::remove_file(file).expect("remove the record");
+            }
+        }
+    }
 }
 
 /// The trials of compiles and their diagnostics.

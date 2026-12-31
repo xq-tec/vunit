@@ -75,6 +75,10 @@ windows = { version = "0.61", features = [
 libtest-mimic = "0.8"
 tempfile = "3"
 tokio = { version = "1.52", features = ["rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "registry",
+    "std",
+] }
 
 [[test]]
 name = "operations"
