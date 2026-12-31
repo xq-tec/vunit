@@ -307,6 +307,18 @@ The crate logs through `tracing`, and leaves it to the caller to install a subsc
 
 In a debug build, `bug!` panics if the thread has no subscriber, so that a unit test fails if it reaches one.
 
+### Spans
+
+Three spans at level INFO tell to what a message belongs, so that the message doesn't have to repeat it:
+
+- `workspace{root}` contains everything that an open workspace does.
+- `compile_unit{unit}` is the task that compiles a group of files.
+  `unit` is the key of its first file, such as `lib:/home/me/p/src/fifo.vhd`.
+- `test{name}` is the task that runs a testcase.
+
+The other two are inside `workspace`, unless the application compiles or simulates without a workspace.
+A thread or task doesn't inherit the span of its creator, so the crate uses `spans::spawn_blocking` for blocking work, and `in_current_span` for tasks.
+
 ### Crashes
 
 `risim-runner` and `risim analyze` record their internal errors themselves, but not if a signal such as `SIGSEGV` ends them.

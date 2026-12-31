@@ -110,6 +110,9 @@ use tokio::sync::mpsc;
 use tokio::task;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
+use tracing::Span;
+use tracing::info_span;
 
 use crate::compile;
 use crate::configuration::Configuration;
@@ -140,6 +143,7 @@ use crate::simulator::Top;
 use crate::simulator::overlay_run_options;
 use crate::simulator::sv_string_literal;
 use crate::simulator::wave_file;
+use crate::spans::spawn_blocking;
 use crate::spec::AssertLevel;
 use crate::spec::IeeeAsserts;
 use crate::spec::SimOptions;
@@ -1001,7 +1005,10 @@ pub async fn simulate(plan: SimulationPlan, context: &SimulationContext) -> Simu
             }
             break;
         };
-        let handle = tasks.spawn(async move { run_locked(&test, &context, guard, permit).await });
+        let span = test_span(&test);
+        let handle = tasks.spawn(
+            async move { run_locked(&test, &context, guard, permit).await }.instrument(span),
+        );
         task_indices.insert(handle.id(), index);
     }
     while let Some(joined) = tasks.join_next_with_id().await {
@@ -1056,7 +1063,8 @@ fn spawn_after_lock(
     waiting: Arc<AtomicUsize>,
     reported: bool,
 ) -> task::Id {
-    let handle = tasks.spawn(async move {
+    let span = test_span(&test);
+    let run = async move {
         let guard = tokio::select! {
             biased;
             () = context.cancel.cancelled() => None,
@@ -1079,8 +1087,13 @@ fn spawn_after_lock(
             return cancelled_before_start(&test, &context);
         };
         run_locked(&test, &context, guard, permit).await
-    });
-    handle.id()
+    };
+    tasks.spawn(run.instrument(span)).id()
+}
+
+/// Creates the span for the task that runs `test`.
+fn test_span(test: &PlannedTest) -> Span {
+    info_span!("test", name = test.name)
 }
 
 /// Lets the lease provider end the held runner of the testcase, if there is one.
@@ -1164,7 +1177,7 @@ async fn run_locked(
 ) -> (TestOutcome, Vec<Diagnostic>) {
     let (outcome, diagnostics, handover) = run_test(test, context, permit.threads()).await;
     if let Some(handover) = handover {
-        tracing::debug!(name = %test.name, "handing over the held simulator");
+        tracing::debug!("handing over the held simulator");
         context.leases.adopt(HeldRunner {
             test: test.name.clone(),
             workspace_root: Some(context.workspace_root.clone()),
@@ -1346,7 +1359,7 @@ async fn record_result(
     let wave_of = finished
         .then(|| test.wave_file(&context.run_defaults))
         .flatten();
-    let recorded = task::spawn_blocking(move || {
+    let recorded = spawn_blocking(move || {
         let summary = summary_path.as_deref().and_then(summary::read);
         result.wave_path = wave_of.filter(|path| path.is_file());
         result.digest = digest_of.and_then(|(path, level)| {
@@ -1531,7 +1544,7 @@ async fn run_simulator(
         )
         .map_err(|error| error.to_string())?;
     let header = format!("Seed for {}: {}\n", test.name, seed.value);
-    tracing::debug!(name = %test.name, ?command, "starting simulation");
+    tracing::debug!(?command, "starting simulation");
     let outcome = process::run_to_file_held(
         &command,
         &context.workspace_root,

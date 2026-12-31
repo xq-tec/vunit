@@ -83,6 +83,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
+use tracing::Instrument as _;
+use tracing::info_span;
 
 use self::actor::Actor;
 use self::actor::Command;
@@ -99,6 +101,7 @@ pub use crate::runner::SimulationRequest;
 use crate::runtime::Runtime;
 use crate::sources;
 use crate::sources::SourceCache;
+use crate::spans::spawn_blocking;
 use crate::spec::ProjectSpec;
 use crate::store;
 use crate::store::AssertionResults;
@@ -485,20 +488,23 @@ pub(crate) async fn open(
     let prepare_root = root.clone();
     let owner = runtime.lock_owner().to_owned();
     let tool_identifiers = runtime.tool_identifiers().clone();
-    let opened = tokio::task::spawn_blocking(move || {
-        prepare(prepare_root, layout, config, tool_identifiers, &owner)
-    })
-    .await
-    .map_err(|error| OpenError::Io {
-        path: root.clone(),
-        source: io::Error::other(error),
-    })??;
+    // The workspace outlives the operation that opens it, so its span must not be inside that of the
+    // operation.
+    let span = info_span!(parent: None, "workspace", root = root.as_str());
+    let work = move || prepare(prepare_root, layout, config, tool_identifiers, &owner);
+    let opened = span
+        .in_scope(|| spawn_blocking(work))
+        .await
+        .map_err(|error| OpenError::Io {
+            path: root.clone(),
+            source: io::Error::other(error),
+        })??;
 
     let root: Arc<Utf8Path> = Arc::from(root.as_path());
     let (commands, command_receiver) = mpsc::unbounded_channel();
     let (actor, snapshot) =
-        Actor::new(runtime, Arc::clone(&root), opened, command_receiver, events);
-    tokio::spawn(actor.run());
+        span.in_scope(|| Actor::new(runtime, Arc::clone(&root), opened, command_receiver, events));
+    tokio::spawn(actor.run().instrument(span));
     Ok(Workspace {
         root,
         commands,

@@ -56,6 +56,7 @@ pub mod runner;
 pub mod runtime;
 pub mod simulator;
 pub mod sources;
+mod spans;
 pub mod spec;
 pub mod store;
 mod sync;

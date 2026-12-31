@@ -13,7 +13,7 @@
 //! A trial that provokes an internal error removes its text from [`MESSAGES`], or deletes its record.
 //!
 //! The check is at the end of the process and not in each trial, because the trials run in
-//! parallel, and an event doesn't tell to which trial it belongs.
+//! parallel, and not every event tells to which trial it belongs.
 
 use std::env;
 use std::fmt;
@@ -32,9 +32,12 @@ use tracing::Event;
 use tracing::Subscriber;
 use tracing::field::Field;
 use tracing::field::Visit;
+use tracing::span;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::registry::Scope;
 
 /// The target of the events of `bug!`.
 const TARGET: &str = "internal_error";
@@ -159,11 +162,32 @@ fn collect_panics() {
     }));
 }
 
-/// A layer that stores the texts of the events of `bug!`.
+/// The name and the fields of a span, such as ` test{name="lib.tb.all"}`, as an extension of the
+/// span.
+struct SpanText(String);
+
+/// A layer that stores the texts of the events of `bug!`, each with the spans around it.
 struct Collector;
 
-impl<S: Subscriber> Layer<S> for Collector {
-    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+impl<S: Subscriber + for<'span> LookupSpan<'span>> Layer<S> for Collector {
+    fn on_new_span(
+        &self,
+        attributes: &span::Attributes<'_>,
+        id: &span::Id,
+        context: Context<'_, S>,
+    ) {
+        let mut fields = String::new();
+        attributes.record(&mut Text(&mut fields));
+        let text = format!(
+            " {}{{{}}}",
+            attributes.metadata().name(),
+            fields.trim_start()
+        );
+        let span = context.span(id).expect("the new span");
+        span.extensions_mut().insert(SpanText(text));
+    }
+
+    fn on_event(&self, event: &Event<'_>, context: Context<'_, S>) {
         let metadata = event.metadata();
         if metadata.target() != TARGET {
             return;
@@ -174,6 +198,15 @@ impl<S: Subscriber> Layer<S> for Collector {
             metadata.line().unwrap_or_default()
         );
         event.record(&mut Text(&mut text));
+        for span in context
+            .event_scope(event)
+            .into_iter()
+            .flat_map(Scope::from_root)
+        {
+            if let Some(SpanText(span)) = span.extensions().get() {
+                text.push_str(span);
+            }
+        }
         MESSAGES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

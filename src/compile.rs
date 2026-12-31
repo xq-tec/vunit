@@ -115,6 +115,8 @@ use rustc_hash::FxHashSet;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
+use tracing::info_span;
 
 use crate::crash::ChildProcess;
 use crate::crash::ProcessOutput;
@@ -1482,7 +1484,12 @@ fn spawn_unit(
 ) {
     let shared = Arc::clone(shared);
     let failed = failed.clone();
-    tasks.spawn(async move { run_unit(&shared, unit, failed).await });
+    // A unit has no name of its own, so the span has the key of its first file.
+    let first = shared.plan.units[unit]
+        .first()
+        .map(|&file| shared.plan.files[file].key.as_str());
+    let span = info_span!("compile_unit", unit = first);
+    tasks.spawn(async move { run_unit(&shared, unit, failed).await }.instrument(span));
 }
 
 fn emit(events: &mpsc::UnboundedSender<CompileEvent>, event: CompileEvent) {

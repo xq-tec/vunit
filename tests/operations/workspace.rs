@@ -54,6 +54,10 @@ pub fn trials() -> Vec<Trial> {
             "workspace_compiles_and_simulates_with_events",
             workspace_compiles_and_simulates_with_events,
         ),
+        trial(
+            "workspace_testcases_have_spans",
+            workspace_testcases_have_spans,
+        ),
         trial("workspace_lock_excludes_a_second_open", workspace_lock),
         trial(
             "workspace_merges_requests_while_compiling",
@@ -512,6 +516,36 @@ async fn workspace_compiles_and_simulates_with_events() {
     let reopened = open(&runtime, &fixture, config_source()).await;
     assert_eq!(reopened.handle.snapshot().results.len(), 3);
     reopened.handle.close().await;
+}
+
+/// The messages of a testcase are in the span of its workspace and in its own.
+///
+/// The trial uses the message about a crash of the simulator.
+async fn workspace_testcases_have_spans() {
+    let mut fixture = Workspace::new().await;
+    simulation_project(&mut fixture);
+    let test = "lib.tb_tests.pass";
+    fixture.sim_directive(test, "abort");
+    let runtime = runtime().await;
+    let mut session = open(&runtime, &fixture, spec_source(&fixture)).await;
+    session
+        .handle
+        .simulate(requests(&[test]), tag("s"), None, None);
+    let events = summary(&session.operation("s").await);
+    assert_eq!(
+        events.last().map(String::as_str),
+        Some("simulation_finished s 0/1/0"),
+        "{events:#?}"
+    );
+    session.handle.close().await;
+
+    let errors = fixture.take_internal_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let spans = format!(
+        r#" workspace{{root="{}"}} test{{name="{test}"}}"#,
+        fixture.root
+    );
+    assert!(errors[0].ends_with(&spans), "{errors:?}");
 }
 
 async fn workspace_lock() {

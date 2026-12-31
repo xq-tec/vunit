@@ -1187,6 +1187,11 @@ async fn a_crash_of_the_analyzer_is_an_internal_error() {
             assert!(error.contains(" risim analyze crashed ("), "{error}");
             assert!(error.contains("--work=lib"), "{error}");
             assert!(error.contains(r#"last_lines="loading""#), "{error}");
+            let span = format!(
+                r#" compile_unit{{unit="lib:{}"}}"#,
+                workspace.root.join("src/pkg.vhd")
+            );
+            assert!(error.contains(&span), "{error}");
         }
     }
 }
@@ -2367,6 +2372,8 @@ async fn a_crash_of_the_simulator_is_an_internal_error() {
     #[cfg(unix)]
     assert!(error.contains("SIGABRT"), "{error}");
     assert!(error.contains(&format!("subject=\"{test}\"")), "{error}");
+    let span = format!(r#" test{{name="{test}"}}"#);
+    assert!(error.ends_with(&span), "{error}");
     // The command repeats the run with the same seed.
     let seed = result.seed.expect("a seed");
     assert!(error.contains(&format!("seed : {seed}")), "{error}");

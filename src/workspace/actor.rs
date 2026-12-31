@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use super::OpenError;
 use super::Opened;
@@ -66,6 +67,7 @@ use crate::runner::TestcaseLocks;
 use crate::runtime::ProcessLimit;
 use crate::runtime::Runtime;
 use crate::simulator::RunOptions;
+use crate::spans::spawn_blocking;
 use crate::store::CompileState;
 use crate::store::FileKey;
 use crate::store::OutputLayout;
@@ -341,7 +343,7 @@ impl Actor {
     }
 
     pub(super) async fn run(mut self) {
-        tracing::debug!(root = %self.root, "workspace opened");
+        tracing::debug!("workspace opened");
         loop {
             if self.closing.is_some() && self.is_idle() {
                 break;
@@ -427,7 +429,7 @@ impl Actor {
     /// A queued operation merges into the last queued one if [`Operation::merges_with`] allows it.
     async fn request(&mut self, operation: Operation) {
         if self.closing.is_some() {
-            tracing::debug!(root = %self.root, "ignoring a request to a closing workspace");
+            tracing::debug!("ignoring a request to a closing workspace");
             return;
         }
         if self.running_compile.is_none() && self.queued.is_empty() {
@@ -446,7 +448,7 @@ impl Actor {
     }
 
     fn cancel_all(&mut self) {
-        tracing::debug!(root = %self.root, "cancelling all operations");
+        tracing::debug!("cancelling all operations");
         self.operations_cancel.cancel();
         self.operations_cancel = self.cancel.child_token();
         self.drop_queued();
@@ -456,7 +458,7 @@ impl Actor {
     ///
     /// [`Workspace::cancel`]: super::Workspace::cancel
     fn cancel_request(&mut self, tag: &RequestTag) {
-        tracing::debug!(root = %self.root, ?tag, "cancelling a request");
+        tracing::debug!(?tag, "cancelling a request");
         let only_tag = |tags: &[RequestTag]| tags.len() == 1 && tags[0] == *tag;
         let mut ended = Vec::new();
         let mut kept = VecDeque::with_capacity(self.queued.len());
@@ -616,7 +618,7 @@ impl Actor {
             &model.spec.sim_options,
             &request_options,
         );
-        tokio::spawn(async move {
+        let compile = async move {
             let mut done = DoneGuard {
                 sender: internal.clone(),
                 message: Some(Internal::CompileDone(None)),
@@ -642,7 +644,8 @@ impl Actor {
             };
             let (report, ()) = tokio::join!(compile, forward);
             done.message = Some(Internal::CompileDone(Some(Box::new((state, report)))));
-        });
+        };
+        tokio::spawn(compile.in_current_span());
         self.running_compile = Some(RunningCompile {
             operation,
             model: compiled_model,
@@ -724,7 +727,7 @@ impl Actor {
             self.plan_diagnostics = report.project_diagnostics;
             report.status == CompileStatus::Succeeded && !running.cancel.is_cancelled()
         } else {
-            tracing::info!(root = %self.root, "the compile task panicked; see the internal error");
+            tracing::info!("the compile task panicked; see the internal error");
             // The compile may already have analyzed files that the stored state doesn't know about,
             // and may have made their dependents obsolete.
             // Only an empty state is safe; it causes everything to be compiled again.
@@ -736,7 +739,7 @@ impl Actor {
         self.dirty.insert(DiagnosticSource::Project);
         // The parse cache is also saved when the workspace closes, but a crash would lose it.
         let loader = Arc::clone(&self.loader);
-        tokio::task::spawn_blocking(move || lock_loader(&loader).save_cache());
+        spawn_blocking(move || lock_loader(&loader).save_cache());
         self.emit(WorkspaceEventKind::CompileFinished {
             tags: running.operation.tags().to_vec(),
             success,
@@ -856,13 +859,14 @@ impl Actor {
             events,
             cancel,
         };
-        tokio::spawn(async move {
+        let simulation = async move {
             let _done = DoneGuard {
                 sender: internal,
                 message: Some(Internal::SimulationDone { id }),
             };
             let _report = runner::simulate(plan, &context).await;
-        });
+        };
+        tokio::spawn(simulation.in_current_span());
     }
 
     fn handle_simulation_event(&mut self, id: u64, event: SimulationEvent) {
@@ -952,7 +956,7 @@ impl Actor {
             return;
         };
         if !simulation.finished {
-            tracing::info!(root = %self.root, "a simulation task panicked; see the internal error");
+            tracing::info!("a simulation task panicked; see the internal error");
             self.results_dirty = true;
             self.emit(WorkspaceEventKind::SimulationFinished {
                 tags: simulation.tags,
@@ -1023,9 +1027,7 @@ impl Actor {
     async fn reload(&mut self, change: Change) {
         let project_loader = Arc::clone(&self.loader);
         let read_config = change == Change::Config;
-        let result =
-            tokio::task::spawn_blocking(move || lock_loader(&project_loader).load(read_config))
-                .await;
+        let result = spawn_blocking(move || lock_loader(&project_loader).load(read_config)).await;
         match result {
             Ok(loaded) => self.apply_loaded(loaded),
             Err(error) => {
@@ -1162,7 +1164,7 @@ impl Actor {
         let path = self.layout.root().to_owned();
         let layout = self.layout.clone();
         let lock_owner = self.runtime.lock_owner().to_owned();
-        let result = tokio::task::spawn_blocking(move || reopen_output(&layout, &lock_owner))
+        let result = spawn_blocking(move || reopen_output(&layout, &lock_owner))
             .await
             .unwrap_or_else(|error| {
                 Err(OpenError::Io {
@@ -1235,7 +1237,7 @@ impl Actor {
     async fn extract_builtins(&mut self) {
         self.builtins_missing = false;
         let builtins_root = self.layout.builtins_root();
-        let result = tokio::task::spawn_blocking({
+        let result = spawn_blocking({
             let builtins_root = builtins_root.clone();
             move || builtins::extract(&builtins_root)
         })
@@ -1374,7 +1376,7 @@ impl Actor {
             },
             None => {},
         }
-        tracing::debug!(root = %self.root, "workspace closed");
+        tracing::debug!("workspace closed");
         if let Some(closing) = self.closing.take() {
             for reply in closing.replies {
                 // The closing handle may have been dropped.

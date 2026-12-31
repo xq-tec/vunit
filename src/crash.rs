@@ -52,11 +52,11 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 #[cfg(unix)]
 use nix::sys::signal::Signal;
-use tokio::task;
 
 use crate::bug::bug;
 use crate::digest::for_each_line;
 use crate::runner::summary;
+use crate::spans::spawn_blocking;
 
 /// The start of the first line of a report of an internal error.
 ///
@@ -208,7 +208,7 @@ impl SimulatorProcess {
         // The output can be large, so reading it must not block the runtime.
         let summary_file = self.summary_file.clone();
         let output_file = self.output_file.clone();
-        let ended = task::spawn_blocking(move || {
+        let ended = spawn_blocking(move || {
             let requested = status
                 .code()
                 .is_some_and(|code| summary::explains(&summary_file, code));
