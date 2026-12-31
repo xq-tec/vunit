@@ -102,6 +102,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -115,6 +116,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::crash::ChildProcess;
+use crate::crash::ProcessOutput;
 use crate::dependency_graph::CircularDependency;
 use crate::dependency_graph::DependencyGraph;
 use crate::diagnostics::AnalysisReport;
@@ -1718,6 +1721,8 @@ struct BatchOutput<'a> {
     diagnostics: Vec<Vec<Diagnostic>>,
     /// The output that isn't in JSON, such as a crash message.
     text: FailureOutput,
+    /// The whole output, in case the process crashes.
+    output: ProcessOutput,
     /// The contents of the files that the reports refer to, for converting byte offsets.
     ///
     /// A file that can't be read has `None`.
@@ -1737,6 +1742,7 @@ impl<'a> BatchOutput<'a> {
             started: vec![false; batch.len()],
             diagnostics: vec![Vec::new(); batch.len()],
             text: FailureOutput::default(),
+            output: ProcessOutput::default(),
             sources: FxHashMap::default(),
         }
     }
@@ -1763,6 +1769,7 @@ impl<'a> BatchOutput<'a> {
     ///
     /// A report is added to the diagnostics of the file that [`Self::member_of`] returns.
     fn push_line(&mut self, line: &str) {
+        self.output.push(line);
         let report = match ReportLine::parse(line) {
             ReportLine::Diagnostic(report) => report,
             ReportLine::Other => return,
@@ -1873,19 +1880,29 @@ impl<'a> BatchOutput<'a> {
     /// status, such as that of a crash, or status 1 without a reported error, is such a failure.
     /// All files without errors of their own then fail too, or are skipped if they depend on a
     /// failed one.
+    ///
+    /// If the process has crashed, this is also reported as an internal error; see
+    /// [`crate::crash`].
+    /// The message of the crash is then also added to the files with errors of their own, because
+    /// otherwise nobody would see it if every file has one.
     fn finish(mut self, result: &io::Result<process::Outcome>) -> Vec<FileResult> {
         let first = self.files[0];
+        let reported_errors = self.diagnostics.iter().any(|file| has_errors(file));
+        let crashed = matches!(
+            result,
+            Ok(process::Outcome::Exited(status)) if self.has_crashed(*status)
+        );
         let failure = match result {
+            Ok(process::Outcome::Exited(status)) if crashed => {
+                let text = self.text.message(&first.output_file);
+                let text = text.map_or_else(String::new, |text| format!("\n{text}"));
+                Some(format!("risim analyze crashed ({status}){text}"))
+            },
             Ok(process::Outcome::Exited(status))
-                if !status.success()
-                    && (status.code() != Some(1)
-                        || !self.diagnostics.iter().any(|file| has_errors(file))) =>
+                if !status.success() && (status.code() != Some(1) || !reported_errors) =>
             {
-                Some(
-                    self.text
-                        .message(&first.output_file)
-                        .unwrap_or_else(|| format!("risim analyze failed ({status})")),
-                )
+                let text = self.text.message(&first.output_file);
+                Some(text.unwrap_or_else(|| format!("risim analyze failed ({status})")))
             },
             Ok(_) => None,
             Err(error) => Some(format!("failed to run risim analyze: {error}")),
@@ -1906,10 +1923,12 @@ impl<'a> BatchOutput<'a> {
                 FileStatus::Skipped
             } else if cancelled {
                 FileStatus::Cancelled
-            } else if has_errors(&file_diagnostics) {
-                FileStatus::Failed
-            } else if let Some(message) = &failure {
+            } else if let Some(message) = &failure
+                && (crashed || !has_errors(&file_diagnostics))
+            {
                 file_diagnostics.push(Diagnostic::error(message.clone()).in_file(&file.path));
+                FileStatus::Failed
+            } else if has_errors(&file_diagnostics) {
                 FileStatus::Failed
             } else {
                 FileStatus::Compiled
@@ -1938,6 +1957,23 @@ impl<'a> BatchOutput<'a> {
             });
         }
         results
+    }
+
+    /// Returns whether the process has crashed because of an internal error, and reports it if the
+    /// process hasn't done so itself.
+    ///
+    /// `status` is its exit status.
+    fn has_crashed(&self, status: ExitStatus) -> bool {
+        let command = self.shared.plan.compile_command(self.batch);
+        ChildProcess {
+            name: "risim analyze",
+            subject: &format!("library {}", self.files[0].library),
+            command: &process::shell_command(&command),
+            directory: &self.shared.context.workspace_root,
+            output_file: &self.files[0].output_file,
+        }
+        .examine(status, &self.output)
+        .is_some()
     }
 }
 

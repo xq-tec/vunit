@@ -28,6 +28,7 @@
 //! - `-- fake: output <text>`: print `text` to stderr.
 //! - `-- fake: exit <code>`: set the exit code.
 //! - `-- fake: sleep <ms>`: sleep.
+//! - `-- fake: abort`: abort the process (`SIGABRT`), as after a fatal error.
 //! - `-- fake: hang`: append `hang` to the log, and then sleep for an hour.
 //! - `-- fake: spawn-sleeper <file>`: start a sleeping grandchild, and write its PID to `file`.
 //!
@@ -54,12 +55,14 @@
 //! - `no-results`: don't write `vunit_results`.
 //! - `exit <code>`: set the exit code.
 //! - `print <text>`: print `text` to stdout.
-//! - `sleep <ms>`, `hang`: as for `analyze`.
+//! - `sleep <ms>`, `abort`, `hang`: as for `analyze`.
 //! - `hold`: act like a runner that holds at its end.
 //!   After writing the results, append `held <testcase> <exit code>` to the log instead of
 //!   `simend <testcase>`, and sleep for an hour.
 //! - `no-wave`: don't write the wave file.
 //! - `summary <json>`: write `json` as the run summary into the file of the key `summary-path`.
+//! - `unfinished-summary`: write only the start of a run summary, into the temporary file next to
+//!   the one of the key `summary-path`, as if the disk were full.
 
 #![expect(
     clippy::print_stdout,
@@ -70,6 +73,7 @@
 use std::env;
 use std::fs;
 use std::io::Write as _;
+use std::process;
 use std::process::Command;
 use std::process::ExitCode;
 use std::thread;
@@ -263,13 +267,15 @@ fn analyse_file(work: &str, file: &str, code: &mut u8) {
     log(&format!("end {work} {name}"));
 }
 
-/// Runs a directive that `analyse_file` and `simulate` have in common: `exit`, `sleep`, or `hang`.
+/// Runs a directive that `analyse_file` and `simulate` have in common: `exit`, `sleep`, `abort`, or
+/// `hang`.
 ///
 /// Returns `false` for any other directive.
 fn shared_directive(command: &str, argument: &str, code: &mut u8) -> bool {
     match command {
         "exit" => *code = argument.parse().unwrap_or(1),
         "sleep" => thread::sleep(Duration::from_millis(argument.parse().unwrap_or(0))),
+        "abort" => process::abort(),
         "hang" => {
             // By now, the file with the directive has been read.
             // A test can therefore wait for this line and then rewrite the file, without releasing
@@ -357,6 +363,10 @@ fn simulate(options: &str) -> ExitCode {
             "hold" => hold = true,
             "no-wave" => wave = false,
             "summary" => summary = Some(argument.to_owned()),
+            "unfinished-summary" => {
+                let path = options["summary-path"].as_str().expect("a summary path");
+                fs::write(format!("{path}.tmp"), "{").expect("write the unfinished summary");
+            },
             "print" => println!("{argument}"),
             _ if shared_directive(command, argument, &mut code) => {},
             _ => eprintln!("fake risim-runner: unknown directive {directive}"),

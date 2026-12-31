@@ -60,6 +60,7 @@
 //! An implicit test has passed if the file records the end of the test suite.
 //! A non-zero exit code turns a passed test into a failed one, except for entities in a standard
 //! before VHDL-2008 ([`outcome`]).
+//! A test whose simulator crashed has always failed; see [`crate::crash`].
 //!
 //! The [`TestResult`] also contains:
 //!
@@ -67,7 +68,8 @@
 //!   run
 //! - the digest of a failed test, which is taken from the run summary and `output.txt`; see
 //!   [`crate::digest`]. The simulator writes the run summary to `run_summary.json` at its end
-//!   (`runner::summary`).
+//!   (`runner::summary`). After a crash, the digest says that riSim had an internal error, and has
+//!   the exit status.
 //! - the wave file `wave.<format>` in the output directory, if the run options have `wave` and the
 //!   file exists ([`wave_file`])
 //! - the counts of the assertions and of the skipped constructs from the run summary
@@ -92,6 +94,7 @@ use std::fs;
 use std::io;
 use std::io::Write as _;
 use std::num::NonZeroU32;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -111,8 +114,11 @@ use tokio_util::sync::CancellationToken;
 use crate::compile;
 use crate::configuration::Configuration;
 use crate::configuration::directory_generic;
+use crate::crash::ChildProcess;
+use crate::crash::Crash;
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::Severity;
+use crate::digest::DigestEnd;
 use crate::digest::ReportSeverity;
 use crate::digest::TestDigest;
 use crate::digest::read_digest_with;
@@ -126,6 +132,7 @@ use crate::process::HeldOutcome;
 use crate::process::Process;
 use crate::project::Project;
 use crate::simulator::CommandError;
+use crate::simulator::OPT_LEVEL_KEY;
 use crate::simulator::RunOptions;
 use crate::simulator::SimulateArgs;
 use crate::simulator::Simulator;
@@ -498,6 +505,29 @@ impl PlannedTest {
             summary_path: &self.paths.summary_file,
             output_dir: &self.paths.dir,
         })
+    }
+
+    /// Returns a command line that repeats a run without a waveform viewer.
+    ///
+    /// It is the one of [`Self::command`], unless the test runs in GUI mode.
+    /// The simulation then doesn't start paused, but has the same optimizations.
+    fn batch_command(
+        &self,
+        simulator: &Simulator,
+        seed: &str,
+        run_defaults: &RunOptions,
+    ) -> Result<Vec<String>, CommandError> {
+        if !self.gui {
+            return self.command(simulator, seed, run_defaults);
+        }
+        let mut test = self.clone();
+        test.gui = false;
+        let mut run_defaults = run_defaults.clone();
+        // It is the default of a paused simulation, but not of others.
+        run_defaults
+            .entry(OPT_LEVEL_KEY.to_owned())
+            .or_insert_with(|| "on".into());
+        test.command(simulator, seed, &run_defaults)
     }
 
     /// Returns the path of the wave file that a run writes, or `None` if the run options have no
@@ -1214,6 +1244,7 @@ async fn run_test(
     let Executed {
         outcome,
         seed,
+        crash,
         handover,
     } = execute(test, context, lease).await;
     // A simulator that didn't run hasn't written a summary, so an existing file would be from an
@@ -1259,7 +1290,7 @@ async fn run_test(
             assertions,
             skipped,
         },
-    ) = record_result(test, context, result, ran).await;
+    ) = record_result(test, context, result, ran, crash).await;
     if let Err(error) = recorded {
         diagnostics.push(Diagnostic::warning(format!(
             "failed to save the test results: {error}"
@@ -1287,13 +1318,14 @@ async fn run_test(
 
 /// Completes and records the result of a run of `test`.
 ///
-/// `ran` is `false` if a problem prevented the simulation.
+/// `ran` is `false` if a problem prevented the simulation, and `crash` is the crash of the simulator.
 /// Returns whether recording succeeded, and what the function added to the result.
 async fn record_result(
     test: &PlannedTest,
     context: &SimulationContext,
     mut result: TestResult,
     ran: bool,
+    crash: Option<Crash>,
 ) -> (io::Result<()>, Recorded) {
     // This work must not block the runtime: it reads `output.txt`, and it writes and syncs
     // `results.json`.
@@ -1321,6 +1353,13 @@ async fn record_result(
                 .inspect_err(|error| tracing::debug!(%path, %error, "failed to read the digest"))
                 .ok()
         });
+        if let Some(Crash { status, record }) = crash {
+            let digest = result.digest.get_or_insert_default();
+            digest.end = Some(DigestEnd::InternalError {
+                record,
+                crash: Some(status),
+            });
+        }
         (result.assertions, result.skipped) = summary.map_or((None, None), |summary| {
             (summary.assertions, summary.skipped)
         });
@@ -1367,26 +1406,66 @@ async fn execute(
             return Executed {
                 outcome: Err(message),
                 seed: None,
+                crash: None,
                 handover: None,
             };
         },
     };
-    let (exit_success, handover) = match end {
-        SimulatorEnd::Exited { success } => (success, None),
-        SimulatorEnd::Held { success, handover } => (success, Some(*handover)),
+    let (exit_success, crash, handover) = match end {
+        SimulatorEnd::Exited(status) => {
+            let crash = examine_end(test, context, &seed.value, status).await;
+            (status.success(), crash, None)
+        },
+        SimulatorEnd::Held { success, handover } => (success, None, Some(*handover)),
         SimulatorEnd::Cancelled => {
             return Executed {
                 outcome: Ok(TestOutcome::Cancelled),
                 seed: Some(seed),
+                crash: None,
                 handover: None,
             };
         },
     };
+    let outcome = if crash.is_some() {
+        Ok(TestOutcome::Failed)
+    } else {
+        read_outcome(test, exit_success)
+    };
     Executed {
-        outcome: read_outcome(test, exit_success),
+        outcome,
         seed: Some(seed),
+        crash,
         handover,
     }
+}
+
+/// Returns the crash of the simulator if it ended with `status` because of an internal error, and
+/// reports it if the simulator hasn't done so itself.
+///
+/// `seed` is the seed of the run.
+async fn examine_end(
+    test: &PlannedTest,
+    context: &SimulationContext,
+    seed: &str,
+    status: ExitStatus,
+) -> Option<Crash> {
+    if status.success() {
+        return None;
+    }
+    // Without the options of the lease, the command also works outside of the application that
+    // granted the lease.
+    let command = test
+        .batch_command(&context.simulator, seed, &context.run_defaults)
+        .unwrap_or_default();
+    ChildProcess {
+        name: "the simulator of a testcase",
+        subject: &test.name,
+        command: &process::shell_command(&command),
+        directory: &context.workspace_root,
+        output_file: &test.paths.output_file,
+    }
+    .examine_simulator(status, &test.paths.summary_file)
+    .await
 }
 
 /// The result of [`execute`].
@@ -1395,14 +1474,16 @@ struct Executed {
     outcome: Result<TestOutcome, String>,
     /// The seed, if the simulator was spawned.
     seed: Option<DrawnSeed>,
+    /// The crash of the simulator, if it had one.
+    crash: Option<Crash>,
     /// The simulator, if it is held at its end.
     handover: Option<Handover>,
 }
 
 /// How the simulator of a test ended.
 enum SimulatorEnd {
-    /// The simulator has exited.
-    Exited { success: bool },
+    /// The simulator has exited, or a signal ended it.
+    Exited(ExitStatus),
     /// The simulation has ended, but the simulator is held and keeps running.
     Held {
         success: bool,
@@ -1464,9 +1545,7 @@ async fn run_simulator(
     .await
     .map_err(|error| format!("failed to run {}: {error}", context.simulator.path()))?;
     let end = match outcome {
-        HeldOutcome::Ended(process::Outcome::Exited(status)) => SimulatorEnd::Exited {
-            success: status.success(),
-        },
+        HeldOutcome::Ended(process::Outcome::Exited(status)) => SimulatorEnd::Exited(status),
         HeldOutcome::Ended(process::Outcome::Cancelled) => SimulatorEnd::Cancelled,
         HeldOutcome::Held { status, process } => SimulatorEnd::Held {
             success: status == 0,

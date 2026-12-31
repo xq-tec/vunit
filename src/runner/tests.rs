@@ -654,6 +654,25 @@ fn gui_requests_start_risim_paused() {
     assert_eq!(paused, [true, false]);
 }
 
+/// The command that repeats a run of a GUI request doesn't start paused, but has the same preset.
+#[test]
+fn batch_commands_do_not_start_paused() {
+    let mut fixture = Fixture::new();
+    fixture.add("/ws/tb_a.vhd", &testbench("tb_a", "", &["t1", "t2"]));
+    let plan = fixture.plan(&[("lib.tb_a.t1", true), ("lib.tb_a.t2", false)]);
+    let batch_options = |test: &PlannedTest, run_defaults: &RunOptions| -> Value {
+        let command = test.batch_command(&simulator(), "1", run_defaults).unwrap();
+        serde_json::from_str(&command[2]).unwrap()
+    };
+    for (test, preset) in plan.tests.iter().zip([json!("on"), Value::Null]) {
+        let options = batch_options(test, &RunOptions::new());
+        assert_eq!(options["paused"], false);
+        assert_eq!(options["opt-level"], preset);
+        let run_defaults = RunOptions::from_iter([("opt-level".to_owned(), "full".into())]);
+        assert_eq!(batch_options(test, &run_defaults)["opt-level"], "full");
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // Execution
 // -------------------------------------------------------------------------------------------------
@@ -778,6 +797,22 @@ fn the_summary_example_is_read() {
     );
 }
 
+/// A summary exists even if its version is unknown, but not if the file is damaged.
+#[test]
+fn summaries_of_other_versions_exist() {
+    let temp = TempRoot::new();
+    let path = temp.write("newer.json", r#"{"version": 1000, "end": 1}"#);
+    assert!(summary::exists(&path));
+    assert!(!summary::is_unfinished(&path));
+    assert_eq!(summary::read(&path), None);
+
+    let damaged = temp.write("damaged.json", r#"{"version": 3, "#);
+    assert!(!summary::exists(&damaged));
+    let unfinished = temp.write("full_disk.json.tmp", "").with_extension("");
+    assert!(!summary::exists(&unfinished));
+    assert!(summary::is_unfinished(&unfinished));
+}
+
 #[test]
 fn every_end_kind_is_read() {
     let temp = TempRoot::new();
@@ -857,7 +892,7 @@ fn the_digest_comes_from_the_summary() {
     );
     let read = summary::read(&summary_path);
     let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
-    assert_eq!(digest.end, Some(crate::digest::DigestEnd::Error));
+    assert_eq!(digest.end, Some(DigestEnd::Error));
     assert_eq!(digest.end_time_fs, Some(1_000_000));
     assert_eq!(digest.end_delta, Some(2));
     assert_eq!(digest.output_lines, 4);
@@ -954,7 +989,7 @@ fn without_a_summary_the_digest_comes_from_the_output() {
     )
     .unwrap();
     assert_eq!(from_summary.output_lines, 0);
-    assert_eq!(from_summary.end, Some(crate::digest::DigestEnd::Error));
+    assert_eq!(from_summary.end, Some(DigestEnd::Error));
 }
 
 #[test]
@@ -1028,8 +1063,9 @@ fn the_digest_of_an_internal_error_names_the_record() {
     let digest = read_digest_with(&output, ReportSeverity::Error, read.as_ref()).unwrap();
     assert_eq!(
         digest.end,
-        Some(crate::digest::DigestEnd::InternalError {
+        Some(DigestEnd::InternalError {
             record: Some("/store/record.json".to_owned()),
+            crash: None,
         })
     );
     let stop = digest.stop.expect("the stop");

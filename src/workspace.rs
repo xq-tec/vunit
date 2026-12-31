@@ -317,7 +317,7 @@ pub enum WorkspaceEventKind {
         /// The seed of the run, or `None` if the simulator didn't start.
         seed: Option<String>,
         /// The digest, if the test failed and its run summary or `output.txt` could be read.
-        digest: Option<TestDigest>,
+        digest: Option<Box<TestDigest>>,
         /// The wave file, if the run passed or failed and wrote one (the run option `wave`).
         wave_path: Option<Utf8PathBuf>,
         /// The assertion counts, if the run passed or failed and its design has assertions.

@@ -292,7 +292,7 @@ pub async fn simulate_all(runtime: &Runtime, root: &Utf8Path, spec: &ProjectSpec
             } => {
                 running.remove(&name);
                 if let Some(digest) = digest {
-                    outcome.digests.insert(name.clone(), digest);
+                    outcome.digests.insert(name.clone(), *digest);
                 }
                 outcome.output_paths.insert(name.clone(), output_path);
                 outcome.outcomes.insert(name, test_outcome);

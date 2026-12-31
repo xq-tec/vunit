@@ -49,6 +49,7 @@ use risim_vunit_frontend::compile::FileStatus;
 use risim_vunit_frontend::compile::PlanInput;
 use risim_vunit_frontend::compile::VunitSelection;
 use risim_vunit_frontend::diagnostics::Severity;
+use risim_vunit_frontend::digest::DigestEnd;
 use risim_vunit_frontend::digest::ReportKind;
 use risim_vunit_frontend::digest::ReportSeverity;
 use risim_vunit_frontend::discovery;
@@ -152,6 +153,18 @@ fn main() -> ExitCode {
         trial(
             "non_zero_exit_code_fails_a_passed_test",
             non_zero_exit_code_fails_a_passed_test,
+        ),
+        trial(
+            "a_crash_of_the_simulator_is_an_internal_error",
+            a_crash_of_the_simulator_is_an_internal_error,
+        ),
+        trial(
+            "a_reported_crash_is_no_new_internal_error",
+            a_reported_crash_is_no_new_internal_error,
+        ),
+        trial(
+            "an_end_with_an_external_cause_is_no_internal_error",
+            an_end_with_an_external_cause_is_no_internal_error,
         ),
         trial("semaphore_limits_simulations", semaphore_limits_simulations),
         trial("tests_share_the_threads", tests_share_the_threads),
@@ -272,8 +285,16 @@ fn compile_trials() -> Vec<Trial> {
         ),
         trial("deleted_files_are_pruned", deleted_files_are_pruned),
         trial(
-            "crash_fails_the_files_without_errors",
-            crash_fails_the_files_without_errors,
+            "an_unknown_exit_code_fails_the_files_without_errors",
+            an_unknown_exit_code_fails_the_files_without_errors,
+        ),
+        trial(
+            "a_crash_of_the_analyzer_is_an_internal_error",
+            a_crash_of_the_analyzer_is_an_internal_error,
+        ),
+        trial(
+            "a_crash_of_the_analyzer_keeps_the_errors_of_the_files",
+            a_crash_of_the_analyzer_keeps_the_errors_of_the_files,
         ),
         trial("independent_libraries_compile_in_parallel", || {
             parallelism(4, true)
@@ -754,6 +775,18 @@ impl Workspace {
         log.lines().map(str::to_owned).collect()
     }
 
+    /// Returns and removes the internal errors of the processes that ran in this workspace.
+    ///
+    /// Other trials run at the same time, and their internal errors stay.
+    fn take_internal_errors(&self) -> Vec<String> {
+        let directory = format!(" directory={} ", self.root);
+        internal_errors::MESSAGES
+            .lock()
+            .expect("lock")
+            .extract_if(.., |message| message.contains(&directory))
+            .collect()
+    }
+
     /// Returns and clears the log of what the fake simulator did, such as the start and end of each
     /// file and simulation.
     fn take_log(&self) -> Vec<String> {
@@ -1051,9 +1084,9 @@ async fn deleted_files_are_pruned() {
     assert!(!state.files.contains_key(&kept));
 }
 
-/// If `risim analyze` ends with another status than that of reported errors, for example after a
-/// crash, the files without errors fail, too.
-async fn crash_fails_the_files_without_errors() {
+/// If `risim analyze` ends with another status than that of reported errors, the files without
+/// errors fail, too.
+async fn an_unknown_exit_code_fails_the_files_without_errors() {
     let mut workspace = Workspace::new().await;
     workspace.write(
         "src/a.vhd",
@@ -1063,7 +1096,7 @@ package a is end package;
     );
     workspace.write(
         "src/b.vhd",
-        "-- fake: exit 101
+        "-- fake: exit 120
 package b is end package;
 ",
     );
@@ -1105,6 +1138,114 @@ use work.b.all;
         "{b_messages:?}"
     );
     assert!(state.files.is_empty());
+}
+
+/// If the analyzer crashes without an explanation, all files of the batch fail, and the crash is an
+/// internal error.
+///
+/// If it has reported the crash itself, the crash isn't reported again.
+async fn a_crash_of_the_analyzer_is_an_internal_error() {
+    let report = "-- fake: output riSim internal error: panicked\n\
+                  -- fake: output   recorded in /store/a.json\n";
+    for (directives, text, reported) in [
+        ("-- fake: output loading\n", "loading", false),
+        (report, "riSim internal error: panicked", true),
+    ] {
+        let mut workspace = Workspace::new().await;
+        workspace.write(
+            "src/pkg.vhd",
+            &format!("{directives}-- fake: abort\npackage pkg is end package;\n"),
+        );
+        workspace.write(
+            "src/tb_pkg.vhd",
+            &format!("use work.pkg.all;\n{}", testbench("tb_pkg", "")),
+        );
+        workspace.spec.add_library("lib", ["src/*.vhd"]);
+        let run = workspace.compile(&mut CompileState::default()).await;
+        assert_eq!(
+            run.statuses(),
+            [
+                ("pkg.vhd", FileStatus::Failed),
+                ("tb_pkg.vhd", FileStatus::Skipped),
+            ]
+        );
+        let diagnostics = run.report.diagnostics.values().next().expect("diagnostics");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let message = &diagnostics[0].message;
+        assert!(message.starts_with("risim analyze crashed ("), "{message}");
+        assert!(message.contains(text), "{message}");
+        #[cfg(unix)]
+        assert!(message.contains("SIGABRT"), "{message}");
+
+        let errors = workspace.take_internal_errors();
+        assert_eq!(errors.len(), usize::from(!reported), "{errors:?}");
+        for error in errors {
+            assert!(error.contains(" risim analyze crashed ("), "{error}");
+            assert!(error.contains("--work=lib"), "{error}");
+            assert!(error.contains(r#"last_lines="loading""#), "{error}");
+        }
+    }
+}
+
+/// A crash of the analyzer is an internal error even if it has reported errors before.
+///
+/// The files keep these errors, and each file also has the message of the crash.
+async fn a_crash_of_the_analyzer_keeps_the_errors_of_the_files() {
+    for (end, status) in [("abort", "SIGABRT"), ("exit 101", "101")] {
+        let mut workspace = Workspace::new().await;
+        workspace.write(
+            "src/a.vhd",
+            "-- fake: error broken\npackage a is end package;\n",
+        );
+        workspace.write(
+            "src/b.vhd",
+            &format!("-- fake: {end}\npackage b is end package;\n"),
+        );
+        workspace.write(
+            "src/tb_ab.vhd",
+            &format!(
+                "use work.a.all;\nuse work.b.all;\n{}",
+                testbench("tb_ab", "")
+            ),
+        );
+        workspace.spec.add_library("lib", ["src/*.vhd"]);
+        let mut state = CompileState::default();
+        let run = workspace.compile(&mut state).await;
+        assert_eq!(
+            run.statuses(),
+            [
+                ("a.vhd", FileStatus::Failed),
+                ("b.vhd", FileStatus::Failed),
+                ("tb_ab.vhd", FileStatus::Skipped),
+            ]
+        );
+        let messages_of = |file: &str| -> Vec<&str> {
+            run.report
+                .diagnostics
+                .iter()
+                .filter(|(key, _)| key.as_str().ends_with(file))
+                .flat_map(|(_, diagnostics)| diagnostics)
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect()
+        };
+        let a_messages = messages_of("a.vhd");
+        let b_messages = messages_of("b.vhd");
+        assert_eq!(a_messages.len(), 2, "{a_messages:?}");
+        assert!(a_messages[0].contains("broken"), "{a_messages:?}");
+        assert_eq!(a_messages[1..], b_messages);
+        assert!(
+            b_messages[0].starts_with("risim analyze crashed ("),
+            "{b_messages:?}"
+        );
+        if cfg!(unix) {
+            assert!(b_messages[0].contains(status), "{b_messages:?}");
+        }
+        assert!(state.files.is_empty());
+
+        let errors = workspace.take_internal_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(" risim analyze crashed ("), "{errors:?}");
+    }
 }
 
 async fn parallelism(permits: usize, expect_overlap: bool) {
@@ -2173,6 +2314,157 @@ async fn non_zero_exit_code_fails_a_passed_test() {
         ]
     );
     assert_eq!(run.report.diagnostics, []);
+}
+
+/// Returns the path of the record and the exit status of a digest's end that is a crash.
+fn crash_of(end: Option<DigestEnd>) -> (Option<String>, String) {
+    let crash = end.and_then(|end| match end {
+        DigestEnd::InternalError {
+            record,
+            crash: Some(status),
+        } => Some((record, status)),
+        _ => None,
+    });
+    crash.expect("the end of a crash")
+}
+
+/// If the simulator crashes without an explanation, the test fails, and the crash is an internal
+/// error.
+///
+/// The test fails even if the results say that it passed.
+/// A line of the design that looks like the start of a report doesn't hide the crash.
+async fn a_crash_of_the_simulator_is_an_internal_error() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let test = "lib.tb_tests.pass";
+    workspace.sim_directive(test, "print riSim internal error: printed by the design");
+    workspace.sim_directive(test, "print loading");
+    workspace.sim_directive(test, "abort");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let run = workspace.simulate(&[(test, false)], &results).await;
+    assert_eq!(run.outcomes(), [(test, TestOutcome::Failed)]);
+    assert_eq!(run.report.diagnostics, []);
+    let result = TestResults::load(&workspace.layout).results[test].clone();
+    let end = result.digest.expect("a digest").end;
+    let (record, status) = crash_of(end);
+    assert_eq!(record, None);
+    #[cfg(unix)]
+    assert!(status.contains("SIGABRT"), "{status}");
+    #[cfg(not(unix))]
+    assert!(status.contains("exit code"), "{status}");
+
+    let errors = workspace.take_internal_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert!(
+        error.contains(" the simulator of a testcase crashed ("),
+        "{error}"
+    );
+    #[cfg(unix)]
+    assert!(error.contains("SIGABRT"), "{error}");
+    assert!(error.contains(&format!("subject=\"{test}\"")), "{error}");
+    // The command repeats the run with the same seed.
+    let seed = result.seed.expect("a seed");
+    assert!(error.contains(&format!("seed : {seed}")), "{error}");
+    assert!(error.contains("\\nloading\""), "{error}");
+}
+
+/// If the simulator has reported its internal error itself, the digest names the record, and the
+/// crash isn't reported again.
+async fn a_reported_crash_is_no_new_internal_error() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let test = "lib.tb_tests.pass";
+    for line in [
+        "riSim internal error: panicked at a.rs:1:1: no slot",
+        "  recorded in /store/a.json",
+    ] {
+        workspace.sim_directive(test, &format!("print {line}"));
+    }
+    workspace.sim_directive(test, "abort");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let run = workspace.simulate(&[(test, false)], &results).await;
+    assert_eq!(run.outcomes(), [(test, TestOutcome::Failed)]);
+    let digest = results.snapshot()[test].digest.clone().expect("a digest");
+    let (record, _) = crash_of(digest.end);
+    assert_eq!(record.as_deref(), Some("/store/a.json"));
+    assert_eq!(workspace.take_internal_errors(), Vec::<String>::new());
+}
+
+/// A simulator that ends abnormally isn't an internal error if it was canceled, has written a run
+/// summary, or couldn't allocate memory.
+///
+/// The run summary counts even if this version can't read it, or if the simulator couldn't write
+/// all of it.
+async fn an_end_with_an_external_cause_is_no_internal_error() {
+    let mut workspace = Workspace::new().await;
+    simulation_project(&mut workspace);
+    let summarized = "lib.tb_tests.pass";
+    let summary = json!({
+        "version": 3,
+        "status": 101,
+        "end": {"kind": "finished", "status": 101},
+        "counts": {"note": 0, "warning": 0, "error": 0, "failure": 0},
+    });
+    workspace.sim_directive(summarized, &format!("summary {summary}"));
+    workspace.sim_directive(summarized, "exit 101");
+    let newer_summary = "lib.tb_tests.fail, really";
+    workspace.sim_directive(newer_summary, r#"summary {"version": 1000}"#);
+    workspace.sim_directive(newer_summary, "exit 101");
+    let unfinished_summary = "lib.tb_tests.slow";
+    workspace.sim_directive(unfinished_summary, "unfinished-summary");
+    workspace.sim_directive(unfinished_summary, "exit 101");
+    let out_of_memory = "lib.tb_implicit.all";
+    workspace.sim_directive(out_of_memory, "print memory allocation of 64 bytes failed");
+    workspace.sim_directive(out_of_memory, "abort");
+    let results = Arc::new(ResultStore::load(&workspace.layout));
+    let run = workspace
+        .simulate(
+            &[
+                (summarized, false),
+                (newer_summary, false),
+                (unfinished_summary, false),
+                (out_of_memory, false),
+            ],
+            &results,
+        )
+        .await;
+    assert_eq!(
+        run.outcomes(),
+        [
+            (out_of_memory, TestOutcome::Failed),
+            (newer_summary, TestOutcome::Failed),
+            (summarized, TestOutcome::Failed),
+            (unfinished_summary, TestOutcome::Failed),
+        ]
+    );
+    let end_of = |test: &str| {
+        results.snapshot()[test]
+            .digest
+            .clone()
+            .expect("a digest")
+            .end
+    };
+    assert_eq!(
+        end_of(summarized),
+        Some(DigestEnd::Finished { status: 101 })
+    );
+    for test in [newer_summary, unfinished_summary, out_of_memory] {
+        assert_eq!(end_of(test), None, "{test}");
+    }
+
+    let cancelled = "lib.tb_tests.slow";
+    workspace.sim_directive(cancelled, "hang");
+    let cancelled_run = workspace
+        .simulate_until(&[(cancelled, false)], &results, |event| {
+            matches!(event, SimulationEvent::TestStarted { .. })
+        })
+        .await;
+    assert_eq!(
+        cancelled_run.outcomes(),
+        [(cancelled, TestOutcome::Cancelled)]
+    );
+    assert_eq!(workspace.take_internal_errors(), Vec::<String>::new());
 }
 
 async fn semaphore_limits_simulations() {

@@ -59,7 +59,7 @@ pub type RunOptions = serde_json::Map<String, Value>;
 pub type CheckRunOptions = fn(&RunOptions) -> Result<(), String>;
 
 /// The key of the optimization preset in the run options.
-const OPT_LEVEL_KEY: &str = "opt-level";
+pub(crate) const OPT_LEVEL_KEY: &str = "opt-level";
 
 /// The prefix of the run option keys that set an optimization row or group, such as
 /// `opt.wake-guards`.

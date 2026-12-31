@@ -228,7 +228,8 @@ The next operation locks the directory again and compiles everything; see the do
 Besides the outcome, it contains the seed of the run, the path of its wave file, the results of its assertions, and the counts of the SystemVerilog constructs that the simulator skipped.
 The result of a failed testcase also has a *digest*, which says why it failed; see the `digest` module.
 The digest and the counts come from the *run summary* `run_summary.json`, which `risim-runner` writes at the end of each run in the format of § 5 of its README.
-After a crash, there is no run summary, so the digest is taken from the output `output.txt` alone, and the counts are missing.
+After a crash, there is no run summary, so the digest is taken from the output `output.txt` and the exit status, and the counts are missing.
+A digest that this version can't read, for example from a newer version, is left out when the file is loaded.
 
 ### Compiling
 
@@ -305,6 +306,21 @@ The crate logs through `tracing`, and leaves it to the caller to install a subsc
   The process continues after the macro, so the code must still handle the situation.
 
 In a debug build, `bug!` panics if the thread has no subscriber, so that a unit test fails if it reaches one.
+
+### Crashes
+
+`risim-runner` and `risim analyze` record their internal errors themselves, but not if a signal such as `SIGSEGV` ends them.
+The module `crash` therefore examines how they ended, and calls `bug!` for a crash that the process hasn't reported.
+The internal error has the command, the exit status, and the last 100 lines of the output, but at most 16 KiB of them.
+There is one record for all crashes of simulators, and one for those of the analyzer, but the log has a message for each crash.
+
+- A testcase whose simulator crashed has failed.
+  Its digest has the end `InternalError` with the exit status, and with the path of the record if the simulator wrote one.
+- A simulator that has written a run summary hasn't crashed, because the design can request any exit code, for example with `std.env.finish(101)`.
+- After a crash of the analyzer, all files of the call have failed, and have the error "risim analyze crashed" in addition to their own errors.
+- If the process was killed, for example by the OOM killer, or couldn't allocate memory, this is only logged with `error!`.
+
+A caller that starts simulators itself, such as riSim's hub for its standalone runs, uses `ChildProcess::examine_simulator`.
 
 ## Building
 

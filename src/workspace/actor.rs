@@ -933,7 +933,7 @@ impl Actor {
                     output_path,
                     duration,
                     seed,
-                    digest,
+                    digest: digest.map(Box::new),
                     wave_path,
                     assertions,
                     skipped,

@@ -52,6 +52,7 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use same_file::Handle;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
@@ -966,8 +967,14 @@ pub struct TestResult {
     ///
     /// It is `None` for other outcomes, or if neither the run summary nor `output.txt` could be
     /// read.
+    /// It is also `None` if `results.json` has a digest that this version can't read, for example
+    /// one from a newer version.
     /// Like [`seed`](Self::seed), it always belongs to this run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_digest",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub digest: Option<TestDigest>,
     /// The wave file that the run wrote into its output directory (the run option `wave`).
     ///
@@ -990,6 +997,20 @@ pub struct TestResult {
     /// Like [`seed`](Self::seed), it always belongs to this run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<SkippedResults>,
+}
+
+/// Reads the digest of a [`TestResult`], or returns `None` if this version doesn't know its format.
+///
+/// An error would discard the results of all testcases.
+fn readable_digest<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TestDigest>, D::Error> {
+    let digest = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(digest.and_then(|digest| {
+        serde_json::from_value(digest)
+            .inspect_err(|error| tracing::debug!(%error, "ignoring the digest of a stored result"))
+            .ok()
+    }))
 }
 
 /// The counts of the PSL directives and the concurrent SystemVerilog assertions of a run.
@@ -1168,6 +1189,7 @@ impl ResultStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digest::DigestEnd;
     use crate::test_support::TempRoot;
     use crate::test_support::simulator_identity;
 
@@ -1600,6 +1622,42 @@ mod tests {
             .record("lib.tb.a", result(TestOutcome::Passed))
             .unwrap();
         assert_eq!(store.snapshot()["lib.tb.a"].digest, None);
+    }
+
+    /// A digest that this version can't read is left out, and everything else is kept.
+    #[test]
+    fn an_unreadable_digest_keeps_the_results() {
+        let temp = TempRoot::new();
+        let layout = OutputLayout::new(&temp.root);
+        fs::create_dir_all(layout.root()).unwrap();
+        let store = ResultStore::load(&layout);
+        let ended = |end| TestResult {
+            seed: Some("0123456789abcdef".to_owned()),
+            digest: Some(TestDigest {
+                end: Some(end),
+                ..TestDigest::default()
+            }),
+            ..result(TestOutcome::Failed)
+        };
+        store
+            .record("lib.tb.a", ended(DigestEnd::ClientStop))
+            .unwrap();
+        store.record("lib.tb.b", ended(DigestEnd::Error)).unwrap();
+        let expected = store.snapshot();
+
+        let text = fs::read_to_string(layout.results_file()).unwrap();
+        let known = r#"{"kind":"client_stop"}"#;
+        assert_eq!(text.matches(known).count(), 1, "{text}");
+        for unreadable in [r#"{"kind":"meteorite","size":3}"#, "[]", "7"] {
+            fs::write(layout.results_file(), text.replace(known, unreadable)).unwrap();
+            let loaded = ResultStore::load(&layout).snapshot();
+            assert_eq!(loaded["lib.tb.b"], expected["lib.tb.b"], "{unreadable}");
+            let without_digest = TestResult {
+                digest: None,
+                ..expected["lib.tb.a"].clone()
+            };
+            assert_eq!(loaded["lib.tb.a"], without_digest, "{unreadable}");
+        }
     }
 
     /// The owner record that the tests use.

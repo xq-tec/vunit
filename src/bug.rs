@@ -38,6 +38,9 @@ pub(crate) const TARGET: &str = "internal_error";
 /// External conditions, such as invalid input or a full disk, aren't internal errors.
 /// They are logged with `tracing::error!` or `tracing::warn!`.
 ///
+/// The field `crash = true` marks the crash of a child process, for which riSim's record gets a kind
+/// of its own.
+///
 /// # Panics
 ///
 /// In a debug build, the macro panics if the current thread has no `tracing` subscriber.

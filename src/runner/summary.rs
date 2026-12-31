@@ -21,6 +21,7 @@
 use std::io;
 
 use camino::Utf8Path;
+use camino::Utf8PathBuf;
 use serde::Deserialize;
 
 use crate::store::AssertionResults;
@@ -199,12 +200,28 @@ pub(crate) fn read(path: &Utf8Path) -> Option<RunSummary> {
     parse(&bytes, path)
 }
 
+/// Returns whether the simulator has written a summary to `path`, even one of a version that
+/// [`read`] can't read.
+pub(crate) fn exists(path: &Utf8Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| serde_json::from_slice::<Version>(&bytes).is_ok())
+}
+
+/// Returns whether the simulator has started to write a summary to `path`, but couldn't finish it,
+/// for example because the disk is full.
+///
+/// The simulator first writes the summary to `<path>.tmp`, and leaves this file there if it fails.
+pub(crate) fn is_unfinished(path: &Utf8Path) -> bool {
+    Utf8PathBuf::from(format!("{path}.tmp")).exists()
+}
+
+/// The version of a summary, which every version of the format has.
+#[derive(Deserialize)]
+struct Version {
+    version: u32,
+}
+
 /// Parses the contents of a summary, with the same result as [`read`].
 fn parse(bytes: &[u8], path: &Utf8Path) -> Option<RunSummary> {
-    #[derive(Deserialize)]
-    struct Version {
-        version: u32,
-    }
     match serde_json::from_slice::<Version>(bytes) {
         Ok(Version { version }) if version == SUMMARY_VERSION => {},
         Ok(Version { version }) => {

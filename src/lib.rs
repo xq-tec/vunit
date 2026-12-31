@@ -35,13 +35,15 @@
 //! - [`store`] manages the `risim-out/` directory.
 //! - [`diagnostics`] defines the diagnostics that clients receive.
 //! - [`workspace`], [`watch`], and [`runtime`] keep projects open and up to date.
-//! - `bug` has the macro `bug!`, which reports an internal error of this crate.
+//! - `bug` has the macro `bug!`, which reports an internal error of this crate. [`crash`] finds out
+//!   whether a child process has crashed.
 
 mod bug;
 pub mod builtins;
 pub mod compile;
 pub mod config;
 pub mod configuration;
+pub mod crash;
 pub mod dependency_graph;
 pub mod diagnostics;
 pub mod digest;

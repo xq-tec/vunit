@@ -26,6 +26,8 @@
 //!
 //! After a crash or a kill, there is no summary, and the whole digest is read from the lines of
 //! `output.txt`.
+//! The only exception is the end of a crash, which is [`DigestEnd::InternalError`]; see
+//! [`crate::crash`].
 //! Two kinds of lines matter: the reports of the simulator, and VUnit's log entries.
 //!
 //! The simulator prints its reports in two forms:
@@ -114,7 +116,7 @@ pub struct TestDigest {
     /// break.
     #[serde(default)]
     pub output_lines: u64,
-    /// What ended the run; `None` without a run summary.
+    /// What ended the run; `None` without a run summary, unless the simulator crashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<DigestEnd>,
     /// The delta cycle of the end time, if the run summary has it.
@@ -122,7 +124,7 @@ pub struct TestDigest {
     pub end_delta: Option<u64>,
 }
 
-/// What ended a run, from its run summary.
+/// What ended a run, from its run summary, or from the exit status after a crash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DigestEnd {
@@ -151,9 +153,12 @@ pub enum DigestEnd {
     Error,
     /// The run ended because of a bug in riSim.
     InternalError {
-        /// The path of the record of the error, if it could be written.
+        /// The path of the record of the error, if the simulator could write one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record: Option<String>,
+        /// The exit status of a simulator that crashed, as text, such as `signal: 11 (SIGSEGV)`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crash: Option<String>,
     },
 }
 
@@ -509,6 +514,8 @@ fn apply_summary(digest: &mut TestDigest, summary: &RunSummary) {
         SummaryEnd::Error => DigestEnd::Error,
         SummaryEnd::InternalError { record } => DigestEnd::InternalError {
             record: record.clone(),
+            // The simulator has written a summary, so it hasn't crashed.
+            crash: None,
         },
     });
     let end_time = summary
@@ -592,9 +599,24 @@ fn stop_report(stop: &StopRecord) -> StopReport {
     }
 }
 
-/// Reads the lines of `reader` into a digest, and cuts each to [`MAX_LINE_BYTES`].
-fn digest_of(mut reader: impl BufRead, stop_level: ReportSeverity) -> io::Result<TestDigest> {
+/// Reads the lines of `reader` into a digest.
+fn digest_of(reader: impl BufRead, stop_level: ReportSeverity) -> io::Result<TestDigest> {
     let mut builder = DigestBuilder::new(stop_level);
+    for_each_line(reader, |line| builder.line(line))?;
+    Ok(builder.finish())
+}
+
+/// Calls `on_line` for each line of `reader`, without its line terminator.
+///
+/// Each line is cut to [`MAX_LINE_BYTES`], and invalid UTF-8 is replaced.
+///
+/// # Errors
+///
+/// Fails if `reader` can't be read.
+pub(crate) fn for_each_line(
+    mut reader: impl BufRead,
+    mut on_line: impl FnMut(&str),
+) -> io::Result<()> {
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
@@ -612,9 +634,9 @@ fn digest_of(mut reader: impl BufRead, stop_level: ReportSeverity) -> io::Result
             &bytes
         };
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        builder.line(&String::from_utf8_lossy(line));
+        on_line(&String::from_utf8_lossy(line));
     }
-    Ok(builder.finish())
+    Ok(())
 }
 
 /// Skips the rest of the current line of `reader`, including its line break.

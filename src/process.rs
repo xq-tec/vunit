@@ -103,6 +103,19 @@ pub fn command(
     command
 }
 
+/// Returns `command_line` as one line, which a developer can copy into a POSIX shell.
+pub fn shell_command(command_line: &[String]) -> String {
+    let quote = |word: &String| {
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_=+:,./@%".contains(&byte);
+        if !word.is_empty() && word.bytes().all(plain) {
+            word.clone()
+        } else {
+            format!("'{}'", word.replace('\'', r"'\''"))
+        }
+    };
+    command_line.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
 fn split_command_line(command_line: &[String]) -> io::Result<(&Utf8Path, &[String])> {
     match command_line {
         [program, args @ ..] => Ok((Utf8Path::new(program), args)),
@@ -494,6 +507,15 @@ mod tests {
 
     use super::*;
     use crate::test_support::TempRoot;
+
+    #[test]
+    fn a_shell_command_quotes_its_words() {
+        let words = ["/bin/risim-runner", "run", r#"{"generics":["s='x'"]}"#, ""];
+        assert_eq!(
+            shell_command(&words.map(str::to_owned)),
+            r#"/bin/risim-runner run '{"generics":["s='\''x'\''"]}' ''"#
+        );
+    }
 
     fn shell(script: &str) -> Vec<String> {
         if cfg!(windows) {
