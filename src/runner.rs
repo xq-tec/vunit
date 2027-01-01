@@ -312,7 +312,7 @@ pub fn outcome(
 pub struct SimulationRequest {
     /// The testcase pattern (`fnmatch`, case-insensitive).
     pub pattern: String,
-    /// Whether to start the simulations paused, for a waveform viewer.
+    /// Whether to start the simulations paused, for a waveform view.
     pub gui: bool,
     /// The run options of the request, such as the optimizations that a GUI chooses.
     ///
@@ -511,7 +511,7 @@ impl PlannedTest {
         })
     }
 
-    /// Returns a command line that repeats a run without a waveform viewer.
+    /// Returns a command line that repeats a run without a waveform view.
     ///
     /// This is the command line of [`Self::command`], unless the test runs in GUI mode.
     /// For a test in GUI mode, the returned command doesn't start the simulation paused, but has

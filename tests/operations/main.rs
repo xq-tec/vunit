@@ -363,7 +363,7 @@ fn sv_trials() -> Vec<Trial> {
     ]
 }
 
-/// The trials of held simulators, which keep running after the end of their simulation.
+/// The trials of held runners, which keep running after the end of their simulation.
 fn held_trials() -> Vec<Trial> {
     vec![
         trial(
@@ -393,12 +393,13 @@ fn held_trials() -> Vec<Trial> {
 // Fixture
 // -------------------------------------------------------------------------------------------------
 
-/// The directory with the builtins, which are extracted once for all trials.
+/// The directory with the built-in files, which are extracted once for all trials.
 static BUILTINS: LazyLock<Utf8PathBuf> = LazyLock::new(|| {
     let root = Utf8PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("operations-builtins");
     builtins::extract(&root).expect("extract the builtins")
 });
 
+/// The parse results that all trials share, so that the built-in files are parsed only once.
 static SOURCE_CACHE: LazyLock<Mutex<SourceCache>> =
     LazyLock::new(|| Mutex::new(SourceCache::new()));
 
@@ -2690,7 +2691,7 @@ impl LeaseProvider for WithoutAdoption {
     }
 }
 
-/// A [`RecordingLeases`] whose `release_held` waits forever, as if the held simulators never ended.
+/// A [`RecordingLeases`] whose `release_held` waits forever, as if the held runners never ended.
 #[derive(Debug)]
 struct NeverReleased(Arc<RecordingLeases>);
 
@@ -2983,7 +2984,7 @@ async fn a_held_end_hands_over_the_simulator() {
         "{log:#?}"
     );
 
-    // Each test had more than one thread, but its held simulator keeps only one.
+    // Each test had more than one thread, but its held runner keeps only one.
     assert!(
         leases.threads().iter().all(|&threads| threads > 1),
         "{:?}",
@@ -3018,7 +3019,7 @@ async fn a_held_end_hands_over_the_simulator() {
     assert_eq!(leases.dropped().len(), 2);
 }
 
-/// A held simulator returns the process permit of its operation, so that the other tests of the
+/// A held runner returns the process permit of its operation, so that the other tests of the
 /// operation can run.
 async fn a_held_simulator_frees_the_process_permit() {
     let mut workspace = Workspace::new().await;
@@ -3051,7 +3052,7 @@ async fn a_held_simulator_frees_the_process_permit() {
     }
 }
 
-/// The held simulator of a testcase is ended before its next run prepares the output directory and
+/// The held runner of a testcase is ended before its next run prepares the output directory and
 /// asks for a lease.
 async fn release_held_comes_before_prepare() {
     let mut workspace = Workspace::new().await;
@@ -3078,7 +3079,7 @@ async fn release_held_comes_before_prepare() {
     );
 }
 
-/// A cancellation interrupts a test that waits for the end of its testcase's held simulator.
+/// A cancellation interrupts a test that waits for the end of its testcase's held runner.
 ///
 /// The simulator of the test then doesn't start.
 async fn a_cancel_interrupts_release_held() {
@@ -3101,7 +3102,7 @@ async fn a_cancel_interrupts_release_held() {
     assert!(workspace.take_log().is_empty());
 }
 
-/// If a provider doesn't adopt held simulators, they are terminated.
+/// If a provider doesn't adopt held runners, they are terminated.
 ///
 /// Afterwards, their lease guards and threads are dropped.
 async fn a_provider_without_adoption_terminates_the_simulator() {

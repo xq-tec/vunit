@@ -14,8 +14,8 @@
 //! If `ACCEPTANCE_KEEP` is set, the temporary workspaces aren't deleted, which helps with
 //! debugging.
 //!
-//! An internal error of the crate, the analyzer, or risim-runner makes the test binary fail, even if
-//! all trials pass; see the module `internal_errors`.
+//! An internal error of the crate, the analyzer, or risim-runner makes the test binary fail, even
+//! if all trials pass; see the module `internal_errors`.
 //! The runners have a free plan and a slot directory of their own; see [`harness::isolate_slots`].
 
 mod artificial;

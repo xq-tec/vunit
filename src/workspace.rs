@@ -52,11 +52,11 @@
 //! The next operation sets the directory up again.
 //! It first waits until the directory has been quiet for [`OUTPUT_QUIET`] and the canceled
 //! simulations have ended.
-//! Then it locks the directory again, and extracts the builtins.
+//! Then it locks the directory again, and extracts the built-in files.
 //! The workspace starts over at this point: it compiles everything, and the test results are those
 //! that it finds in the directory.
 //!
-//! If only the builtins are missing, the next operation just extracts them again.
+//! If only the built-in files are missing, the next operation just extracts them again.
 //! A missing workspace root isn't created again.
 //!
 //! If the directory can't be set up, a project error says why, and the next operation tries again.
@@ -489,8 +489,8 @@ pub(crate) async fn open(
     let prepare_root = root.clone();
     let owner = runtime.lock_owner().to_owned();
     let tool_identifiers = runtime.tool_identifiers().clone();
-    // The workspace outlives the operation that opens it, so its span must not be inside that of the
-    // operation.
+    // The workspace outlives the operation that opens it, so its span must not be inside that of
+    // the operation.
     let span = info_span!(parent: None, "workspace", root = root.as_str());
     let work = move || prepare(prepare_root, layout, config, tool_identifiers, &owner);
     let opened = span
@@ -523,8 +523,8 @@ struct Opened {
     results: ResultStore,
 }
 
-/// Reads the configuration, locks `risim-out/` for `owner`, extracts the builtins, and loads the
-/// stored state and the project.
+/// Reads the configuration, locks `risim-out/` for `owner`, extracts the built-in files, and loads
+/// the stored state and the project.
 fn prepare(
     root: Utf8PathBuf,
     layout: OutputLayout,
@@ -585,7 +585,7 @@ struct Reopened {
 
 /// Sets `risim-out/` up again after it was deleted or replaced while the workspace was open.
 ///
-/// The function locks the directory for `owner`, extracts the builtins, and
+/// The function locks the directory for `owner`, extracts the built-in files, and
 /// [attaches](OutputLayout::attach) `layout`.
 /// The test results are read from the directory, as when a workspace is opened.
 ///

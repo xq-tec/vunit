@@ -627,7 +627,7 @@ fn group_members_share_a_key_and_their_dependencies() {
 
 /// Checks what changes the compile key of a SystemVerilog file.
 ///
-/// The key must change with the contents of an included file, the defines, the default timescale,
+/// The key must change with the contents of an include file, the defines, the default time scale,
 /// and the order of the include directories.
 /// It must also change if an include file is created that was missing before.
 #[test]

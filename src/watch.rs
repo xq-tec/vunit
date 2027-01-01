@@ -19,7 +19,7 @@
 //!   If the directory is created again while the project is reloaded, only the watch of its parent
 //!   notices that.
 //! - `risim-out/` and its parent, non-recursively, so that [`may_remove_output`] notices when the
-//!   output directory, its lock file, or its builtins are deleted.
+//!   output directory, its lock file, or its built-in files are deleted.
 //!
 //! If a base or include directory doesn't exist, its closest existing ancestor is watched
 //! non-recursively instead.
@@ -252,7 +252,7 @@ pub fn classify(
 const OUTPUT_ENTRIES: [&str; 2] = [".lock", "builtins"];
 
 /// Whether `event` may have deleted, renamed, or replaced `output` (`risim-out/`), its lock file,
-/// or its builtins.
+/// or its built-in files.
 ///
 /// This is only a hint, and the caller has to check what is still there.
 /// Lost events and events of an unspecified kind count, too.

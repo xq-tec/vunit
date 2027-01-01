@@ -23,7 +23,7 @@
 //! # Held processes
 //!
 //! A simulator can *hold at its end*: the simulation has ended, but the process keeps running, so
-//! that a waveform viewer can still use it.
+//! that a waveform view can still use it.
 //! The simulator reports the end to riSim's hub, which passes it on to [`run_to_file_held`] through
 //! a channel.
 //! The function then hands the running [`Process`] over to its caller ([`HeldOutcome::Held`])

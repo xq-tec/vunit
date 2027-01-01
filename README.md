@@ -289,7 +289,7 @@ Each simulation gets a share of the free threads, up to `RuntimeOptions::max_thr
 
 Before it starts, it also needs a *lease* for these threads, which the `LeaseProvider` of the runtime grants.
 In riSim, the hub is the provider, and the lease contains run options for the simulator.
-The provider can also ask to hold the simulator at the end of its simulation, so that a waveform viewer can still use it.
+The provider can also ask to hold the simulator at the end of its simulation, so that a waveform view can still use it.
 The testcase then finishes with complete results, while the simulator lives on, and the provider becomes responsible for ending it.
 
 An application can also run simulations outside of a workspace, such as the standalone runs of riSim's hub.

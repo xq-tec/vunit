@@ -188,7 +188,7 @@ The comments of the modules list further ones, especially those of `project`, `v
 - Dependency cycles between files are only reported if they involve files of the compile set.
 
 The scanner of SystemVerilog and Verilog files follows the standard more closely than upstream's.
-For example, it finds interfaces, programs, and primitives, reads Verilog files with the keywords of IEEE 1364-2005, and searches included files in the directory of the including file first.
+For example, it finds interfaces, programs, and primitives, reads Verilog files with the keywords of IEEE 1364-2005, and searches include files in the directory of the including file first.
 The comments of `verilog_parser/preprocessor.rs` and `verilog_parser/parser.rs` list all differences.
 
 ### Compiling
@@ -240,5 +240,5 @@ The comments of `verilog_parser/preprocessor.rs` and `verilog_parser/parser.rs` 
 - A test that never started counts as failed, and not as skipped.
 - A test that was canceled before it started keeps its previous result.
 - Tests start in the order of their names.
-- If riSim's hub holds the simulator at the end of a simulation for a waveform viewer, the test finishes when the simulation ends, and not when the simulator exits.
+- If riSim's hub holds the simulator at the end of a simulation for a waveform view, the test finishes when the simulation ends, and not when the simulator exits.
 - The working directory of compile and simulation processes is the workspace root.

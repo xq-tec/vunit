@@ -691,6 +691,7 @@ pub const TIME_UNITS: [&str; 6] = ["s", "ms", "us", "ns", "ps", "fs"];
 /// [`FromStr`] accepts what `` `timescale `` accepts.
 /// There may be spaces around each number and unit, as in `1 ns / 1 ps`.
 /// [`Display`](fmt::Display) writes the form without spaces, which `--default-timescale` gets.
+/// This way, equal time scales give equal compile keys, however they are written.
 ///
 /// The grammar is copied from `hydrolyze::TimeScale`, because this crate doesn't depend on
 /// hydrolyze.

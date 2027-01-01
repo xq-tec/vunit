@@ -48,7 +48,7 @@
 //! testcases usually have the same cause.
 //! Its log has a message for each crash, with the output file and the end of the output.
 //!
-//! riSim's hub also uses this module, for its standalone runs and for held simulators.
+//! riSim's hub also uses this module, for its standalone runs and for held runners.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -197,7 +197,7 @@ impl ChildProcess<'_> {
 
 /// The description of a simulator, with which its end can be examined.
 ///
-/// It owns its texts, because a held simulator can end long after its run.
+/// It owns its texts, because a held runner can end long after its run.
 #[derive(Debug, Clone)]
 pub struct SimulatorProcess {
     /// Like [`ChildProcess::name`].

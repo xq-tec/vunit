@@ -15,7 +15,7 @@
 //! ├── owner.json                the owner's record, while the workspace is open
 //! ├── state.json                compile state and simulator identity
 //! ├── parse_cache.json          per-file parse results
-//! ├── builtins/<hash>/…         extracted VUnit/OSVVM sources
+//! ├── builtins/<hash>/…         built-in files of VUnit and OSVVM
 //! ├── libraries/<lib>/          library archives (`<lib>.hlib`)
 //! ├── compile_output/<lib>/<file-stem>_<hash>.txt
 //! ├── test_output/<safe-name>_<hash>/{output.txt, vunit_results, run_summary.json,

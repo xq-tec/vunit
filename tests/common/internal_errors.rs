@@ -62,8 +62,8 @@ pub struct InternalErrors {
 impl InternalErrors {
     /// Starts to collect the internal errors.
     ///
-    /// The function installs a `tracing` subscriber and a panic hook for the whole process, and sets
-    /// [`DIRECTORY_VARIABLE`], which the child processes inherit.
+    /// The function installs a `tracing` subscriber and a panic hook for the whole process, and
+    /// sets [`DIRECTORY_VARIABLE`], which the child processes inherit.
     ///
     /// # Safety
     ///

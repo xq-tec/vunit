@@ -186,7 +186,7 @@ pub(super) struct Actor {
     output_lost: bool,
     /// Whether the loss of `risim-out/` canceled running operations.
     output_cancelled: bool,
-    /// Whether the builtins are missing from `risim-out/`, so that the next operation has to
+    /// Whether the built-in files are missing from `risim-out/`, so that the next operation has to
     /// extract them.
     builtins_missing: bool,
     /// The time before which no operation may repair `risim-out/`.
@@ -233,7 +233,7 @@ pub(super) struct Actor {
     /// such as those of its plan.
     plan_diagnostics: Vec<Diagnostic>,
     watcher_diagnostics: Vec<Diagnostic>,
-    /// Why `risim-out/` can't be opened again, or why the builtins can't be extracted.
+    /// Why `risim-out/` can't be opened again, or why the built-in files can't be extracted.
     ///
     /// These diagnostics also belong to [`DiagnosticSource::Project`].
     output_diagnostics: Vec<Diagnostic>,
@@ -541,8 +541,8 @@ impl Actor {
 
     /// Starts the compile of `operation`; no compile may be running.
     ///
-    /// If `risim-out/` was lost or its builtins are missing, the function repairs the directory
-    /// first.
+    /// If `risim-out/` was lost or its built-in files are missing, the function repairs the
+    /// directory first.
     /// The repair has to wait as long as events show that the directory may still be being deleted.
     /// After a loss, it also waits for the end of the simulations that the loss has canceled.
     /// In the meantime, the operation is at the front of the queue, and
@@ -1088,7 +1088,7 @@ impl Actor {
     // ---------------------------------------------------------------------------------------------
 
     /// Checks whether `risim-out/` is still the directory that the workspace has locked, and
-    /// whether it has its builtins.
+    /// whether it has the built-in files.
     ///
     /// Without a lock, there is nothing to check, because the next operation tries to lock the
     /// directory again.
@@ -1148,7 +1148,7 @@ impl Actor {
     }
 
     /// Opens `risim-out/` again with [`reopen_output`], and loads the project with the extracted
-    /// builtins; no compile may be running.
+    /// built-in files; no compile may be running.
     ///
     /// Afterwards, the workspace starts over: the next compile compiles everything, the results are
     /// those that the directory has, and the old compile and simulation diagnostics are gone.
@@ -1225,7 +1225,7 @@ impl Actor {
     ///
     /// The requests of the workspace end, and [`WorkspaceEventKind::OutputTaken`] is its last
     /// event.
-    /// The embedder can then open the workspace again, or ask the owner to release it.
+    /// The application can then open the workspace again, or ask the owner to release it.
     fn close_taken(&mut self, lock: Utf8PathBuf, owner: Option<String>) {
         self.cancel.cancel();
         self.drop_queued();
@@ -1233,7 +1233,7 @@ impl Actor {
         self.closing.get_or_insert_default();
     }
 
-    /// Extracts the builtins again, and loads the project with them.
+    /// Extracts the built-in files again, and loads the project with them.
     async fn extract_builtins(&mut self) {
         self.builtins_missing = false;
         let builtins_root = self.layout.builtins_root();

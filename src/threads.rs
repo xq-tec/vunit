@@ -43,7 +43,7 @@
 //! # Held runners
 //!
 //! A *held runner* is a simulator that keeps running after the end of its simulation, so that a
-//! waveform viewer can still use it.
+//! waveform view can still use it.
 //! A lease asks for this with [`Lease::with_ended`]:
 //!
 //! 1. When the simulation ends, the test finishes with the exit status that the simulator reported.

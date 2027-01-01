@@ -119,7 +119,7 @@ impl ProjectConfig {
 pub(super) struct Loader {
     root: Utf8PathBuf,
     layout: OutputLayout,
-    /// The directory with the extracted builtins.
+    /// The directory with the extracted built-in files.
     builtins_dir: Utf8PathBuf,
     config: ProjectConfig,
     /// The identifiers of the conditional analysis that describe the tool.
@@ -147,7 +147,7 @@ impl Loader {
         }
     }
 
-    /// The directory with the extracted builtins.
+    /// The directory with the extracted built-in files.
     pub(super) fn builtins_dir(&self) -> &Utf8Path {
         &self.builtins_dir
     }

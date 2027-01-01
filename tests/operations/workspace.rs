@@ -396,7 +396,7 @@ fn lock_contents(fixture: &Workspace) -> String {
     fs::read_to_string(fixture.layout.lock_file()).expect("read the lock file")
 }
 
-/// Whether the workspace has locked `risim-out/`, and the builtins in it are complete.
+/// Whether the workspace has locked `risim-out/`, and the built-in files in it are complete.
 fn output_is_open(fixture: &Workspace) -> bool {
     let builtins = fixture.layout.builtins_root().join(builtins::hash());
     fs::read_to_string(fixture.layout.owner_file()).is_ok_and(|owner| owner == LOCK_OWNER)
@@ -1217,7 +1217,7 @@ async fn wait_past_the_quiet_period() {
 
 /// After `risim-out/` was deleted, the next operation opens it again and compiles everything again.
 ///
-/// To open the directory, the operation locks it and extracts the builtins into it.
+/// To open the directory, the operation locks it and extracts the built-in files into it.
 async fn workspace_reopens_a_deleted_output_directory() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1413,7 +1413,7 @@ async fn workspace_cancels_simulations_when_the_output_directory_goes() {
     session.handle.close().await;
 }
 
-/// The next operation extracts deleted builtins again, but doesn't compile anything again.
+/// The next operation extracts deleted built-in files again, but doesn't compile anything again.
 async fn workspace_extracts_deleted_builtins() {
     let mut fixture = Workspace::new().await;
     simulation_project(&mut fixture);
@@ -1433,7 +1433,7 @@ async fn workspace_extracts_deleted_builtins() {
     );
     assert!(output_is_open(&fixture));
 
-    // The builtins are deleted right before a request.
+    // The built-in files are deleted right before a request.
     delete(&builtins_root).await;
     session.handle.compile(tag("c"), None);
     assert_eq!(
@@ -1442,7 +1442,7 @@ async fn workspace_extracts_deleted_builtins() {
     );
     assert!(output_is_open(&fixture));
 
-    // Only a part of the builtins is deleted, as after an interrupted deletion.
+    // Only a part of the built-in files is deleted, as after an interrupted deletion.
     let builtins = builtins_root.join(builtins::hash());
     delete(&builtins.join("vhdl/check")).await;
     session.handle.compile(tag("d"), None);
