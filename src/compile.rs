@@ -1729,7 +1729,8 @@ struct BatchOutput<'a> {
     diagnostics: Vec<Vec<Diagnostic>>,
     /// The output that isn't in JSON, such as a crash message.
     text: FailureOutput,
-    /// The whole output, in case the process crashes.
+    /// The last lines of the whole output and what it says about a crash, for
+    /// [`Self::has_crashed`].
     output: ProcessOutput,
     /// The contents of the files that the reports refer to, for converting byte offsets.
     ///
@@ -1889,11 +1890,10 @@ impl<'a> BatchOutput<'a> {
     /// All files without errors of their own then fail too, or are skipped if they depend on a
     /// failed one.
     ///
-    /// If the process has crashed, this is also reported as an internal error; see
-    /// [`crate::crash`].
-    /// The message of the crash is then also added to the files with errors of their own, because
-    /// otherwise nobody would see it if every file has one.
-    /// It has the code [`INTERNAL_ERROR`].
+    /// A crash of the process is also an internal error; see [`crate::crash`].
+    /// Its message has the code [`INTERNAL_ERROR`], and is added to the files with errors of their
+    /// own too.
+    /// Otherwise, nobody would see it if every file has such an error.
     fn finish(mut self, result: &io::Result<process::Outcome>) -> Vec<FileResult> {
         let first = self.files[0];
         let reported_errors = self.diagnostics.iter().any(|file| has_errors(file));
@@ -1972,10 +1972,10 @@ impl<'a> BatchOutput<'a> {
         results
     }
 
-    /// Returns whether the process has crashed because of an internal error, and reports it if the
-    /// process hasn't done so itself.
+    /// Returns whether the process has crashed because of an internal error.
     ///
     /// `status` is its exit status.
+    /// If the process hasn't reported the crash itself, this function does so.
     fn has_crashed(&self, status: ExitStatus) -> bool {
         let command = self.shared.plan.compile_command(self.batch);
         ChildProcess {

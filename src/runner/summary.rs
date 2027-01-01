@@ -206,18 +206,22 @@ pub(crate) fn exists(path: &Utf8Path) -> bool {
     read_header(path).is_some()
 }
 
-/// Returns whether the summary at `path` shows that the design has requested the exit code `code`,
-/// although this is the exit code of a crash.
+/// Returns whether the summary at `path` explains the exit code `code`, which is that of a panic or
+/// of a fatal error.
 ///
-/// The design can request the exit code 101 in any run, also in one that was rewound after its
-/// summary.
-/// Every summary therefore explains this code.
-/// On Windows, a design can also request the negative exit codes of fatal errors, but it has no
-/// reason to do so.
-/// A summary explains them only if it contains the same status.
+/// A simulator with an explained exit code hasn't crashed; see [`crate::crash`].
 ///
-/// If the simulator couldn't finish its summary, the requested exit code is unknown, so this
-/// explains every code.
+/// - Exit code 101: every summary explains it, even if it contains another status. A simulator can
+///   be rewound after its summary, and the design can then request this code, but the simulator
+///   doesn't write a second summary. risim-runner also exits with this code after a panic that it
+///   has caught, which it reports itself.
+/// - Negative exit codes, which fatal errors have on Windows: a summary explains them only if it
+///   contains the same status. risim-runner replaces a requested status outside 0 to 255 by 255, so
+///   a design can't cause them.
+///
+/// If the summary has no status, or if the simulator couldn't finish writing it, the intended exit
+/// code is unknown.
+/// Every code then counts as explained.
 pub(crate) fn explains(path: &Utf8Path, code: i32) -> bool {
     read_header(path).map_or_else(
         || is_unfinished(path),
@@ -225,8 +229,8 @@ pub(crate) fn explains(path: &Utf8Path, code: i32) -> bool {
     )
 }
 
-/// Returns whether the simulator has started to write a summary to `path`, but couldn't finish it,
-/// for example because the disk is full.
+/// Returns whether the simulator couldn't finish writing its summary to `path`, for example because
+/// the disk was full.
 ///
 /// The simulator first writes the summary to `<path>.tmp`, and leaves this file there if it fails.
 fn is_unfinished(path: &Utf8Path) -> bool {

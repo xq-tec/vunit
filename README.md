@@ -228,8 +228,9 @@ The next operation locks the directory again and compiles everything; see the do
 Besides the outcome, it contains the seed of the run, the path of its wave file, the results of its assertions, and the counts of the SystemVerilog constructs that the simulator skipped.
 The result of a failed testcase also has a *digest*, which says why it failed; see the `digest` module.
 The digest and the counts come from the *run summary* `run_summary.json`, which `risim-runner` writes at the end of each run in the format of § 5 of its README.
-After a crash during the simulation, there is no run summary, so the digest is taken from the output `output.txt` and the exit status, and the counts are missing.
-A digest that this version can't read, for example from a newer version, is left out when the file is loaded.
+After a [crash](#crashes) during the simulation, there is no run summary.
+The digest is then taken from the output `output.txt` and the exit status, and the counts are missing.
+If `results.json` contains a digest that this version of the crate can't read, for example one from a newer version, only the digest is left out when the file is loaded.
 
 ### Compiling
 
@@ -301,22 +302,22 @@ The `threads` module documents the rules.
 The crate logs through `tracing`, and leaves it to the caller to install a subscriber.
 
 - `error!` and `warn!` are for external conditions, such as a file that can't be read.
-- `bug!` in the module `bug` is for errors of the crate itself, that is, for a state that its logic excludes.
-  It creates an event at level ERROR with the target `internal_error`, for which riSim stores a record.
+- `bug!` in the module `bug` is for *internal errors*, which are bugs of the crate itself, such as a state that its logic excludes.
+  It creates an event at level ERROR with the target `internal_error`, by which riSim recognizes internal errors and stores records of them.
   The process continues after the macro, so the code must still handle the situation.
 
 In a debug build, `bug!` panics if the thread has no subscriber, so that a unit test fails if it reaches one.
 
 ### Spans
 
-Three spans at level INFO tell to what a message belongs, so that the message doesn't have to repeat it:
+Three spans at level INFO show what a message is about, so that the message doesn't have to repeat it:
 
 - `workspace{root}` contains everything that an open workspace does.
 - `compile_unit{unit}` is the task that compiles a group of files.
   `unit` is the key of its first file, such as `lib:/home/me/p/src/fifo.vhd`.
 - `test{name}` is the task that runs a testcase.
 
-The other two are inside `workspace`, unless the application compiles or simulates without a workspace.
+`compile_unit` and `test` are inside `workspace`, unless the application compiles or simulates without a workspace.
 A thread or task doesn't inherit the span of its creator, so the crate uses `spans::spawn_blocking` for blocking work, and `in_current_span` for tasks.
 
 ### Crashes
@@ -325,20 +326,24 @@ A thread or task doesn't inherit the span of its creator, so the crate uses `spa
 The module `crash` therefore examines how they ended, and calls `bug!` for a crash that the process hasn't reported.
 The internal error has the command, the exit status, and the last 100 lines of the output, but at most 16 KiB of them.
 Crashes of the same kind share one record.
-For example, all simulators that `SIGSEGV` ends during the simulation have one record, and those that it ends after the run summary have another one.
+For example, all simulators of testcases that `SIGSEGV` ends during the simulation have one record, and those that it ends after the run summary have another one.
 The log has a message for each crash.
 
 - A testcase whose simulator crashed has failed.
   Its digest has the end `InternalError` with the exit status, and with the path of the record if the simulator wrote one.
-- The design can request any exit code, for example with `std.env.finish(101)`.
-  Such a code isn't a crash if the simulator has written a run summary.
-  On Windows, a negative exit code must also be the status in the summary.
+- The design can request any exit code from 0 to 255, for example with `std.env.finish(101)`, although 101 is also the exit code of a panic.
+  An exit with this code isn't a crash if the simulator has written a run summary.
+  This includes a panic that `risim-runner` catches, because it then writes a summary with the end `internal-error`.
+- On Windows, a fatal error ends a process with a negative exit code.
+  This is a crash even if there is a summary, unless the summary contains the same status.
 - A summary doesn't explain a signal, because a design can't request one.
   A simulator that crashes while it exits therefore fails its testcase too, and the digest keeps everything else from the summary.
-- If a simulator crashes after its testcase has ended, because it was held at its end, only the record and the log show this, and the result stays the same.
-- An internal error that the process has reported itself explains only exit code 101 and an abort, with which a panic ends.
+- A simulator that is held at its end can also crash after its testcase has ended.
+  The result then stays the same, and only the record and the log show the crash.
+- If the process has reported an internal error itself, this explains only the two ends of a panic, which are exit code 101 and an abort.
   After any other signal, there is a second record, because the process may have continued after the first error.
-- After a crash of the analyzer, all files of the call have failed, and have the error "risim analyze crashed" with the code `internal-error` (`INTERNAL_ERROR`) in addition to their own errors.
+- After a crash of the analyzer, all files of the call have failed, or are skipped if they depend on a failed one.
+  Each failed file has the error "risim analyze crashed" with the code `internal-error` (`INTERNAL_ERROR`), in addition to its own errors.
 - If the process was killed, for example by the OOM killer, or couldn't allocate memory, this is only logged with `error!`.
 
 A caller that starts simulators itself or takes over held ones, as riSim's hub does, uses `SimulatorProcess::examine`, or `SimulatorProcess::had_internal_error` if it also wants to know about an internal error without a crash.

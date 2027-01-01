@@ -7,13 +7,15 @@
 //! [`InternalErrors`] collects three kinds:
 //!
 //! - the events of the crate's macro `bug!`, which have the target `internal_error`
-//! - the panics of the crate, because the crate catches those of its tasks
+//! - the panics in the crate, which don't always fail a trial, because the crate catches those in
+//!   its tasks
 //! - the records that the analyzer and risim-runner write, if the trials run the real ones
 //!
-//! A trial that provokes an internal error removes its text from [`MESSAGES`], or deletes its record.
+//! A trial that provokes an internal error must remove its text from [`MESSAGES`], or delete its
+//! record.
 //!
-//! The check is at the end of the process and not in each trial, because the trials run in
-//! parallel, and not every event tells to which trial it belongs.
+//! The check is at the end of the process and not in each trial, because not every event tells to
+//! which trial it belongs, and the trials run in parallel.
 
 use std::env;
 use std::fmt;
@@ -84,8 +86,8 @@ impl InternalErrors {
     /// Returns `status`, the exit status of the trials, if there was no internal error.
     ///
     /// Otherwise, the function prints the internal errors, and returns a failure.
-    /// It also moves the records to [`kept_dir`], and writes the texts of the events and the panics
-    /// into a file there.
+    /// It also copies the records to [`kept_dir`], and writes the texts of the events and the
+    /// panics into a file there.
     #[expect(clippy::print_stderr, reason = "the output of the test binary")]
     pub fn finish(self, status: ExitCode) -> ExitCode {
         let messages = MESSAGES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -129,7 +131,8 @@ fn kept_dir() -> PathBuf {
 
 /// Returns the component and the message of the record `path`.
 ///
-/// If a process was killed while it wrote the record, the file is incomplete.
+/// If the record is incomplete, the function returns a general text instead.
+/// This happens if a process was killed while it wrote the record.
 fn summary(path: &Path) -> String {
     let record: Option<serde_json::Value> = fs::read(path)
         .ok()
@@ -141,7 +144,7 @@ fn summary(path: &Path) -> String {
     }
 }
 
-/// Adds the panics of the crate to [`MESSAGES`], besides what the current panic hook does.
+/// Installs a panic hook that adds the panics to [`MESSAGES`] and then calls the previous hook.
 ///
 /// Panics in the code of the trials are left out, because they already fail their trials.
 fn collect_panics() {
@@ -162,8 +165,9 @@ fn collect_panics() {
     }));
 }
 
-/// The name and the fields of a span, such as ` test{name="lib.tb.all"}`, as an extension of the
-/// span.
+/// The name and the fields of a span, such as ` test{name="lib.tb.all"}`.
+///
+/// The [`Collector`] stores it as an extension of the span.
 struct SpanText(String);
 
 /// A layer that stores the texts of the events of `bug!`, each with the spans around it.

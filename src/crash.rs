@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Crashes of risim-runner and of the analyzer, as their parent process sees them.
+//! Finds out whether risim-runner or the analyzer has crashed.
 //!
 //! Both programs normally record their internal errors themselves, and print a *report* that starts
 //! with `REPORT_PREFIX`.
@@ -10,26 +10,35 @@
 //! The parent process therefore examines how its child process ended ([`ChildProcess`]), and calls
 //! `bug!` for a crash without a report.
 //!
+//! # What counts as a crash
+//!
 //! A child process has *crashed* if all of these conditions hold:
 //!
 //! - The parent didn't end it. The callers check this, because only they know it.
-//! - Its exit status is that of a panic or of a fatal error, such as `SIGSEGV`; see
-//!   `abnormal_end`.
-//! - The design hasn't requested the exit status.
-//!   It can end risim-runner with any exit code, for example with `std.env.finish(101)`, but then
-//!   risim-runner has written a run summary; see `runner::summary::explains`.
-//!   A summary doesn't explain a signal, because a design can't request one.
-//!   `risim analyze` never uses such an exit code itself, even if it reports errors.
+//! - Its exit status is that of a panic or of a fatal error, such as `SIGSEGV`; see `abnormal_end`.
+//! - For a simulator, the run summary doesn't explain the exit status; see
+//!   `runner::summary::explains`.
 //!
+//! The last condition is necessary because the design can end risim-runner with any exit code from
+//! 0 to 255, for example with `std.env.finish(101)`.
+//! risim-runner has then written a run summary.
+//! It also writes one after a panic that it catches, so such a panic isn't a crash here.
+//! `risim analyze` has no summary, but it never uses such an exit code itself, even if it reports
+//! errors.
+//!
+//! A summary doesn't explain a signal, because a design can't request one.
 //! A simulator can therefore also crash after its run summary: while it exits, or while it is held
 //! at its end, for example during a rewind.
 //! If its test has already ended, the result of the test stays the same.
 //!
-//! A report explains only the ends that a panic can have: exit code 101 and an abort.
-//! After any other signal, there is an internal error in addition, because the report can be that of
-//! an earlier `bug!`, after which the process has continued.
+//! # Which crashes are reported
 //!
-//! Two kinds of ends have an external cause, and are only logged with `error!`:
+//! A report in the output explains only the ends that a panic can have: exit code 101 and an abort.
+//! After any other signal, the parent calls `bug!` in spite of the report.
+//! The report can be that of an earlier `bug!`, after which the process has continued.
+//!
+//! Two kinds of ends have an external cause.
+//! They aren't internal errors, so they don't count as crashes, and are only logged with `error!`:
 //!
 //! - Another process ended the child process, such as the OOM killer with `SIGKILL`.
 //! - The child process couldn't allocate memory. Rust aborts the process then, but the cause is
@@ -85,12 +94,13 @@ const CONTROL_C_EXIT_CODE: i32 = 0xC000_013A_u32.cast_signed();
 /// The exit code of a Rust program that has aborted on Windows (`STATUS_STACK_BUFFER_OVERRUN`).
 const ABORT_EXIT_CODE: i32 = 0xC000_0409_u32.cast_signed();
 
-/// The maximum number of lines at the end of the output that the internal error contains.
+/// The maximum number of lines from the end of the output that an internal error contains.
 const LAST_LINES: usize = 100;
 
 /// The maximum length of all these lines together in bytes.
 ///
-/// The log contains them for each crash, and many testcases can crash.
+/// The limit matters because the log contains the lines for each crash, and many testcases can
+/// crash.
 const MAX_LAST_LINES_LENGTH: usize = 16 * 1024;
 
 /// The maximum length of each of these lines in bytes.
@@ -124,17 +134,21 @@ pub struct Crash {
 }
 
 impl ChildProcess<'_> {
-    /// Examines a process that ended with `status` and wrote `output`, although the caller didn't
-    /// end it, and logs the cause if it isn't regular.
+    /// Examines how the process ended, and logs the cause if it didn't exit in a regular way.
     ///
-    /// Returns the crash if it has crashed because of an internal error.
+    /// `status` is its exit status, and `output` is what it wrote.
+    /// The caller must not have ended the process itself.
+    ///
+    /// Returns the crash if the process has crashed because of an internal error.
     pub(crate) fn examine(&self, status: ExitStatus, output: &ProcessOutput) -> Option<Crash> {
         self.examine_at(status, output, "")
     }
 
     /// Does the work of [`Self::examine`].
     ///
-    /// `when` says when the process ended, as a continuation of a message, or is empty.
+    /// `when` is the part of the message that says when the process ended, such as
+    /// ` after its run summary`.
+    /// It can be empty.
     fn examine_at(&self, status: ExitStatus, output: &ProcessOutput, when: &str) -> Option<Crash> {
         let Self {
             name,
@@ -181,7 +195,9 @@ impl ChildProcess<'_> {
     }
 }
 
-/// A simulator whose end is examined, even if its run has ended long before.
+/// The description of a simulator, with which its end can be examined.
+///
+/// It owns its texts, because a held simulator can end long after its run.
 #[derive(Debug, Clone)]
 pub struct SimulatorProcess {
     /// Like [`ChildProcess::name`].
@@ -199,10 +215,11 @@ pub struct SimulatorProcess {
 }
 
 impl SimulatorProcess {
-    /// Examines the simulator like [`Self::examine`], and returns whether an internal error of riSim
-    /// ended its run.
+    /// Examines the simulator like [`Self::examine`], and returns whether an internal error of
+    /// riSim ended its run.
     ///
-    /// This is also the case without a crash if the run summary says so.
+    /// An internal error can also end a run without a crash.
+    /// The run summary shows this.
     pub async fn had_internal_error(&self, status: ExitStatus) -> bool {
         if self.examine(status).await.is_some() {
             return true;
@@ -216,11 +233,13 @@ impl SimulatorProcess {
         .unwrap_or_default()
     }
 
-    /// Examines the simulator after it ended with `status`, and logs the cause if it isn't regular.
+    /// Examines how the simulator ended, and logs the cause if it didn't exit in a regular way.
     ///
-    /// Returns the crash if it has crashed because of an internal error.
-    /// The caller must not have ended the simulator, and must call this function only once.
+    /// `status` is its exit status.
+    /// The caller must not have ended the simulator itself, and must call this function only once.
     /// The output file must still be that of this simulator.
+    ///
+    /// Returns the crash if the simulator has crashed because of an internal error.
     pub async fn examine(&self, status: ExitStatus) -> Option<Crash> {
         abnormal_end(status)?;
         // The output can be large, so reading it must not block the runtime.
@@ -266,8 +285,9 @@ enum AbnormalEnd {
     Killed,
 }
 
-/// Returns how a process with the exit status `status` ended, or `None` if it exited in a regular
-/// way, even if with an error.
+/// Returns how a process with the exit status `status` ended.
+///
+/// The result is `None` if it exited in a regular way, which includes an exit with an error.
 fn abnormal_end(status: ExitStatus) -> Option<AbnormalEnd> {
     #[cfg(unix)]
     if let Some(signal) = status.signal() {
@@ -457,7 +477,7 @@ mod tests {
         );
     }
 
-    /// The last complete report counts, also if it starts in the middle of a line.
+    /// The last complete report counts, even if it starts in the middle of a line.
     #[test]
     fn the_output_names_the_record() {
         let reported = |record: Option<&str>| {

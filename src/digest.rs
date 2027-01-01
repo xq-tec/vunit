@@ -24,11 +24,8 @@
 //!
 //! # Without a run summary
 //!
-//! After a crash or a kill during the simulation, there is no summary, and the whole digest is read
-//! from the lines of `output.txt`.
-//! The only exception is the end of a crash, which is [`DigestEnd::InternalError`]; see
-//! [`crate::crash`].
-//! A crash after the summary replaces only the end that the summary has.
+//! After a crash or a kill during the simulation, there is no summary, and the digest is read from
+//! the lines of `output.txt`.
 //! Two kinds of lines matter: the reports of the simulator, and VUnit's log entries.
 //!
 //! The simulator prints its reports in two forms:
@@ -50,6 +47,13 @@
 //! before the stop becomes the [`log_entry`](TestDigest::log_entry).
 //! It isn't necessarily the last entry of all, because other processes may write to the output in
 //! between.
+//!
+//! # After a crash
+//!
+//! If the simulator has [crashed](crate::crash), the digest has the end
+//! [`DigestEnd::InternalError`] with the exit status.
+//! A simulator can also crash after it has written its summary.
+//! Everything except the end then still comes from the summary.
 //!
 //! # Limits
 //!
@@ -117,7 +121,9 @@ pub struct TestDigest {
     /// break.
     #[serde(default)]
     pub output_lines: u64,
-    /// What ended the run; `None` without a run summary, unless the simulator crashed.
+    /// What ended the run.
+    ///
+    /// It is `None` if there is no run summary, unless the simulator has crashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<DigestEnd>,
     /// The delta cycle of the end time, if the run summary has it.

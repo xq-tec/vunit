@@ -5,7 +5,7 @@
 //! The macro `bug!`, which reports an internal error of this crate.
 //!
 //! The macro creates an event at level ERROR with the target [`TARGET`].
-//! riSim recognizes internal errors by this target, and stores a record of each one.
+//! riSim recognizes internal errors by this target, and stores records of them.
 //! This crate has its own copy of riSim's macro, because it must not depend on riSim's proprietary
 //! crates.
 
@@ -38,8 +38,8 @@ pub(crate) const TARGET: &str = "internal_error";
 /// External conditions, such as invalid input or a full disk, aren't internal errors.
 /// They are logged with `tracing::error!` or `tracing::warn!`.
 ///
-/// The field `crash = true` marks the crash of a child process, for which riSim's record gets a kind
-/// of its own.
+/// The field `crash = true` says that a child process has crashed.
+/// riSim's record then has the kind `crash`.
 ///
 /// # Panics
 ///
@@ -59,7 +59,7 @@ macro_rules! bug {
 
 pub(crate) use bug;
 
-/// Runs `event`, which creates the event of `bug!`.
+/// Calls `event`, which creates the event of `bug!`.
 ///
 /// # Panics
 ///

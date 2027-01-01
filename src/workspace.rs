@@ -445,8 +445,9 @@ impl Workspace {
     /// A workspace that has lost `risim-out/` saves nothing, and only unlocks its lock.
     ///
     /// Returns whether this call has closed the workspace.
-    /// Otherwise, the workspace has ended before: another handle has closed it, another process has
-    /// taken it ([`OutputTaken`](WorkspaceEventKind::OutputTaken)), or its task has panicked.
+    /// Otherwise, the workspace had already ended, because another handle had closed it, another
+    /// process had taken it ([`OutputTaken`](WorkspaceEventKind::OutputTaken)), or its task had
+    /// panicked.
     pub async fn close(self) -> bool {
         let (reply, done) = oneshot::channel();
         self.send(Command::Close(reply));

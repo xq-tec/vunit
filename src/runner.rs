@@ -68,8 +68,8 @@
 //!   run
 //! - the digest of a failed test, which is taken from the run summary and `output.txt`; see
 //!   [`crate::digest`]. The simulator writes the run summary to `run_summary.json` at its end
-//!   (`runner::summary`). After a crash, the digest says that riSim had an internal error, and has
-//!   the exit status.
+//!   (`runner::summary`). After a crash, the digest contains the exit status, and says that riSim
+//!   had an internal error.
 //! - the wave file `wave.<format>` in the output directory, if the run options have `wave` and the
 //!   file exists ([`wave_file`])
 //! - the counts of the assertions and of the skipped constructs from the run summary
@@ -513,8 +513,9 @@ impl PlannedTest {
 
     /// Returns a command line that repeats a run without a waveform viewer.
     ///
-    /// It is the one of [`Self::command`], unless the test runs in GUI mode.
-    /// The simulation then doesn't start paused, but has the same optimizations.
+    /// This is the command line of [`Self::command`], unless the test runs in GUI mode.
+    /// For a test in GUI mode, the returned command doesn't start the simulation paused, but has
+    /// the same optimizations.
     fn batch_command(
         &self,
         simulator: &Simulator,
@@ -527,7 +528,7 @@ impl PlannedTest {
         let mut test = self.clone();
         test.gui = false;
         let mut run_defaults = run_defaults.clone();
-        // It is the default of a paused simulation, but not of others.
+        // The preset `on` is the default of a paused simulation, but not of others.
         run_defaults
             .entry(OPT_LEVEL_KEY.to_owned())
             .or_insert_with(|| "on".into());
@@ -1332,7 +1333,8 @@ async fn run_test(
 
 /// Completes and records the result of a run of `test`.
 ///
-/// `ran` is `false` if a problem prevented the simulation, and `crash` is the crash of the simulator.
+/// `ran` is `false` if a problem prevented the simulation, and `crash` is the crash of the
+/// simulator, if it had one.
 /// Returns whether recording succeeded, and what the function added to the result.
 async fn record_result(
     test: &PlannedTest,

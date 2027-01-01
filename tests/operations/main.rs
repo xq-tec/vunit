@@ -1145,10 +1145,11 @@ use work.b.all;
     assert!(state.files.is_empty());
 }
 
-/// If the analyzer crashes without an explanation, all files of the batch fail, and the crash is an
-/// internal error.
+/// If the analyzer crashes without an explanation, the crash is an internal error.
 ///
-/// If it has reported the crash itself, the crash isn't reported again.
+/// The files of the batch fail, or are skipped if they depend on a failed one.
+///
+/// If the analyzer has reported the crash itself, the crash isn't reported again.
 async fn a_crash_of_the_analyzer_is_an_internal_error() {
     let report = "-- fake: output riSim internal error: panicked\n\
                   -- fake: output   recorded in /store/a.json\n";
@@ -2327,7 +2328,8 @@ async fn non_zero_exit_code_fails_a_passed_test() {
     assert_eq!(run.report.diagnostics, []);
 }
 
-/// Returns the path of the record and the exit status of a digest's end that is a crash.
+/// Returns the path of the record and the exit status from `end`, the end of a digest, which must
+/// be that of a crash.
 fn crash_of(end: Option<DigestEnd>) -> (Option<String>, String) {
     let crash = end.and_then(|end| match end {
         DigestEnd::InternalError {
@@ -2438,11 +2440,12 @@ async fn a_reported_crash_is_no_new_internal_error() {
     assert_eq!(workspace.take_internal_errors(), Vec::<String>::new());
 }
 
-/// A simulator that ends abnormally isn't an internal error if it was canceled, has requested its
-/// exit code, or couldn't allocate memory.
+/// An abnormal end of the simulator isn't an internal error if the test was canceled, if the design
+/// has requested the exit code, or if the simulator couldn't allocate memory.
 ///
-/// The run summary shows that it has requested the exit code, even if this version can't read the
-/// summary, or if the simulator couldn't write all of it.
+/// A run summary shows that the design has requested the exit code.
+/// This holds even if the summary has an unknown version, or if the simulator couldn't write all of
+/// it.
 async fn an_end_with_an_external_cause_is_no_internal_error() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
