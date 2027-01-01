@@ -324,7 +324,8 @@ A thread or task doesn't inherit the span of its creator, so the crate uses `spa
 `risim-runner` and `risim analyze` record their internal errors themselves, but not if a signal such as `SIGSEGV` ends them.
 The module `crash` therefore examines how they ended, and calls `bug!` for a crash that the process hasn't reported.
 The internal error has the command, the exit status, and the last 100 lines of the output, but at most 16 KiB of them.
-All crashes of simulators during the simulation share one record, and so do those after the run summary, and those of the analyzer.
+Crashes of the same kind share one record.
+For example, all simulators that `SIGSEGV` ends during the simulation have one record, and those that it ends after the run summary have another one.
 The log has a message for each crash.
 
 - A testcase whose simulator crashed has failed.

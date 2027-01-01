@@ -2441,8 +2441,8 @@ async fn a_reported_crash_is_no_new_internal_error() {
 /// A simulator that ends abnormally isn't an internal error if it was canceled, has requested its
 /// exit code, or couldn't allocate memory.
 ///
-/// The run summary shows that it has requested the exit code, even if this version can't read it, or if the simulator couldn't write
-/// all of it.
+/// The run summary shows that it has requested the exit code, even if this version can't read the
+/// summary, or if the simulator couldn't write all of it.
 async fn an_end_with_an_external_cause_is_no_internal_error() {
     let mut workspace = Workspace::new().await;
     simulation_project(&mut workspace);
